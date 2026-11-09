@@ -162,9 +162,13 @@ impl LineWrapper {
                     return Some(Boundary::new(ix, 0));
                 }
                 width += item_width;
+                // Overflowing spaces stay on the row with the preceding word.
+                let hangs = matches!(candidate, WrapBoundaryCandidate::Char { character: ' ' })
+                    && last_non_whitespace_ix.is_some_and(|last| last >= last_wrap_ix);
                 if width > wrap_width
                     && ix > last_wrap_ix
                     && grapheme_start
+                    && !hangs
                     && item_width > Pixels::ZERO
                 {
                     let wrap_at_candidate = last_candidate_ix > last_wrap_ix
@@ -842,6 +846,88 @@ mod tests {
     }
 
     #[test]
+    fn test_wrap_line_keeps_space_separated_words_whole() {
+        let mut wrapper = build_wrapper();
+        for text in [
+            "Keyboard shortcuts settings about",
+            "விசைப்பலகை குறுக்குவழிகள் அமைப்புகள் பற்றி",
+            "Συντομεύσεις πληκτρολογίου ρυθμίσεις σχετικά",
+            "קיצורי מקלדת הגדרות אודות התוכנה",
+            "اختصارات لوحة المفاتيح الإعدادات حول",
+            "कुंजीपटल शॉर्टकट सेटिंग्स बारे में",
+        ] {
+            let mut words = Vec::new();
+            let mut word_start = 0;
+            for word in text.split(' ') {
+                let word_width = word
+                    .chars()
+                    .map(|c| f32::from(wrapper.width_for_char(c)))
+                    .sum::<f32>();
+                words.push((word_start..word_start + word.len(), word_width));
+                word_start += word.len() + ' '.len_utf8();
+            }
+            let widest = words
+                .iter()
+                .map(|(_, word_width)| *word_width)
+                .fold(0., f32::max);
+            let space = f32::from(wrapper.width_for_char(' '));
+            // Words stay whole at the widest word's width or more, and one pixel less splits a word wider than the row.
+            for width in [widest + 4., widest + space, widest - 1., space * 10.] {
+                let boundaries = wrapper
+                    .wrap_line(
+                        &[LineFragment::text(text)],
+                        px(width),
+                        IndentAdjustment::default(),
+                    )
+                    .collect::<Vec<_>>();
+                assert!(!boundaries.is_empty(), "{text} wraps at {width}px");
+                assert!(
+                    width >= widest
+                        || boundaries.iter().any(|boundary| {
+                            words.iter().any(|(span, word_width)| {
+                                *word_width > width
+                                    && span.start < boundary.ix
+                                    && boundary.ix < span.end
+                            })
+                        }),
+                    "{text} at {width}px leaves every word wider than the row whole"
+                );
+                let mut start = 0;
+                for boundary in boundaries {
+                    assert!(
+                        !text[start..boundary.ix].trim().is_empty()
+                            && !text[boundary.ix..].starts_with(' '),
+                        "{text} at {width}px wraps a row of spaces or starts one with a space at byte {}",
+                        boundary.ix
+                    );
+                    assert!(
+                        width < widest || text[..boundary.ix].ends_with(' '),
+                        "{text} at {width}px breaks inside a word at byte {}",
+                        boundary.ix
+                    );
+                    start = boundary.ix;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_wrap_line_fills_the_row_after_a_word_that_overflows_at_its_first_letter() {
+        let mut wrapper = build_wrapper();
+        // The "b" at byte 7 overflows and wraps, and the next "b" must not open a second break inside the word.
+        assert_eq!(
+            wrapper
+                .wrap_line(
+                    &[LineFragment::text("aaaaaa bbbbbbbbbbb")],
+                    px(72.),
+                    IndentAdjustment::default()
+                )
+                .collect::<Vec<_>>(),
+            &[Boundary::new(7, 0), Boundary::new(14, 0)],
+        );
+    }
+
+    #[test]
     fn test_wrap_line() {
         let mut wrapper = build_wrapper();
 
@@ -936,7 +1022,7 @@ mod tests {
             ],
         );
 
-        // Test wrapping with a mix of text and element fragments
+        // Test wrapping with a mix of text and element fragments; the space after the second element hangs
         assert_eq!(
             wrapper
                 .wrap_line(
@@ -951,11 +1037,7 @@ mod tests {
                     IndentAdjustment::default()
                 )
                 .collect::<Vec<_>>(),
-            &[
-                Boundary::new(5, 0),
-                Boundary::new(9, 0),
-                Boundary::new(11, 0)
-            ],
+            &[Boundary::new(5, 0), Boundary::new(11, 0)],
         );
 
         // Test with element at the beginning and text afterward
@@ -978,7 +1060,7 @@ mod tests {
             ],
         );
 
-        // Test with a large element that forces wrapping by itself
+        // Test with a large element that forces wrapping by itself; the space after it hangs on its row
         assert_eq!(
             wrapper
                 .wrap_line(
@@ -994,7 +1076,7 @@ mod tests {
             &[
                 Boundary::new(6, 0),
                 Boundary::new(11, 0),
-                Boundary::new(12, 0),
+                Boundary::new(13, 0),
                 Boundary::new(18, 0)
             ],
         );
@@ -1008,7 +1090,7 @@ mod tests {
                     IndentAdjustment::default()
                 )
                 .collect::<Vec<_>>(),
-            &[Boundary::new(12, 0),], // special chars above take up 3, 2 and 3 bytes, so boundary ends up at 12
+            &[Boundary::new(13, 0),], // special chars above take up 3, 2 and 3 bytes, so the space is at 12, and it hangs, so the boundary ends up at 13
         );
     }
 
@@ -1688,10 +1770,10 @@ mod tests {
         // When base_indent + extra fits within wrap width (6 + 2 + 2 <= 10),
         // the extra indent is applied and not clamped.
         //
-        // Expected wrapped lines (10 columns):
+        // Expected wrapped lines (10 columns); the space after "cd" and "ef" hangs past the edge:
         //   |      ab  |  (row 0: 6 spaces + "ab ", len 9)
-        //   |        cd|  (row 1: 8 spaces + "cd", len 10)
-        //   |        ef|  (row 2: 8 spaces + "ef", len 10)
+        //   |        cd|  (row 1: 8 spaces + "cd" and a hanging space)
+        //   |        ef|  (row 2: 8 spaces + "ef" and a hanging space)
         //   |        gh|  (row 3: 8 spaces + "gh", len 10)
         assert_eq!(
             wrapper
@@ -1703,8 +1785,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             &[
                 Boundary::new(9, 8),
-                Boundary::new(11, 8),
-                Boundary::new(13, 8),
+                Boundary::new(12, 8),
                 Boundary::new(15, 8),
             ]
         );
