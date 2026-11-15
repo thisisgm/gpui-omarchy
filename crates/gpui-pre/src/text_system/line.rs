@@ -145,6 +145,7 @@ impl ShapedLine {
         paint_line(
             origin,
             &self.layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -169,6 +170,7 @@ impl ShapedLine {
         paint_line_background(
             origin,
             &self.layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -398,6 +400,7 @@ impl LineLayout {
         paint_line(
             origin,
             self,
+            "",
             line_height,
             align,
             align_width,
@@ -427,6 +430,7 @@ impl LineLayout {
         paint_line_background(
             origin,
             self,
+            "",
             line_height,
             align,
             align_width,
@@ -474,6 +478,7 @@ impl WrappedLine {
         paint_line(
             origin,
             &self.layout.unwrapped_layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -505,6 +510,7 @@ impl WrappedLine {
         paint_line_background(
             origin,
             &self.layout.unwrapped_layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -521,6 +527,7 @@ impl WrappedLine {
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
+    text: &str,
     line_height: Pixels,
     align: TextAlign,
     align_width: Option<Pixels>,
@@ -539,6 +546,7 @@ fn paint_line(
     let line_bounds = line_paint_bounds(
         origin,
         layout,
+        text,
         line_height,
         align,
         align_width,
@@ -562,6 +570,7 @@ fn paint_line(
                 px(0.0),
                 &align,
                 layout,
+                text,
                 wraps.peek(),
             ),
             origin.y,
@@ -572,7 +581,7 @@ fn paint_line(
         // Each visual line moves as one unit in a mirrored window, with its decorations.
         let line = |origin, width| Bounds::new(origin, size(width, line_height));
         let mut unit = window.enter_text_unit(
-            line(glyph_origin, line_width(layout, px(0.), wraps.peek())),
+            line(glyph_origin, line_width(layout, text, px(0.), wraps.peek())),
             true,
         );
         for (run_ix, run) in layout.runs.iter().enumerate() {
@@ -631,6 +640,7 @@ fn paint_line(
                         glyph.position.x,
                         &align,
                         layout,
+                        text,
                         wraps.peek(),
                     );
                     glyph_origin.y += line_height;
@@ -638,7 +648,7 @@ fn paint_line(
                     unit = window.enter_text_unit(
                         line(
                             glyph_origin,
-                            line_width(layout, glyph.position.x, wraps.peek()),
+                            line_width(layout, text, glyph.position.x, wraps.peek()),
                         ),
                         true,
                     );
@@ -810,6 +820,7 @@ fn paint_line(
 fn paint_line_background(
     origin: Point<Pixels>,
     layout: &LineLayout,
+    text: &str,
     line_height: Pixels,
     align: TextAlign,
     align_width: Option<Pixels>,
@@ -821,6 +832,7 @@ fn paint_line_background(
     let line_bounds = line_paint_bounds(
         origin,
         layout,
+        text,
         line_height,
         align,
         align_width,
@@ -839,6 +851,7 @@ fn paint_line_background(
                 px(0.0),
                 &align,
                 layout,
+                text,
                 wraps.peek(),
             ),
             origin.y,
@@ -847,7 +860,7 @@ fn paint_line_background(
         let mut max_glyph_size = size(px(0.), px(0.));
         let line = |origin, width| Bounds::new(origin, size(width, line_height));
         let mut unit = window.enter_text_unit(
-            line(glyph_origin, line_width(layout, px(0.), wraps.peek())),
+            line(glyph_origin, line_width(layout, text, px(0.), wraps.peek())),
             false,
         );
         for (run_ix, run) in layout.runs.iter().enumerate() {
@@ -884,6 +897,7 @@ fn paint_line_background(
                         glyph.position.x,
                         &align,
                         layout,
+                        text,
                         wraps.peek(),
                     );
                     glyph_origin.y += line_height;
@@ -891,7 +905,7 @@ fn paint_line_background(
                     unit = window.enter_text_unit(
                         line(
                             glyph_origin,
-                            line_width(layout, glyph.position.x, wraps.peek()),
+                            line_width(layout, text, glyph.position.x, wraps.peek()),
                         ),
                         false,
                     );
@@ -974,6 +988,7 @@ fn paint_line_background(
 fn line_paint_bounds(
     origin: Point<Pixels>,
     layout: &LineLayout,
+    text: &str,
     line_height: Pixels,
     align: TextAlign,
     align_width: Option<Pixels>,
@@ -992,16 +1007,10 @@ fn line_paint_bounds(
 
     let align_width = align_width.unwrap_or(layout.width);
     let mut row_start = Pixels::ZERO;
-    let row_ends = wrap_boundaries
-        .iter()
-        .map(|boundary| {
-            layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
-                .position
-                .x
-        })
-        .chain([layout.width]);
-    for (row, row_end) in row_ends.enumerate() {
-        let width = row_end - row_start;
+    let mut wraps = wrap_boundaries.iter();
+    for row in 0..=wrap_boundaries.len() {
+        let wrap = wraps.next();
+        let width = line_width(layout, text, row_start, wrap.as_ref());
         let offset = match align {
             TextAlign::Left => Pixels::ZERO,
             TextAlign::Center => (align_width - width) / 2.,
@@ -1011,22 +1020,35 @@ fn line_paint_bounds(
             point(origin.x + offset, origin.y + line_height * row as f32),
             size(width, line_height),
         ));
-        row_start = row_end;
+        if let Some(wrap) = wrap {
+            row_start = layout.runs[wrap.run_ix].glyphs[wrap.glyph_ix].position.x;
+        }
     }
     bounds
 }
 
 /// The width of the visual line that starts at `last_glyph_x` and ends at the next wrap or the layout's end.
+/// A wrapped row ends before the spaces that hang at its end, so they never count against its alignment.
 fn line_width(
     layout: &LineLayout,
+    text: &str,
     last_glyph_x: Pixels,
     wrap_boundary: Option<&&WrapBoundary>,
 ) -> Pixels {
-    let end_of_line = if let Some(WrapBoundary { run_ix, glyph_ix }) = wrap_boundary {
-        layout.runs[*run_ix].glyphs[*glyph_ix].position.x
-    } else {
-        layout.width
+    let Some(WrapBoundary { run_ix, glyph_ix }) = wrap_boundary else {
+        return layout.width - last_glyph_x;
     };
+    let mut end_of_line = layout.runs[*run_ix].glyphs[*glyph_ix].position.x;
+    let row_glyphs = layout.runs[..*run_ix]
+        .iter()
+        .flat_map(|run| run.glyphs.iter())
+        .chain(layout.runs[*run_ix].glyphs[..*glyph_ix].iter());
+    for glyph in row_glyphs.rev() {
+        if glyph.position.x < last_glyph_x || text.as_bytes().get(glyph.index) != Some(&b' ') {
+            break;
+        }
+        end_of_line = glyph.position.x;
+    }
     end_of_line - last_glyph_x
 }
 
@@ -1036,9 +1058,10 @@ fn aligned_origin_x(
     last_glyph_x: Pixels,
     align: &TextAlign,
     layout: &LineLayout,
+    text: &str,
     wrap_boundary: Option<&&WrapBoundary>,
 ) -> Pixels {
-    let line_width = line_width(layout, last_glyph_x, wrap_boundary);
+    let line_width = line_width(layout, text, last_glyph_x, wrap_boundary);
 
     match align {
         TextAlign::Left => origin.x,
@@ -1092,6 +1115,64 @@ mod tests {
     }
 
     #[test]
+    fn test_hanging_spaces_do_not_count_in_a_row_width() {
+        let glyphs: Vec<(usize, f32)> = (0..11).map(|ix| (ix, ix as f32 * 10.)).collect();
+        // "Address bar" wrapped before "bar", so the first row ends with a space that hangs past a 75px room.
+        let line = make_shaped_line("Address bar", &glyphs, 110., &[]);
+        let wrap = WrapBoundary {
+            run_ix: 0,
+            glyph_ix: 8,
+        };
+        assert_eq!(
+            line_width(&line.layout, &line.text, px(0.), Some(&&wrap)),
+            px(70.)
+        );
+        assert_eq!(line_width(&line.layout, &line.text, px(80.), None), px(30.));
+        let origin = point(px(10.), px(20.));
+        for (align, first_row_x) in [
+            (TextAlign::Left, 10.),
+            (TextAlign::Center, 12.5),
+            (TextAlign::Right, 15.),
+        ] {
+            assert_eq!(
+                aligned_origin_x(
+                    origin,
+                    px(75.),
+                    px(0.),
+                    &align,
+                    &line.layout,
+                    &line.text,
+                    Some(&&wrap),
+                ),
+                px(first_row_x),
+                "{align:?}",
+            );
+        }
+        // Right aligned, neither row reaches left of the room.
+        let bounds = line_paint_bounds(
+            origin,
+            &line.layout,
+            &line.text,
+            px(16.),
+            TextAlign::Right,
+            Some(px(75.)),
+            &[wrap],
+        );
+        assert_eq!(bounds.origin.x, origin.x);
+
+        // A row of only indent ends where it starts, and the trim never reaches the row before it.
+        let indent = make_shaped_line("    ab", &glyphs[..6], 60., &[]);
+        let second = WrapBoundary {
+            run_ix: 0,
+            glyph_ix: 4,
+        };
+        assert_eq!(
+            line_width(&indent.layout, &indent.text, px(20.), Some(&&second)),
+            px(0.)
+        );
+    }
+
+    #[test]
     fn test_aligned_line_paint_bounds() {
         let line = make_shaped_line("abcd", &[(0, 0.), (1, 10.), (2, 20.), (3, 30.)], 40., &[]);
         let origin = point(px(10.), px(20.));
@@ -1124,6 +1205,7 @@ mod tests {
                     line_paint_bounds(
                         origin,
                         &line.layout,
+                        &line.text,
                         line_height,
                         align,
                         align_width.map(px),
@@ -1143,6 +1225,7 @@ mod tests {
                 line_paint_bounds(
                     origin,
                     &empty.layout,
+                    &empty.text,
                     line_height,
                     align,
                     Some(px(100.)),
@@ -1432,6 +1515,7 @@ mod tests {
                 paint_line(
                     origin,
                     &wrapped.unwrapped_layout,
+                    &wrapped.text,
                     line_height,
                     TextAlign::Left,
                     Some(px(16.)),

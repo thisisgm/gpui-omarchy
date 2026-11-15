@@ -248,7 +248,10 @@ impl LineLayout {
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
             let width = next_x - last_boundary_x;
 
-            if width > wrap_width && boundary > last_boundary {
+            // A space past the edge after the first word hangs on its row, as in `LineWrapper::wrap_line`, so no row
+            // starts with it; the row breaks before the next word instead.
+            let hangs = ch == ' ' && first_non_whitespace_ix.is_some();
+            if width > wrap_width && boundary > last_boundary && !hangs {
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
                     && boundaries.len() >= max_lines.saturating_sub(1)
@@ -1186,5 +1189,67 @@ mod tests {
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
+    }
+
+    /// A one-run layout of ASCII `text` with every glyph 10px wide.
+    fn monospaced(text: &str) -> LineLayout {
+        let glyphs = (0..text.len())
+            .map(|ix| glyph_at(ix as f32 * 10., ix))
+            .collect();
+        LineLayout {
+            width: px(text.len() as f32 * 10.),
+            len: text.len(),
+            ..make_layout(glyphs)
+        }
+    }
+
+    /// The rows `text` wraps into at `wrap_width`, each row the text between two wrap boundaries.
+    fn wrapped_rows(text: &str, wrap_width: f32) -> Vec<String> {
+        let layout = monospaced(text);
+        let mut starts = layout
+            .compute_wrap_boundaries(text, px(wrap_width), None)
+            .iter()
+            .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index)
+            .collect::<Vec<_>>();
+        starts.insert(0, 0);
+        starts.push(text.len());
+        starts
+            .windows(2)
+            .map(|row| text[row[0]..row[1]].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn test_wrap_hangs_a_space_that_overflows() {
+        // "Address" fills 70px of 75; the space after it overflows on its own and hangs on the first row.
+        assert_eq!(wrapped_rows("Address bar", 75.), ["Address ", "bar"]);
+        // The word before the overflowing space fits, so it stays on its row instead of moving down.
+        assert_eq!(wrapped_rows("ab cd ef", 55.), ["ab cd ", "ef"]);
+        // Every space of a run past the edge hangs, and the next row starts at the next word.
+        assert_eq!(wrapped_rows("ab   cd", 25.), ["ab   ", "cd"]);
+        // A space that fits still breaks before the next word as before.
+        assert_eq!(wrapped_rows("ab cd", 35.), ["ab ", "cd"]);
+    }
+
+    #[test]
+    fn test_wrap_leading_whitespace_still_breaks() {
+        // Before the first word nothing hangs, so an indent wider than the room still breaks.
+        assert_eq!(wrapped_rows("    ab", 25.), ["  ", "  ", "ab"]);
+    }
+
+    #[test]
+    fn test_wrap_no_row_starts_with_a_space() {
+        let text = "Show the address bar above the list";
+        for wrap_width in (30..=text.len() * 10).step_by(5) {
+            let rows = wrapped_rows(text, wrap_width as f32);
+            assert_eq!(rows.concat(), text);
+            for row in &rows[1..] {
+                assert!(!row.starts_with(' '), "{rows:?} at {wrap_width}");
+            }
+            for row in &rows {
+                let ink = row.trim_end_matches(' ').len() as f32 * 10.;
+                assert!(ink <= wrap_width as f32, "{rows:?} at {wrap_width}");
+            }
+        }
     }
 }
