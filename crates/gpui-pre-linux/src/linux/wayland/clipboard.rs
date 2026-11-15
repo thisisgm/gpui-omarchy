@@ -95,7 +95,7 @@ impl BytePermit {
     }
     fn reserve(&mut self, bytes: usize) -> Result<(), ClipboardReadError> {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|total| *total <= BYTE_LIMIT)
             })
             .map_err(|_| ClipboardReadError::TooLarge)?;
