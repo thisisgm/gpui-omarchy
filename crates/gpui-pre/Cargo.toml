@@ -75,6 +75,7 @@ stacker = ["dep:stacksafe"]
 test-support = [
     "collections/test-support",
     "http_client/test-support",
+    "scheduler/test-support",
     "wayland",
     "x11",
     "proptest",
