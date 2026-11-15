@@ -3911,7 +3911,10 @@ mod drag_origin_tests {
             assert!(window.start_keyboard_external_drag(cx));
             assert!(!cx.has_active_drag());
             assert!(window.cancel_drag(cx));
-            assert!(!window.cancel_drag(cx), "the native session is consumed once");
+            assert!(
+                !window.cancel_drag(cx),
+                "the native session is consumed once"
+            );
             assert_eq!(delivered.get(), 0, "Ended must not re-enter the App update");
             assert!(pending.get(), "native hand-off must wait for the old Ended");
             let view = cx.new(|_| Empty);
@@ -3937,18 +3940,31 @@ mod drag_origin_tests {
                 }),
                 cx,
             );
-            assert_eq!(resolved.get(), 0, "pending Ended must not consume a pointer resolver");
+            assert_eq!(
+                resolved.get(),
+                0,
+                "pending Ended must not consume a pointer resolver"
+            );
             assert!(!window.start_keyboard_external_drag(cx));
-            assert!(cx.has_active_drag(), "the replacement remains available for retry");
+            assert!(
+                cx.has_active_drag(),
+                "the replacement remains available for retry"
+            );
         })
         .unwrap();
         event_loop
             .dispatch(std::time::Duration::ZERO, &mut ())
             .unwrap();
         assert_eq!(delivered.get(), 1);
-        assert!(!pending.get(), "native hand-off resumes after Ended dispatch");
+        assert!(
+            !pending.get(),
+            "native hand-off resumes after Ended dispatch"
+        );
         cx.update_window(window.into(), |_, window, cx| {
-            assert!(cx.has_active_drag(), "old Ended must preserve the replacement drag");
+            assert!(
+                cx.has_active_drag(),
+                "old Ended must preserve the replacement drag"
+            );
             assert!(window.start_keyboard_external_drag(cx));
         })
         .unwrap();
@@ -3966,7 +3982,11 @@ mod drag_origin_tests {
         cx.update(|cx| {
             assert_eq!(cx.active_drag_cursor_style(), Some(CursorStyle::Crosshair));
         });
-        assert_eq!(resolved.get(), 1, "the refused hand-off keeps its resolved payload");
+        assert_eq!(
+            resolved.get(),
+            1,
+            "the refused hand-off keeps its resolved payload"
+        );
         event_loop
             .dispatch(std::time::Duration::ZERO, &mut ())
             .unwrap();
