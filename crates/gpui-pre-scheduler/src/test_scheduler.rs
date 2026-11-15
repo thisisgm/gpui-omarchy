@@ -29,13 +29,28 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(any(test, feature = "test-support"), not(target_family = "wasm")))]
+mod lock_order;
+
 const PENDING_TRACES_VAR_NAME: &str = "PENDING_TRACES";
 
+/// Lock order: `state` before `rng`; the reverse deadlocks against a wake from another thread.
 pub struct TestScheduler {
     clock: Arc<TestClock>,
     rng: Arc<Mutex<StdRng>>,
     state: Arc<Mutex<SchedulerState>>,
     thread: Thread,
+    #[cfg(all(any(test, feature = "test-support"), not(target_family = "wasm")))]
+    lock_order_probe: Mutex<Option<Arc<lock_order::LockOrderProbe>>>,
+}
+
+/// A lock boundary where the lock-order check can hold a scheduler path.
+#[derive(Clone, Copy)]
+enum LockOrderPoint {
+    /// A timed block between its state and RNG acquisitions.
+    TimedWait,
+    /// A wake scheduling a runnable while it holds the state lock.
+    WakeHoldingState,
 }
 
 impl TestScheduler {
@@ -110,9 +125,9 @@ impl TestScheduler {
         });
         let waker = unsafe { Waker::new(Box::into_raw(waker) as *const (), &WAKER_VTABLE) };
         let max_ticks = if timeout.is_some() {
-            self.rng
-                .lock()
-                .random_range(self.state.lock().timeout_ticks.clone())
+            let timeout_ticks = self.state.lock().timeout_ticks.clone();
+            self.lock_order_point(LockOrderPoint::TimedWait);
+            self.rng.lock().random_range(timeout_ticks)
         } else {
             usize::MAX
         };
@@ -181,7 +196,23 @@ impl TestScheduler {
             })),
             clock: Arc::new(TestClock::new()),
             thread: thread::current(),
+            #[cfg(all(any(test, feature = "test-support"), not(target_family = "wasm")))]
+            lock_order_probe: Mutex::new(None),
         }
+    }
+
+    /// Holds this path at a lock boundary while the lock-order check is armed; otherwise returns at once.
+    fn lock_order_point(&self, point: LockOrderPoint) {
+        // The probe is cloned out first, so its lock is never held while a path waits at a boundary.
+        #[cfg(all(any(test, feature = "test-support"), not(target_family = "wasm")))]
+        {
+            let probe = self.lock_order_probe.lock().clone();
+            if let Some(probe) = probe {
+                probe.reach(point);
+            }
+        }
+        #[cfg(not(all(any(test, feature = "test-support"), not(target_family = "wasm"))))]
+        let _ = point;
     }
 
     pub fn end_test(&self) {
@@ -607,6 +638,7 @@ impl Scheduler for TestScheduler {
     fn schedule_local(&self, session_id: SessionId, runnable: Runnable<RunnableMeta>) {
         assert_correct_thread(&self.thread, &self.state);
         let mut state = self.state.lock();
+        self.lock_order_point(LockOrderPoint::WakeHoldingState);
         let ix = if state.randomize_order {
             let start_ix = state
                 .runnables
@@ -639,6 +671,7 @@ impl Scheduler for TestScheduler {
     ) {
         assert_correct_thread(&self.thread, &self.state);
         let mut state = self.state.lock();
+        self.lock_order_point(LockOrderPoint::WakeHoldingState);
         let ix = if state.randomize_order {
             self.rng.lock().random_range(0..=state.runnables.len())
         } else {
@@ -904,8 +937,7 @@ pub struct Yield(usize);
 pub struct SharedRng(Arc<Mutex<StdRng>>);
 
 impl SharedRng {
-    /// Lock the inner RNG for direct access. Use this when you need multiple
-    /// random operations without re-locking between each one.
+    /// Lock the RNG for several draws; never call into the scheduler while holding the guard.
     pub fn lock(&self) -> MutexGuard<'_, StdRng> {
         self.0.lock()
     }
