@@ -523,7 +523,7 @@ impl TextSystem {
     pub fn prepare_text_epoch(&self, config: TextEpochConfig) -> Result<TextEpochTask> {
         let mut queue = self.epoch_queue.lock();
         let generation = NEXT_TEXT_EPOCH
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 (value <= FONT_INDEX_MASK).then_some(value + 1)
             })
             .map_err(|_| anyhow!("text epoch generation exhausted"))?;

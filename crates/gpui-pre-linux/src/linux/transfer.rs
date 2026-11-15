@@ -30,7 +30,7 @@ pub(crate) struct TransferPool(Arc<AtomicUsize>);
 impl TransferPool {
     pub fn acquire(&self) -> Result<TransferPermit, ClipboardReadError> {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < 16).then_some(count + 1)
             })
             .map(|_| TransferPermit { pool: self.clone() })
