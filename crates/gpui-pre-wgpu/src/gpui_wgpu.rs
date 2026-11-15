@@ -1,8 +1,8 @@
 mod cosmic_text_system;
-#[cfg(not(target_family = "wasm"))]
-mod gpu_fence;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod fontconfig_on_demand;
+#[cfg(not(target_family = "wasm"))]
+mod gpu_fence;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;
