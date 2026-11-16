@@ -248,8 +248,7 @@ impl LineLayout {
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
             let width = next_x - last_boundary_x;
 
-            // A space past the edge after the first word hangs on its row, as in `LineWrapper::wrap_line`, so no row
-            // starts with it; the row breaks before the next word instead.
+            // A space past the edge after the first word hangs on its row, as in `LineWrapper::wrap_line`.
             let hangs = ch == ' ' && first_non_whitespace_ix.is_some();
             if width > wrap_width && boundary > last_boundary && !hangs {
                 // When used line_clamp, we should limit the number of lines.
@@ -1227,6 +1226,8 @@ mod tests {
         assert_eq!(wrapped_rows("ab cd ef", 55.), ["ab cd ", "ef"]);
         // Every space of a run past the edge hangs, and the next row starts at the next word.
         assert_eq!(wrapped_rows("ab   cd", 25.), ["ab   ", "cd"]);
+        // A space at the end of the text hangs too, so it never makes a row of its own.
+        assert_eq!(wrapped_rows("Address ", 75.), ["Address "]);
         // A space that fits still breaks before the next word as before.
         assert_eq!(wrapped_rows("ab cd", 35.), ["ab ", "cd"]);
     }

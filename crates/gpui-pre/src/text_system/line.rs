@@ -145,7 +145,7 @@ impl ShapedLine {
         paint_line(
             origin,
             &self.layout,
-            &self.text,
+            "", // Never wrapped, so no space hangs.
             line_height,
             align,
             align_width,
@@ -170,7 +170,7 @@ impl ShapedLine {
         paint_line_background(
             origin,
             &self.layout,
-            &self.text,
+            "", // Never wrapped, so no space hangs.
             line_height,
             align,
             align_width,
@@ -400,7 +400,7 @@ impl LineLayout {
         paint_line(
             origin,
             self,
-            "",
+            "", // Never wrapped, so no space hangs.
             line_height,
             align,
             align_width,
@@ -430,7 +430,7 @@ impl LineLayout {
         paint_line_background(
             origin,
             self,
-            "",
+            "", // Never wrapped, so no space hangs.
             line_height,
             align,
             align_width,
@@ -1027,22 +1027,24 @@ fn line_paint_bounds(
     bounds
 }
 
-/// The width of the visual line that starts at `last_glyph_x` and ends at the next wrap or the layout's end.
-/// A wrapped row ends before the spaces that hang at its end, so they never count against its alignment.
+/// The width of the row from `last_glyph_x` to the next wrap or the end, less the spaces of `text` hanging at its end.
 fn line_width(
     layout: &LineLayout,
     text: &str,
     last_glyph_x: Pixels,
     wrap_boundary: Option<&&WrapBoundary>,
 ) -> Pixels {
-    let Some(WrapBoundary { run_ix, glyph_ix }) = wrap_boundary else {
-        return layout.width - last_glyph_x;
+    let (whole_runs, tail, mut end_of_line) = match wrap_boundary {
+        Some(WrapBoundary { run_ix, glyph_ix }) => {
+            let run = &layout.runs[*run_ix].glyphs;
+            (*run_ix, &run[..*glyph_ix], run[*glyph_ix].position.x)
+        }
+        None => (layout.runs.len(), &[][..], layout.width),
     };
-    let mut end_of_line = layout.runs[*run_ix].glyphs[*glyph_ix].position.x;
-    let row_glyphs = layout.runs[..*run_ix]
+    let row_glyphs = layout.runs[..whole_runs]
         .iter()
         .flat_map(|run| run.glyphs.iter())
-        .chain(layout.runs[*run_ix].glyphs[..*glyph_ix].iter());
+        .chain(tail);
     for glyph in row_glyphs.rev() {
         if glyph.position.x < last_glyph_x || text.as_bytes().get(glyph.index) != Some(&b' ') {
             break;
@@ -1159,6 +1161,25 @@ mod tests {
             &[wrap],
         );
         assert_eq!(bounds.origin.x, origin.x);
+
+        // A space that hangs at the end of wrapped text never counts in the last row either.
+        let trailing = make_shaped_line("Address ", &glyphs[..8], 80., &[]);
+        assert_eq!(
+            line_width(&trailing.layout, &trailing.text, px(0.), None),
+            px(70.)
+        );
+        let bounds = line_paint_bounds(
+            origin,
+            &trailing.layout,
+            &trailing.text,
+            px(16.),
+            TextAlign::Right,
+            Some(px(75.)),
+            &[],
+        );
+        assert_eq!(bounds.origin.x, origin.x);
+        // Without text, as for a line that never wraps, the space still counts.
+        assert_eq!(line_width(&trailing.layout, "", px(0.), None), px(80.));
 
         // A row of only indent ends where it starts, and the trim never reaches the row before it.
         let indent = make_shaped_line("    ab", &glyphs[..6], 60., &[]);
