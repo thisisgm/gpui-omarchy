@@ -1723,6 +1723,8 @@ pub(super) mod tests {
         assert_eq!(wrapped_rows("ab cd ef", 55.), ["ab cd ", "ef"]);
         // Every space of a run past the edge hangs, and the next row starts at the next word.
         assert_eq!(wrapped_rows("ab   cd", 25.), ["ab   ", "cd"]);
+        // A space at the end of the text hangs too, so it never makes a row of its own.
+        assert_eq!(wrapped_rows("Address ", 75.), ["Address "]);
         // A space that fits still breaks before the next word as before.
         assert_eq!(wrapped_rows("ab cd", 35.), ["ab ", "cd"]);
     }
