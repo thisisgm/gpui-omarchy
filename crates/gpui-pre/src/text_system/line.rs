@@ -145,7 +145,7 @@ impl ShapedLine {
         paint_line(
             origin,
             &self.layout,
-            &self.text,
+            "", // Never wrapped, so no space hangs.
             line_height,
             align,
             align_width,
@@ -170,7 +170,7 @@ impl ShapedLine {
         paint_line_background(
             origin,
             &self.layout,
-            &self.text,
+            "", // Never wrapped, so no space hangs.
             line_height,
             align,
             align_width,
@@ -400,7 +400,7 @@ impl LineLayout {
         paint_line(
             origin,
             self,
-            "",
+            "", // Never wrapped, so no space hangs.
             line_height,
             align,
             align_width,
@@ -430,7 +430,7 @@ impl LineLayout {
         paint_line_background(
             origin,
             self,
-            "",
+            "", // Never wrapped, so no space hangs.
             line_height,
             align,
             align_width,
@@ -478,11 +478,13 @@ impl WrappedLine {
         self.paint_rows(
             origin,
             line_height,
-            |origin, layout, decorations, boundaries| {
+            align,
+            align_width,
+            |origin, layout, text, align, decorations, boundaries| {
                 paint_line(
                     origin,
                     layout,
-                    if self.bidi_rows.is_empty() { &self.text } else { "" },
+                    text,
                     line_height,
                     align,
                     align_width,
@@ -516,11 +518,13 @@ impl WrappedLine {
         self.paint_rows(
             origin,
             line_height,
-            |origin, layout, decorations, boundaries| {
+            align,
+            align_width,
+            |origin, layout, text, align, decorations, boundaries| {
                 paint_line_background(
                     origin,
                     layout,
-                    if self.bidi_rows.is_empty() { &self.text } else { "" },
+                    text,
                     line_height,
                     align,
                     align_width,
@@ -537,17 +541,27 @@ impl WrappedLine {
         &self,
         origin: Point<Pixels>,
         line_height: Pixels,
+        align: TextAlign,
+        align_width: Option<Pixels>,
         mut paint: impl FnMut(
             Point<Pixels>,
             &LineLayout,
+            &str,
+            TextAlign,
             &[DecorationRun],
             &[WrapBoundary],
         ) -> Result<()>,
     ) -> Result<()> {
         if self.bidi_rows.is_empty() {
+            let hangs = !self.wrap_boundaries.is_empty()
+                || self
+                    .wrap_width
+                    .is_some_and(|width| self.unwrapped_layout.width > width);
             return paint(
                 origin,
                 &self.unwrapped_layout,
+                if hangs { &self.text } else { "" },
+                align,
                 &self.decoration_runs,
                 &self.wrap_boundaries,
             );
@@ -569,9 +583,13 @@ impl WrappedLine {
                     pending = decorations.next().cloned();
                 }
             }
+            let row_text = &self.text[row.start..row.start + row.layout.len];
+            let row_x = aligned_bidi_row_x(origin.x, &row.layout, row_text, align, align_width);
             paint(
-                point(origin.x, origin.y + line_height * ix),
+                point(row_x, origin.y + line_height * ix),
                 &row.layout,
+                "",
+                TextAlign::Left,
                 &row_decorations,
                 &[],
             )?;
@@ -1102,22 +1120,24 @@ fn line_paint_bounds(
     bounds
 }
 
-/// The width of the visual line that starts at `last_glyph_x` and ends at the next wrap or the layout's end.
-/// A wrapped row ends before the spaces that hang at its end, so they never count against its alignment.
+/// The width of the row from `last_glyph_x` to the next wrap or the end, less the spaces of `text` hanging at its end.
 fn line_width(
     layout: &LineLayout,
     text: &str,
     last_glyph_x: Pixels,
     wrap_boundary: Option<&&WrapBoundary>,
 ) -> Pixels {
-    let Some(WrapBoundary { run_ix, glyph_ix }) = wrap_boundary else {
-        return layout.width - last_glyph_x;
+    let (whole_runs, tail, mut end_of_line) = match wrap_boundary {
+        Some(WrapBoundary { run_ix, glyph_ix }) => {
+            let run = &layout.runs[*run_ix].glyphs;
+            (*run_ix, &run[..*glyph_ix], run[*glyph_ix].position.x)
+        }
+        None => (layout.runs.len(), &[][..], layout.width),
     };
-    let mut end_of_line = layout.runs[*run_ix].glyphs[*glyph_ix].position.x;
-    let row_glyphs = layout.runs[..*run_ix]
+    let row_glyphs = layout.runs[..whole_runs]
         .iter()
         .flat_map(|run| run.glyphs.iter())
-        .chain(layout.runs[*run_ix].glyphs[..*glyph_ix].iter());
+        .chain(tail);
     for glyph in row_glyphs.rev() {
         if glyph.position.x < last_glyph_x || text.as_bytes().get(glyph.index) != Some(&b' ') {
             break;
@@ -1125,6 +1145,41 @@ fn line_width(
         end_of_line = glyph.position.x;
     }
     end_of_line - last_glyph_x
+}
+
+// Logical trailing spaces can be on either visual edge of a bidi row.
+fn aligned_bidi_row_x(
+    origin: Pixels,
+    layout: &LineLayout,
+    text: &str,
+    align: TextAlign,
+    align_width: Option<Pixels>,
+) -> Pixels {
+    if align == TextAlign::Left {
+        return origin;
+    }
+    let ink_end = text.trim_end_matches(' ').len();
+    let mut left = Pixels::ZERO;
+    let mut right = layout.width;
+    if ink_end < text.len() && ink_end > 0 {
+        let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs).peekable();
+        left = layout.width;
+        right = Pixels::ZERO;
+        while let Some(glyph) = glyphs.next() {
+            if glyph.index < ink_end {
+                left = left.min(glyph.position.x);
+                let end = glyphs.peek().map_or(layout.width, |next| next.position.x);
+                right = right.max(end);
+            }
+        }
+    }
+    let remaining = align_width.unwrap_or(layout.width) - (right - left);
+    origin - left
+        + if align == TextAlign::Center {
+            remaining / 2.
+        } else {
+            remaining
+        }
 }
 
 fn aligned_origin_x(
@@ -1207,6 +1262,26 @@ mod tests {
     }
 
     #[test]
+    fn bidi_alignment_excludes_logical_trailing_spaces_on_the_visual_left() {
+        let line = make_shaped_line(
+            " \u{05d0}\u{05d1} ",
+            &[(5, 0.), (3, 10.), (1, 20.), (0, 30.)],
+            40.,
+            &[],
+        );
+        for (align, expected) in [
+            (TextAlign::Left, 10.),
+            (TextAlign::Center, 10.),
+            (TextAlign::Right, 20.),
+        ] {
+            assert_eq!(
+                aligned_bidi_row_x(px(10.), &line.layout, &line.text, align, Some(px(50.))),
+                px(expected)
+            );
+        }
+    }
+
+    #[test]
     fn test_hanging_spaces_do_not_count_in_a_row_width() {
         let glyphs: Vec<(usize, f32)> = (0..11).map(|ix| (ix, ix as f32 * 10.)).collect();
         // "Address bar" wrapped before "bar", so the first row ends with a space that hangs past a 75px room.
@@ -1251,6 +1326,25 @@ mod tests {
             &[wrap],
         );
         assert_eq!(bounds.origin.x, origin.x);
+
+        // A space that hangs at the end of wrapped text never counts in the last row either.
+        let trailing = make_shaped_line("Address ", &glyphs[..8], 80., &[]);
+        assert_eq!(
+            line_width(&trailing.layout, &trailing.text, px(0.), None),
+            px(70.)
+        );
+        let bounds = line_paint_bounds(
+            origin,
+            &trailing.layout,
+            &trailing.text,
+            px(16.),
+            TextAlign::Right,
+            Some(px(75.)),
+            &[],
+        );
+        assert_eq!(bounds.origin.x, origin.x);
+        // Without text, as for a line that never wraps, the space still counts.
+        assert_eq!(line_width(&trailing.layout, "", px(0.), None), px(80.));
 
         // A row of only indent ends where it starts, and the trim never reaches the row before it.
         let indent = make_shaped_line("    ab", &glyphs[..6], 60., &[]);
