@@ -113,6 +113,14 @@ impl rwh::HasDisplayHandle for RawWindow {
     }
 }
 
+fn layer_shell_protocol_size(size: Size<Pixels>) -> Size<u32> {
+    size.map(|dimension| f32::from(dimension) as u32)
+}
+
+fn layer_shell_drawable_size(size: Size<Pixels>) -> Size<Pixels> {
+    size.map(|dimension| px(f32::from(dimension).max(1.0)))
+}
+
 #[derive(Debug)]
 struct InProgressConfigure {
     size: Option<Size<Pixels>>,
@@ -199,9 +207,8 @@ impl WaylandSurfaceState {
                 surface.id(),
             );
 
-            let width = f32::from(params.bounds.size.width);
-            let height = f32::from(params.bounds.size.height);
-            layer_surface.set_size(width as u32, height as u32);
+            let requested_size = layer_shell_protocol_size(params.bounds.size);
+            layer_surface.set_size(requested_size.width, requested_size.height);
 
             layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
             layer_surface.set_keyboard_interactivity(
@@ -457,10 +464,8 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.set_window_geometry(x, y, width, height);
             }
-            WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
-                // cannot set window position of a layer surface
-                layer_surface.set_size(width as u32, height as u32);
-            }
+            // The requested layer-shell size is independent of the configured drawable size.
+            WaylandSurfaceState::LayerShell(_) => {}
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.set_window_geometry(x, y, width, height);
             }
@@ -598,6 +603,10 @@ impl WaylandWindowState {
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
     ) -> anyhow::Result<Self> {
+        let mut bounds = options.bounds;
+        if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
+            bounds.size = layer_shell_drawable_size(bounds.size);
+        }
         // Start in the alpha mode the decorations and background applied right after opening produce, so neither rebuilds the pipelines.
         let initially_transparent = draws_transparent(
             settled_decorations(
@@ -618,8 +627,8 @@ impl WaylandWindowState {
             };
             let config = WgpuSurfaceConfig {
                 size: Size {
-                    width: DevicePixels(f32::from(options.bounds.size.width) as i32),
-                    height: DevicePixels(f32::from(options.bounds.size.height) as i32),
+                    width: DevicePixels(f32::from(bounds.size.width) as i32),
+                    height: DevicePixels(f32::from(bounds.size.height) as i32),
                 },
                 transparent: initially_transparent,
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
@@ -658,7 +667,7 @@ impl WaylandWindowState {
             outputs: HashMap::default(),
             display: None,
             renderer: Some(renderer),
-            bounds: options.bounds,
+            bounds,
             scale: 1.0,
             input_handler: None,
             decorations: WindowDecorations::Client,
@@ -667,7 +676,7 @@ impl WaylandWindowState {
             maximized: false,
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
-            window_bounds: options.bounds,
+            window_bounds: bounds,
             in_progress_configure: None,
             resize_throttle: false,
             client,
@@ -782,6 +791,37 @@ fn draws_transparent(
     background: WindowBackgroundAppearance,
 ) -> bool {
     decorations == WindowDecorations::Client || background != WindowBackgroundAppearance::Opaque
+}
+
+#[cfg(test)]
+mod layer_shell_size_tests {
+    use super::{layer_shell_drawable_size, layer_shell_protocol_size};
+    use gpui::{px, size};
+
+    #[test]
+    fn layer_shell_protocol_size_preserves_compositor_dimensions() {
+        assert_eq!(
+            layer_shell_protocol_size(size(px(0.), px(128.))),
+            size(0, 128)
+        );
+        assert_eq!(
+            layer_shell_protocol_size(size(px(128.), px(0.))),
+            size(128, 0)
+        );
+        assert_eq!(layer_shell_protocol_size(size(px(0.), px(0.))), size(0, 0));
+    }
+
+    #[test]
+    fn layer_shell_drawable_size_has_a_positive_minimum() {
+        assert_eq!(
+            layer_shell_drawable_size(size(px(0.), px(128.))),
+            size(px(1.), px(128.))
+        );
+        assert_eq!(
+            layer_shell_drawable_size(size(px(0.), px(0.))),
+            size(px(1.), px(1.))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2527,6 +2567,17 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
+        {
+            let mut state = self.borrow_mut();
+            if let Some(layer_surface) = state.surface_state.layer_surface() {
+                let requested_size = layer_shell_protocol_size(size);
+                layer_surface.set_size(requested_size.width, requested_size.height);
+                // Wait for configure before changing the drawable size.
+                state.commit_surface();
+                return;
+            }
+        }
+
         let state = self.borrow();
         let state_ptr = self.0.clone();
 
