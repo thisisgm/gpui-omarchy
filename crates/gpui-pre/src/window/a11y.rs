@@ -213,6 +213,11 @@ impl A11y {
         self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
     }
 
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn set_active_for_test(&mut self, active: bool) {
+        self.active_flag.store(active, Ordering::SeqCst);
+    }
+
     pub(crate) fn is_enabled(&self) -> bool {
         !self.force_disabled
     }

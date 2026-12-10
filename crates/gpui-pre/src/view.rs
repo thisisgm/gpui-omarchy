@@ -533,6 +533,7 @@ fn prepaint_view(
                     && element_state.cache_key.text_style == text_style
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && !window.is_a11y_active()
                 {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
@@ -636,4 +637,152 @@ fn paint_component(
     window.with_id(ElementId::Name(name.into()), |window| {
         element.as_mut().unwrap().paint(window, cx);
     });
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::{
+        AppContext, FocusHandle, InteractiveElement as _, ParentElement as _,
+        StatefulInteractiveElement as _, Styled as _, TestAppContext, div, px, size,
+    };
+    use accesskit::{Action, ActionRequest, NodeId, Role, TreeId};
+    use std::{cell::Cell, rc::Rc};
+
+    struct CachedButton {
+        focus: FocusHandle,
+        clicks: Rc<Cell<usize>>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for CachedButton {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let clicks = self.clicks.clone();
+            div()
+                .size_full()
+                .id("cached-a11y-button")
+                .role(Role::Button)
+                .aria_label("Cached Action")
+                .track_focus(&self.focus)
+                .on_a11y_action(Action::Click, move |_, _, _| clicks.set(clicks.get() + 1))
+        }
+    }
+
+    struct ParentView {
+        child: Entity<CachedButton>,
+        tick: usize,
+    }
+
+    impl Render for ParentView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let style = div().w(px(64.)).h(px(32.)).style().clone();
+            div()
+                .child(div().id(("tick", self.tick)))
+                .child(self.child.clone().cached(style))
+        }
+    }
+
+    fn focused_button(window: &Window) -> Option<NodeId> {
+        let tree: serde_json::Value =
+            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+        let (id, node) = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, node)| node["aria"]["label"] == "Cached Action")?;
+        assert_eq!(node["aria"]["role"], "Button");
+        assert_eq!(tree["gpui_focus"], id.as_str());
+        Some(NodeId(
+            node["accesskit_id"].as_str().unwrap().parse().unwrap(),
+        ))
+    }
+
+    fn click_button(node: NodeId, window: &mut Window, cx: &mut App) {
+        window.handle_a11y_action(
+            ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: node,
+                data: None,
+            },
+            cx,
+        );
+    }
+
+    #[gpui::test]
+    fn cached_view_rebuilds_accessibility_each_frame(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, cx| ParentView {
+            child: cx.new(|cx| CachedButton {
+                focus: cx.focus_handle(),
+                clicks: clicks.clone(),
+                renders: renders.clone(),
+            }),
+            tick: 0,
+        });
+
+        window
+            .update(cx, |parent, window, cx| {
+                let focus = parent.child.read(cx).focus.clone();
+                focus.focus(window, cx);
+            })
+            .unwrap();
+        let button = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.a11y.set_active_for_test(true);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let button = focused_button(window).expect("first frame exposes the button");
+                assert_eq!(
+                    window.a11y.node_bounds[&button].size,
+                    size(px(64.), px(32.))
+                );
+                click_button(button, window, cx);
+                button
+            })
+            .unwrap();
+        assert_eq!(clicks.get(), 1, "first frame registers the click listener");
+
+        window
+            .update(cx, |parent, _, cx| {
+                parent.tick += 1;
+                cx.notify();
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let second_button = focused_button(window);
+            click_button(button, window, cx);
+            assert_eq!(
+                (second_button, clicks.get()),
+                (Some(button), 2),
+                "second frame retains the button and its click listener"
+            );
+            assert_eq!(
+                window.a11y.node_bounds[&button].size,
+                size(px(64.), px(32.))
+            );
+            window.a11y.set_active_for_test(false);
+        })
+        .unwrap();
+
+        let before = renders.get();
+        for _ in 0..2 {
+            window
+                .update(cx, |parent, _, cx| {
+                    parent.tick += 1;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+        assert_eq!(
+            renders.get(),
+            before,
+            "inactive frames reuse the view cache"
+        );
+    }
 }
