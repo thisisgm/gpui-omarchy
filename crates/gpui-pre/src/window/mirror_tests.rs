@@ -119,6 +119,24 @@ fn a_mirrored_backdrop_blur_reflects_with_its_mask_and_corners(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn backdrop_blur_paint_rejects_invalid_or_oversized_device_radii(cx: &mut TestAppContext) {
+    let (plain, _, _) = frames(cx, 2., |window, _| {
+        for radius in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            129.,
+            128.,
+        ] {
+            window.paint_backdrop_blur(bounds(10., 20., 50., 30.), Corners::default(), px(radius));
+        }
+    });
+    assert_eq!(plain.backdrop_blurs.len(), 1);
+    assert_eq!(plain.backdrop_blurs[0].radius.0, 256.);
+}
+
+#[gpui::test]
 fn a_mirrored_mask_clips_the_reflected_side(cx: &mut TestAppContext) {
     let (plain, mirrored, width) = frames(cx, 1., |window, _| {
         window.with_content_mask(

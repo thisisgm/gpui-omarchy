@@ -99,6 +99,9 @@ impl Scene {
         let order = match &primitive {
             // A blur orders after everything its gaussian reads and all its open layers hold.
             Primitive::BackdropBlur(blur) => {
+                if !BackdropBlur::supports_radius(blur.radius) {
+                    return;
+                }
                 let sampled_bounds = blur.sampled_bounds();
                 let drawn_before = self
                     .layer_stack
@@ -659,6 +662,12 @@ pub struct BackdropBlur {
 const BACKDROP_BLUR_REACH: f32 = 3.;
 
 impl BackdropBlur {
+    /// Whether the radius is positive, finite, and at most 256 device pixels.
+    pub fn supports_radius(radius: ScaledPixels) -> bool {
+        // This caps the downsample shader at a 64 by 64 grid per shrunk pixel.
+        radius.0.is_finite() && radius.0 > 0. && radius.0 <= 256.
+    }
+
     /// How far the gaussian reads around the bounds.
     pub fn sampled_bounds(&self) -> Bounds<ScaledPixels> {
         self.bounds.dilate(self.radius * BACKDROP_BLUR_REACH)

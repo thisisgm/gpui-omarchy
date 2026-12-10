@@ -1223,6 +1223,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn paint_rows_splits_decorations_at_bidi_row_boundaries() {
+        let text = "\u{05d0}\u{05d1} \u{05d2}\u{05d3} \u{05d4}\u{05d5}";
+        let background = Some(hsla(0.5, 1., 0.5, 1.));
+        let underline = Some(UnderlineStyle {
+            thickness: px(1.),
+            ..Default::default()
+        });
+        let runs = [
+            TextRun {
+                len: 2,
+                ..Default::default()
+            },
+            TextRun {
+                len: 10,
+                background_color: background,
+                underline,
+                ..Default::default()
+            },
+            TextRun {
+                len: 2,
+                ..Default::default()
+            },
+        ];
+        let system = crate::WindowTextSystem::new(Arc::new(crate::TextSystem::new(Arc::new(
+            crate::NoopTextSystem::new(),
+        ))));
+        let width = px(30.);
+        let lines = system
+            .shape_text(text.into(), px(16.), &runs, Some(width), None)
+            .unwrap();
+        let line = &lines[0];
+        let mut painted = Vec::new();
+        line.paint_rows(
+            point(px(0.), px(0.)),
+            px(20.),
+            TextAlign::Left,
+            Some(width),
+            |origin, layout, _, _, decorations, boundaries| {
+                assert!(boundaries.is_empty());
+                painted.push((
+                    origin.y,
+                    layout.len,
+                    decorations
+                        .iter()
+                        .map(|run| (run.len, run.background_color, run.underline))
+                        .collect::<Vec<_>>(),
+                ));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            painted,
+            [
+                (px(0.), 5, vec![(2, None, None), (3, background, underline)]),
+                (px(20.), 5, vec![(5, background, underline)]),
+                (
+                    px(40.),
+                    4,
+                    vec![(2, background, underline), (2, None, None)]
+                ),
+            ]
+        );
+    }
+
     /// Helper: build a ShapedLine from glyph descriptors without the platform text system.
     /// Each glyph is described as (byte_index, x_position).
     fn make_shaped_line(

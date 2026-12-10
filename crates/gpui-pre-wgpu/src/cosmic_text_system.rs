@@ -2755,7 +2755,8 @@ mod tests {
             assert_eq!(position(first.len()).y, px(0.), "{text}");
             let second_start = first.len() + second.chars().next().unwrap().len_utf8();
             assert_eq!(position(second_start).y, line_height, "{text}");
-            assert_eq!(position(text.len() - 1).y, line_height, "{text}");
+            let last_char = text.char_indices().next_back().unwrap().0;
+            assert_eq!(position(last_char).y, line_height, "{text}");
             assert!(
                 position(0).x > position(first.find(' ').unwrap() + 1).x,
                 "{text}"
@@ -2768,10 +2769,7 @@ mod tests {
                 assert!(position(second_start).x < position(first.len() + latin.len() - 1).x);
                 assert!(position(second_start).x > position(text.find(rtl_word).unwrap()).x);
             } else {
-                assert!(
-                    position(second_start).x > position(text.len() - 1).x,
-                    "{text}"
-                );
+                assert!(position(second_start).x > position(last_char).x, "{text}");
             }
 
             let clamped = text_system.shape_text(

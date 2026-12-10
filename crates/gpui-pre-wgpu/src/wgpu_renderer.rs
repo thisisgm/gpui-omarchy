@@ -182,12 +182,15 @@ impl PixelRect {
 const BACKDROP_MAX_SHRUNK_SIGMA: f32 = 4.;
 
 /// Frame pixels per shrunk pixel for a blur of `sigma`, a power of two.
-fn backdrop_downscale(sigma: f32) -> u32 {
+fn backdrop_downscale(sigma: ScaledPixels) -> Option<u32> {
+    if !BackdropBlur::supports_radius(sigma) {
+        return None;
+    }
     let mut scale = 1;
-    while sigma >= BACKDROP_MAX_SHRUNK_SIGMA * scale as f32 {
+    while sigma.0 >= BACKDROP_MAX_SHRUNK_SIGMA * scale as f32 {
         scale *= 2;
     }
-    scale
+    Some(scale)
 }
 
 #[repr(C)]
@@ -2378,6 +2381,9 @@ impl WgpuRendererCore {
         if !frame.usage().contains(wgpu::TextureUsages::COPY_SRC) {
             return;
         }
+        let Some(scale) = backdrop_downscale(blur.radius) else {
+            return;
+        };
         let frame_size = (frame.width(), frame.height());
         let drawn = blur.bounds.intersect(&blur.content_mask.bounds);
         let (Some(target), Some(region)) = (
@@ -2389,8 +2395,6 @@ impl WgpuRendererCore {
         let Some(textures) = self.resources.backdrop_textures.as_ref() else {
             return;
         };
-        let sigma = blur.radius.0;
-        let scale = backdrop_downscale(sigma);
         let shrunk = PixelRect {
             x: 0,
             y: 0,
@@ -2428,7 +2432,7 @@ impl WgpuRendererCore {
             source_clamp: shrunk.sample_clamp(),
             target_size: [frame_size.0 as f32, frame_size.1 as f32],
             scale: scale as f32,
-            sigma: sigma / scale as f32,
+            sigma: blur.radius.0 / scale as f32,
             ..Default::default()
         };
         let pipelines = &self.resources.pipelines;
@@ -3678,7 +3682,8 @@ mod tests {
             bottom_right: 16.0.into(),
             bottom_left: 16.0.into(),
         };
-        blur.content_mask.bounds.size.height = 32.0.into();
+        // The render target rounds the mask out to pixel 31, whose center is outside it.
+        blur.content_mask.bounds.size.height = 31.25.into();
         let image = render_blurred_edge(blur)?;
         // Inside: the edge is soft.
         let [red, _, blue, _] = image.get_pixel(64, 24).0;
@@ -3688,7 +3693,7 @@ mod tests {
         );
         // In the rounded corner, and below the content mask, it stays sharp.
         assert_pixel(&image, 64, 0, BLUE);
-        assert_pixel(&image, 64, 48, BLUE);
+        assert_pixel(&image, 64, 31, BLUE);
         Ok(())
     }
 
@@ -3734,10 +3739,18 @@ mod tests {
 
     #[test]
     fn backdrop_downscale_keeps_the_shrunk_gaussian_narrow() {
-        assert_eq!(backdrop_downscale(1.0), 1);
-        assert_eq!(backdrop_downscale(4.0), 2);
-        assert_eq!(backdrop_downscale(8.0), 4);
-        assert_eq!(backdrop_downscale(40.0), 16);
+        assert_eq!(backdrop_downscale(1.0.into()), Some(1));
+        assert_eq!(backdrop_downscale(4.0.into()), Some(2));
+        assert_eq!(backdrop_downscale(8.0.into()), Some(4));
+        assert_eq!(backdrop_downscale(40.0.into()), Some(16));
+        assert_eq!(backdrop_downscale(256.0.into()), Some(128));
+    }
+
+    #[test]
+    fn backdrop_downscale_rejects_invalid_or_oversized_radii() {
+        for radius in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 257., f32::MAX] {
+            assert_eq!(backdrop_downscale(radius.into()), None, "{radius}");
+        }
     }
 
     #[cfg(target_os = "linux")]

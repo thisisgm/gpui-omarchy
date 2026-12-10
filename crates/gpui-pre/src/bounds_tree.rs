@@ -563,7 +563,7 @@ impl PageTree {
 
         let mut split = None;
         let leaf_page = &mut self.leaf_pages[leaf_index];
-        // Replace a contained entry when the new key is at least as great.
+        // A contained entry with a key no greater can never decide a future query.
         if let Some(slot) = leaf_page.subsumed_slot(&bounds, key) {
             leaf_page.update_slot(slot, bounds, key);
         } else if !leaf_page.is_full() {
