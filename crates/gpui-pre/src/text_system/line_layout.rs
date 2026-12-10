@@ -1450,6 +1450,45 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn shape_bidi_rows_rebases_an_opposite_direction_row() {
+        let text = "\u{05d0}\u{05d1} abc";
+        let row_start = "\u{05d0}\u{05d1} ".len();
+        let cache = LineLayoutCache::new(Arc::new(crate::NoopTextSystem::new()), Arc::default());
+        let mut unwrapped = make_layout(vec![glyph_at(0., 0), glyph_at(10., row_start)]);
+        unwrapped.len = text.len();
+        let rows = cache.shape_bidi_rows(
+            text,
+            unwrapped.font_size,
+            &[FontRun {
+                font_id: FontId(0),
+                len: text.len(),
+            }],
+            &unwrapped,
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 1,
+            }],
+            &BidiInfo::new(text, None),
+        );
+
+        assert_eq!(rows.len(), 2);
+        for (row, start, len) in [(&rows[0], 0, row_start), (&rows[1], row_start, 3)] {
+            assert_eq!((row.start, row.layout.len), (start, len));
+            assert!(row.rtl);
+            assert_eq!(row.layout.ascent, unwrapped.ascent);
+            assert_eq!(row.layout.descent, unwrapped.descent);
+        }
+        // The layout backend sees the RTL mark, but the painted row has only its own bytes.
+        let glyphs = &rows[1].layout.runs[0].glyphs;
+        assert!(glyphs.is_sorted_by_key(|glyph| glyph.position.x));
+        assert!(glyphs[0].position.x > Pixels::ZERO);
+        assert_eq!(
+            glyphs.iter().map(|glyph| glyph.index).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+    }
+
     fn bidi_row(
         start: usize,
         glyphs: &[(f32, usize)],
@@ -1556,8 +1595,11 @@ pub(super) mod tests {
             ..Default::default()
         };
         let height = px(10.);
-        let sliver = point(px(1.2), height + px(1.));
-        assert_eq!(layout.index_for_position(sliver, height), Err(3));
+        let hit = |x| layout.index_for_position(point(px(x), height + px(1.)), height);
+        assert_eq!(hit(0.9), Ok(2));
+        for x in [1., 1.2, 1.49, 1.5] {
+            assert_eq!(hit(x), Err(3), "row-local x={x}");
+        }
     }
 
     #[test]

@@ -497,7 +497,8 @@ impl LineWrapper {
             width += char_width;
 
             if line < max_lines - 1 {
-                // Before the last line: replicate wrap_line's boundary logic.
+                // Count width-driven wraps here. Only LF counts as a physical line break,
+                // matching shape_text's line splitting.
                 if width > wrap_width
                     && ix > last_wrap_ix
                     && grapheme_start
@@ -1606,6 +1607,33 @@ mod tests {
             "Should end with ellipsis since there's more content: '{}'",
             truncated
         );
+    }
+
+    #[test]
+    fn truncate_wrapped_line_counts_mandatory_newlines_with_room_to_spare() {
+        let mut wrapper = build_wrapper();
+        let text = "ab\ncd\nef";
+        let runs = generate_test_runs(&[1, 3, 4]);
+        let width = px(1_000.);
+        let boundaries = wrapper
+            .wrap_line(
+                &[LineFragment::text(text)],
+                width,
+                IndentAdjustment::default(),
+            )
+            .collect::<Vec<_>>();
+        assert_eq!(boundaries, [Boundary::new(3, 0), Boundary::new(6, 0)]);
+
+        let (truncated, clipped_runs) =
+            wrapper.truncate_wrapped_line(text.into(), width, 2, "...", &runs, TruncateFrom::End);
+        assert_eq!(truncated.as_ref(), "ab\ncd...");
+        assert_eq!(
+            clipped_runs.iter().map(|run| run.len).sum::<usize>(),
+            truncated.len()
+        );
+        let (fits, _) =
+            wrapper.truncate_wrapped_line(text.into(), width, 3, "...", &runs, TruncateFrom::End);
+        assert_eq!(fits.as_ref(), text);
     }
 
     #[test]
