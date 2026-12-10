@@ -4,11 +4,9 @@ use crate::{
     AppContext as _, Bounds, ContentMask, DecorationRun, DevicePixels, Font, FontId, FontMetrics,
     FontRun, GlyphId, LineLayout, NoopTextSystem, Pixels, PlatformTextSystem, RenderGlyphParams,
     SharedString, Size, TestAppContext, TestDispatcher, TextAlign, TextRenderingMode, TextRun,
-    UnderlineStyle, Window, WrapBoundary, WrappedLine, WrappedLineLayout, black, font, point, px,
-    red, size,
+    UnderlineStyle, Window, black, font, point, px, red, size,
 };
 use anyhow::Result;
-use smallvec::SmallVec;
 use std::{borrow::Cow, cell::Cell, rc::Rc, sync::Arc};
 
 // The no-op text system's layout, with a raster box per glyph so a painted line leaves sprites.
@@ -161,20 +159,22 @@ fn mirrored_wrapped_lines_move_one_visual_line_at_a_time() {
         let line = line(window, "abcde", 0..0);
         let wrap_x = line.layout.runs[0].glyphs[3].position.x.0;
         widths.set((wrap_x, line.width.0 - wrap_x));
-        let wrapped = WrappedLine {
-            layout: Arc::new(WrappedLineLayout {
-                unwrapped_layout: line.layout.clone(),
-                wrap_boundaries: SmallVec::from_buf([WrapBoundary {
-                    run_ix: 0,
-                    glyph_ix: 3,
-                }]),
-                wrap_width: Some(px(100.)),
-                ..Default::default()
-            }),
-            text: line.text.clone(),
-            decoration_runs: line.decoration_runs.to_vec(),
-        };
-        wrapped
+        let wrapped = window
+            .text_system()
+            .shape_text(
+                line.text.clone(),
+                px(16.),
+                &[TextRun {
+                    len: line.text.len(),
+                    font: font(".ZedMono"),
+                    color: black(),
+                    ..TextRun::default()
+                }],
+                Some(px(wrap_x)),
+                None,
+            )
+            .unwrap();
+        wrapped[0]
             .paint(
                 point(px(20.), px(0.)),
                 px(20.),
