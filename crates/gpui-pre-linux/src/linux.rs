@@ -53,7 +53,7 @@ pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::new(allowed_modes))
 }
 
-/// Prewarms a background Vulkan instance on Wayland/X11 unless headless.
+/// Prewarms Vulkan off-thread on Wayland/X11 unless `GPUI_HEADLESS` or `ZED_HEADLESS` is set; unused on GL, it is held until exit.
 pub fn prewarm_gpu() {
     #[cfg(any(feature = "wayland", feature = "x11"))]
     if !headless_env_set() {
