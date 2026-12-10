@@ -37,8 +37,7 @@ pub const LOADING_DELAY: Duration = Duration::from_millis(200);
 
 const MAX_REMOTE_IMAGE_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
 
-/// Covers the whole request, from sending it to reading the last byte of the body.
-/// The app's `HttpClient` enforces it.
+/// Covers the whole request through the final body byte via `HttpClient`.
 const REMOTE_IMAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 const MAX_LOCAL_IMAGE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
@@ -1196,8 +1195,7 @@ mod tests {
             }
         }
 
-        /// A body that panics if read past `prefix`. A broken read cap then fails the test
-        /// instead of exhausting memory.
+        /// Panics past `prefix` so a broken read cap fails without exhausting memory.
         fn prefix_then_unreadable(prefix: Vec<u8>) -> AsyncBody {
             AsyncBody::from_reader(futures::AsyncReadExt::chain(
                 futures::io::Cursor::new(prefix),
