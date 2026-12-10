@@ -69,7 +69,6 @@ x11 = [
     "x11rb",
     "xkbcommon/x11",
     "xim",
-    "filedescriptor",
     "open",
     "scap?/x11",
 ]
@@ -108,6 +107,9 @@ default-features = false
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.bytemuck]
 version = "1"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.async-process]
+version = "2.5"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.calloop]
 version = "0.14.3"
@@ -193,9 +195,6 @@ features = [
     "const_new",
 ]
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.smol]
-version = "2.0"
-
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.strum]
 version = "0.28"
 features = ["derive"]
@@ -271,6 +270,9 @@ package = "zed-xim"
 version = "0.8"
 optional = true
 default-features = false
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies.filedescriptor]
+version = "0.8.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies.gpui]
 path = "../gpui-pre"

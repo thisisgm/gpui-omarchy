@@ -5,8 +5,7 @@
 use ashpd::desktop::settings::{ColorScheme, Settings};
 use calloop::channel::{Channel, Sender};
 use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
-use futures::future::BoxFuture;
-use smol::stream::StreamExt;
+use futures::{StreamExt, future::BoxFuture};
 
 use gpui::{BackgroundExecutor, Task, WindowAppearance};
 
