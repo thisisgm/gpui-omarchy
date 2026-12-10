@@ -1,9 +1,10 @@
 // A mirrored window reflects boxes, moves an unmirrored region whole, and maps pointer input back.
 use crate::{
     AnyElement, App, AppContext as _, Bounds, ContentMask, Context, Corners, Edges, Element,
-    GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, Modifiers,
-    MouseButton, MouseExitEvent, ParentElement as _, Pixels, Render, ScrollDelta, ScrollWheelEvent,
-    Styled as _, TestAppContext, Window, black, canvas, deferred, div, fill, point, px, red, size,
+    GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
+    MAX_BACKDROP_BLUR_RADIUS, Modifiers, MouseButton, MouseExitEvent, ParentElement as _, Pixels,
+    Render, ScrollDelta, ScrollWheelEvent, Styled as _, TestAppContext, Window, black, canvas,
+    deferred, div, fill, point, px, red, size,
 };
 use std::{cell::Cell, cell::RefCell, rc::Rc};
 
@@ -119,21 +120,30 @@ fn a_mirrored_backdrop_blur_reflects_with_its_mask_and_corners(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn backdrop_blur_paint_rejects_invalid_or_oversized_device_radii(cx: &mut TestAppContext) {
+fn backdrop_blur_paint_rejects_invalid_device_radii_and_clamps_large_ones(cx: &mut TestAppContext) {
     let (plain, _, _) = frames(cx, 2., |window, _| {
         for radius in [
+            0.0,
+            -4.0,
             f32::NAN,
             f32::INFINITY,
             f32::NEG_INFINITY,
-            f32::MAX,
-            129.,
-            128.,
+            150.0,
+            MAX_BACKDROP_BLUR_RADIUS / 2.0,
+            6.0,
         ] {
             window.paint_backdrop_blur(bounds(10., 20., 50., 30.), Corners::default(), px(radius));
         }
     });
-    assert_eq!(plain.backdrop_blurs.len(), 1);
-    assert_eq!(plain.backdrop_blurs[0].radius.0, 256.);
+    let radii: Vec<_> = plain
+        .backdrop_blurs
+        .iter()
+        .map(|blur| blur.radius.0)
+        .collect();
+    assert_eq!(
+        radii,
+        [MAX_BACKDROP_BLUR_RADIUS, MAX_BACKDROP_BLUR_RADIUS, 12.0]
+    );
 }
 
 #[gpui::test]

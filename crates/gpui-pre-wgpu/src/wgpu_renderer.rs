@@ -181,16 +181,14 @@ impl PixelRect {
 /// Widest gaussian a pass samples, in shrunk pixels, so a wide blur costs no more taps.
 const BACKDROP_MAX_SHRUNK_SIGMA: f32 = 4.;
 
-/// Frame pixels per shrunk pixel for a blur of `sigma`, a power of two.
-fn backdrop_downscale(sigma: ScaledPixels) -> Option<u32> {
-    if !BackdropBlur::supports_radius(sigma) {
-        return None;
-    }
+/// Returns the bounded radius and frame pixels per shrunk pixel, a power of two.
+fn backdrop_downscale(sigma: ScaledPixels) -> Option<(ScaledPixels, u32)> {
+    let sigma = BackdropBlur::clamp_radius(sigma)?;
     let mut scale = 1;
     while sigma.0 >= BACKDROP_MAX_SHRUNK_SIGMA * scale as f32 {
         scale *= 2;
     }
-    Some(scale)
+    Some((sigma, scale))
 }
 
 #[repr(C)]
@@ -2381,9 +2379,10 @@ impl WgpuRendererCore {
         if !frame.usage().contains(wgpu::TextureUsages::COPY_SRC) {
             return;
         }
-        let Some(scale) = backdrop_downscale(blur.radius) else {
+        let Some((radius, scale)) = backdrop_downscale(blur.radius) else {
             return;
         };
+        let blur = BackdropBlur { radius, ..*blur };
         let frame_size = (frame.width(), frame.height());
         let drawn = blur.bounds.intersect(&blur.content_mask.bounds);
         let (Some(target), Some(region)) = (
@@ -3739,17 +3738,23 @@ mod tests {
 
     #[test]
     fn backdrop_downscale_keeps_the_shrunk_gaussian_narrow() {
-        assert_eq!(backdrop_downscale(1.0.into()), Some(1));
-        assert_eq!(backdrop_downscale(4.0.into()), Some(2));
-        assert_eq!(backdrop_downscale(8.0.into()), Some(4));
-        assert_eq!(backdrop_downscale(40.0.into()), Some(16));
-        assert_eq!(backdrop_downscale(256.0.into()), Some(128));
+        let max = gpui::MAX_BACKDROP_BLUR_RADIUS;
+        for (radius, scale) in [(1.0, 1), (4.0, 2), (8.0, 4), (40.0, 16), (max, 128)] {
+            assert_eq!(
+                backdrop_downscale(radius.into()),
+                Some((radius.into(), scale))
+            );
+        }
     }
 
     #[test]
-    fn backdrop_downscale_rejects_invalid_or_oversized_radii() {
-        for radius in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 257., f32::MAX] {
+    fn backdrop_downscale_rejects_invalid_radii_and_clamps_large_ones() {
+        for radius in [0.0, -4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(backdrop_downscale(radius.into()), None, "{radius}");
+        }
+        let max = gpui::MAX_BACKDROP_BLUR_RADIUS;
+        for radius in [max + 1.0, f32::MAX] {
+            assert_eq!(backdrop_downscale(radius.into()), Some((max.into(), 128)));
         }
     }
 
