@@ -115,46 +115,48 @@ impl LineWrapper {
             .into_iter()
             .peekable();
         let mut graphemes = break_text
-            .grapheme_indices(true)
-            .map(|(index, _)| index)
+            .graphemes(true)
+            .map(|grapheme| (grapheme.len(), grapheme == " ", grapheme == "\n"))
             .collect::<Vec<_>>()
-            .into_iter()
-            .peekable();
+            .into_iter();
         let mut candidates = fragments
             .iter()
             .flat_map(|fragment| fragment.wrap_boundary_candidates());
         iter::from_fn(move || {
-            for candidate in candidates.by_ref() {
+            for (grapheme_len, is_space, is_newline) in graphemes.by_ref() {
                 let ix = index;
-                index += candidate.len_utf8();
                 let opportunity = break_at(&mut opportunities, break_index);
-                let grapheme_start = graphemes.next_if_eq(&break_index).is_some();
+                let end = break_index + grapheme_len;
+                let mut item_width = Pixels::ZERO;
+                while break_index < end {
+                    let candidate = candidates.next().expect("candidate for grapheme");
+                    index += candidate.len_utf8();
+                    match candidate {
+                        WrapBoundaryCandidate::Char { character } => {
+                            break_index += character.len_utf8();
+                            if character != '\n' {
+                                item_width += self.width_for_char(character);
+                            }
+                        }
+                        WrapBoundaryCandidate::Element { width, .. } => {
+                            break_index += 1;
+                            item_width += width;
+                        }
+                    }
+                }
+                if is_newline {
+                    continue;
+                }
                 if opportunity.is_some()
                     && last_non_whitespace_ix.is_some_and(|last| last >= last_wrap_ix)
                 {
                     last_candidate_ix = ix;
                     last_candidate_width = width;
                 }
-                let item_width = match candidate {
-                    WrapBoundaryCandidate::Char { character } => {
-                        break_index += character.len_utf8();
-                        if character == '\n' {
-                            continue;
-                        }
-                        if character != ' ' {
-                            first_non_whitespace_ix.get_or_insert(ix);
-                            last_non_whitespace_ix = Some(ix);
-                        }
-                        self.width_for_char(character)
-                    }
-                    WrapBoundaryCandidate::Element { width, .. } => {
-                        break_index += 1;
-                        first_non_whitespace_ix.get_or_insert(ix);
-                        last_non_whitespace_ix = Some(ix);
-                        width
-                    }
-                };
-
+                if !is_space {
+                    first_non_whitespace_ix.get_or_insert(ix);
+                    last_non_whitespace_ix = Some(ix);
+                }
                 if opportunity == Some(BreakOpportunity::Mandatory) && ix > last_wrap_ix {
                     last_wrap_ix = ix;
                     last_candidate_ix = 0;
@@ -163,14 +165,9 @@ impl LineWrapper {
                 }
                 width += item_width;
                 // Overflowing spaces stay on the row with the preceding word.
-                let hangs = matches!(candidate, WrapBoundaryCandidate::Char { character: ' ' })
-                    && last_non_whitespace_ix.is_some_and(|last| last >= last_wrap_ix);
-                if width > wrap_width
-                    && ix > last_wrap_ix
-                    && grapheme_start
-                    && !hangs
-                    && item_width > Pixels::ZERO
-                {
+                let hangs =
+                    is_space && last_non_whitespace_ix.is_some_and(|last| last >= last_wrap_ix);
+                if width > wrap_width && ix > last_wrap_ix && !hangs && item_width > Pixels::ZERO {
                     let wrap_at_candidate = last_candidate_ix > last_wrap_ix
                         && width - last_candidate_width <= wrap_width;
 
