@@ -36,11 +36,7 @@ fn headless_env_set() -> bool {
     std::env::var_os("GPUI_HEADLESS").is_some() || std::env::var_os("ZED_HEADLESS").is_some()
 }
 
-/// Returns the default platform implementation for the current OS.
-///
-/// A windowed platform connects to the display server the process environment names, or starts
-/// headless when it names none, and can switch between those modes later. A headless platform
-/// stays headless.
+/// Default platform; forces headless when `headless` or `GPUI_HEADLESS`/`ZED_HEADLESS` is set.
 pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
     if headless || headless_env_set() {
         linux_platform(WindowingModes::HEADLESS)
@@ -57,8 +53,7 @@ pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::new(allowed_modes))
 }
 
-/// With Wayland or X11, creates the Vulkan instance on a background thread unless
-/// `GPUI_HEADLESS` or `ZED_HEADLESS` is set. Unused on GL, it is held until exit.
+/// Prewarms a background Vulkan instance on Wayland/X11 unless headless.
 pub fn prewarm_gpu() {
     #[cfg(any(feature = "wayland", feature = "x11"))]
     if !headless_env_set() {

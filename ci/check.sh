@@ -43,7 +43,7 @@ check_doctest_exclusions() {
 
 run_gate cargo fmt --check
 run_gate cargo clippy --workspace --all-targets --locked --features "$ci_features" -- -D warnings
-# Compile integration targets with entity leak tracking.
+# Enable entity leak tracking for all test gates that link gpui-pre.
 export GPUI_LEAK_DETECTION=1
 run_gate cargo test --locked -p gpui-pre --features test-support --test uniform_list_fixed_size
 run_gate cargo test --workspace --locked --features "$ci_features" --lib --bins --tests --benches -- "${runtime_exclusions[@]}"
