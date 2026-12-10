@@ -1,31 +1,21 @@
 use crate::{Bounds, ScaledPixels};
 use std::cmp::{self, Ordering};
 
-/// Maximum entries per page. Eight lanes of each coordinate fit in two 16-byte
-/// aligned vectors for 32-bit coordinates.
+/// Eight 32-bit lanes per coordinate fit in two 16-byte vectors.
 const PAGE_CAPACITY: usize = 8;
 
-/// When a full page receives a ninth entry, this many entries stay in the
-/// original page and the rest move to a new sibling page.
+/// Number of entries that stay in the original page after a split.
 const SPLIT_LEFT_LEN: usize = 4;
 
-/// Bounds are stored in separate trees by size relative to everything inserted
-/// so far, so that large bounds don't inflate the pages holding small ones.
+/// Separate size tiers keep large bounds from inflating pages of small bounds.
 const TIER_COUNT: usize = 3;
 const LARGE_TIER_MIN_FRACTION: f32 = 0.25;
 const MEDIUM_TIER_MIN_FRACTION: f32 = 0.0625;
 
-/// Maps between `f32` bits and integers ordered exactly like
-/// [`f32::total_cmp`], which `ScaledPixels` uses for its ordering. The mapping
-/// is its own inverse.
-///
-/// As `i32`, negative floats already sort below non-negative ones, but in
-/// reverse order; flipping their low 31 bits corrects that.
-///
-/// If `ScaledPixels` stops ordering by `total_cmp`, this must change with it,
-/// or the tree's intersections will disagree with [`Bounds::intersects`].
+/// This self-inverse mapping makes integer order match [`f32::total_cmp`].
 #[inline]
 fn total_order_bits(bits: i32) -> i32 {
+    // Flip the low 31 bits of negative floats to reverse their signed integer order.
     bits ^ (((bits >> 31) as u32 >> 1) as i32)
 }
 
@@ -44,44 +34,24 @@ fn clamped_extent(min: f32, max: f32) -> f32 {
     if extent > 0.0 { extent } else { 0.0 }
 }
 
-/// The approximate length from `min` to `max`, or zero if `max` isn't greater.
-/// Only used to decide where bounds are stored.
+/// Approximate nonnegative extent used to place bounds in a size tier.
 fn heuristic_extent(min: i32, max: i32) -> f32 {
     clamped_extent(decode_scaled_pixels(min), decode_scaled_pixels(max))
 }
 
-/// The approximate midpoint of `min` and `max`. Only used to decide where
-/// bounds are stored.
+/// Approximate midpoint used to choose where to store bounds.
 fn heuristic_center(min: i32, max: i32) -> f32 {
     decode_scaled_pixels(min) * 0.5 + decode_scaled_pixels(max) * 0.5
 }
 
-/// A spatial tree optimized for finding the maximum key among intersecting bounds.
-///
-/// This is a paged R-tree specifically designed for assigning z-order to
-/// overlapping UI elements.
-///
-/// Every page stores its entries' bounds in structure-of-arrays lanes along with
-/// their keys sorted ascending, so searches can scan from the highest key down and
-/// stop as soon as no remaining entry can improve on the best match. Within each
-/// size tier, all leaf pages are at the same depth.
-///
-/// Bounds that can never affect a future query result are not stored: a new
-/// bounds contained in an intersecting bounds with an equal or greater key is
-/// dropped, and a stored bounds contained in a new bounds with an equal or greater
-/// key is overwritten by it.
-///
-/// Tiers, split axes and subtree choice only affect speed, never orderings.
-/// Search pruning requires each internal slot's key to equal its child's
-/// maximum key exactly, though its bounds may be looser.
+/// A paged R-tree that assigns draw order from the greatest intersecting key.
 #[derive(Debug, Default)]
 pub(crate) struct BoundsTree {
     /// From largest to smallest bounds.
     tiers: [PageTree; TIER_COUNT],
     /// The union of every stored bounds.
     scene_bounds: Option<NodeBounds>,
-    /// The bounds and key of a stored bounds with the greatest key, which answers
-    /// any query that intersects it without searching.
+    /// A leaf with the greatest key, which answers queries that intersect it directly.
     max_leaf: Option<(NodeBounds, Key)>,
     /// Reusable stack of the internal pages and slots visited while inserting.
     insert_path: Vec<PathStep>,
@@ -89,6 +59,7 @@ pub(crate) struct BoundsTree {
     search_stack: Vec<(NodeId, Key)>,
 }
 
+/// One size tier, with all leaf pages at the same depth.
 #[derive(Debug, Default)]
 struct PageTree {
     leaf_pages: Vec<LeafPage>,
@@ -160,12 +131,7 @@ struct PathStep {
     slot: usize,
 }
 
-/// Bounds stored as encoded corners.
-///
-/// Coordinates are stored as [`total_order_bits`] integers so comparisons match
-/// `ScaledPixels`'s `Ord` (`f32::total_cmp`). The corners are not reordered for
-/// negative sizes, so `intersects` agrees with [`Bounds::intersects`] for every
-/// input.
+/// Corners encoded in `ScaledPixels` order, preserving corner order for negative sizes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NodeBounds {
     min_x: i32,
@@ -250,13 +216,11 @@ impl BoundsLanes {
         self.max_y.swap(a, b);
     }
 
-    /// Returns a bit per slot, including unused slots, set when the slot
-    /// intersects `query`.
+    /// Returns one bit per intersecting slot, including unused slots.
     #[inline(always)]
     fn intersection_mask(&self, query: &NodeBounds) -> u8 {
         let mut mask = 0u8;
-        // Non-short-circuiting `&` keeps this loop branch-free so it can be
-        // vectorized across all lanes.
+        // Non-short-circuiting `&` keeps the loop branch-free for vectorization.
         for slot in 0..PAGE_CAPACITY {
             let hit = (self.min_x[slot] < query.max_x)
                 & (self.max_x[slot] > query.min_x)
@@ -292,13 +256,7 @@ struct Entry<Child> {
     child: Child,
 }
 
-/// Up to [`PAGE_CAPACITY`] entries, sorted ascending by key.
-///
-/// Never empty, since splits leave entries on both sides and nothing is removed.
-///
-/// In a leaf page, each entry is a stored bounds and its key. In an internal
-/// page, each entry is a child page with the union of its bounds and its
-/// maximum key.
+/// A nonempty page of up to [`PAGE_CAPACITY`] entries sorted by ascending key.
 #[derive(Clone, Debug)]
 struct Page<Child> {
     lanes: BoundsLanes,
@@ -388,8 +346,7 @@ impl<Child: Copy + Default> Page<Child> {
         self.restore_key_order(slot);
     }
 
-    /// Splits this full page and `extra` along the longer axis of their union,
-    /// keeping [`SPLIT_LEFT_LEN`] entries here and returning the rest as a new page.
+    /// Splits the entries and `extra` on their longer axis, keeping [`SPLIT_LEFT_LEN`] here.
     fn split(&mut self, extra: Entry<Child>) -> Self {
         debug_assert!(self.is_full());
         let mut entries: [Entry<Child>; PAGE_CAPACITY + 1] = std::array::from_fn(|slot| {
@@ -440,10 +397,7 @@ impl<Child: Copy + Default> Page<Child> {
 }
 
 impl LeafPage {
-    /// Finds a stored bounds that `bounds` with `key` makes redundant.
-    ///
-    /// Best effort: other pages aren't checked and only the first match is
-    /// replaced, so redundant bounds can remain.
+    /// Finds the first entry on this page contained by `bounds` with a key at most `key`.
     fn subsumed_slot(&self, bounds: &NodeBounds, key: Key) -> Option<usize> {
         (0..self.len())
             .find(|&slot| self.keys[slot] <= key && self.lanes.is_contained_by(slot, bounds))
@@ -500,7 +454,7 @@ impl InternalPage {
 #[inline(always)]
 fn highest_slot(mask: u8) -> usize {
     debug_assert_ne!(mask, 0, "callers skip pages with no intersecting slots");
-    7 - mask.leading_zeros() as usize
+    (u8::BITS - 1 - mask.leading_zeros()) as usize
 }
 
 /// A page that split while inserting, described for its parent.
@@ -540,6 +494,7 @@ impl PageTree {
         }
 
         while let Some((node, max_key)) = search_stack.pop() {
+            // Pruning requires each internal slot's key to equal its child's maximum key.
             if max_key <= *best {
                 continue;
             }
@@ -608,8 +563,7 @@ impl PageTree {
 
         let mut split = None;
         let leaf_page = &mut self.leaf_pages[leaf_index];
-        // The overwritten bounds is contained in the new one, whose key is at
-        // least as great, so it can never decide a future query.
+        // Replace a contained entry when the new key is at least as great.
         if let Some(slot) = leaf_page.subsumed_slot(&bounds, key) {
             leaf_page.update_slot(slot, bounds, key);
         } else if !leaf_page.is_full() {
@@ -641,13 +595,11 @@ impl PageTree {
         for step in insert_path.iter().rev() {
             let page = &mut self.internal_pages[step.page_index];
             let Some(Split { left, right }) = split.take() else {
-                // Neither this child's bounds nor its max key change, so no
-                // ancestor's does either.
+                // The child's bounds and max key are unchanged, so propagation can stop.
                 if key <= page.keys[step.slot] && page.lanes.slot_contains(step.slot, &bounds) {
                     break;
                 }
-                // Pages below only redistributed their contents, so this page
-                // gains exactly the new bounds.
+                // Splits below only redistributed entries, so this page gains the new bounds.
                 let merged_bounds = page.lanes.get(step.slot).union(&bounds);
                 let merged_key = cmp::max(page.keys[step.slot], key);
                 page.update_slot(step.slot, merged_bounds, merged_key);
@@ -696,8 +648,7 @@ impl BoundsTree {
         self.search_stack.clear();
     }
 
-    /// Inserts bounds and returns one more than the greatest intersecting draw
-    /// order, or one if no stored bounds intersect it.
+    /// Inserts bounds and returns one above the greatest intersecting draw order (default 0).
     pub fn insert(&mut self, new_bounds: Bounds<ScaledPixels>) -> u32 {
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
         let key = Key(self.find_max_key(&new_bounds).0 + 1);
@@ -829,8 +780,7 @@ mod tests {
             + 1
     }
 
-    /// Compares every insertion against a brute-force oracle and checks the
-    /// tree invariants periodically.
+    /// Compares each insert with a brute-force oracle and checks invariants periodically.
     fn assert_matches_oracle(tree: &mut BoundsTree, items: &[Bounds<ScaledPixels>], label: &str) {
         let mut inserted = Vec::with_capacity(items.len());
         for (item_index, &new_bounds) in items.iter().enumerate() {
@@ -1192,10 +1142,15 @@ mod tests {
     #[test]
     fn test_union_keeps_exact_corners() {
         let mut tree = BoundsTree::default();
+        // A large disjoint entry puts the next two inserts in the same small tier.
+        assert_eq!(tree.insert(bounds(-1000.0, 20.0, 1001.0, 1.0)), 1);
         assert_eq!(tree.insert(bounds(0.0, 0.0, 0.1, 10.0)), 1);
-        // Stored as an origin and size, the union of these would put its right
-        // edge at `-1000.0 + 1000.1`, which rounds to just below `0.1`.
         assert_eq!(tree.insert(bounds(-1000.0, 0.0, 1.0, 10.0)), 1);
+
+        // Rebuilding the right edge from origin and size rounds it below the query's left edge.
+        let small_tier = &tree.tiers[2];
+        assert_eq!(decode_scaled_pixels(small_tier.root_bounds.min_x), -1000.0);
+        assert_eq!(decode_scaled_pixels(small_tier.root_bounds.max_x), 0.1);
         assert_eq!(tree.insert(bounds(0.09999, 0.0, 1.0, 10.0)), 2);
     }
 

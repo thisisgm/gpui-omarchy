@@ -3128,8 +3128,7 @@ impl PartialOrd for ScaledPixels {
     }
 }
 
-// BoundsTree's total_order_bits encoding depends on this order matching
-// f32::total_cmp, including signed zero and NaN payloads.
+// bounds_tree::total_order_bits must match this f32::total_cmp order.
 impl Ord for ScaledPixels {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         self.0.total_cmp(&other.0)
