@@ -5128,12 +5128,9 @@ impl Window {
         if opacity <= 0. {
             return;
         }
-        let Some(radius) = BackdropBlur::clamp_radius(radius.scale(scale_factor)) else {
-            return;
-        };
         self.insert_primitive(BackdropBlur {
             order: 0,
-            radius,
+            radius: radius.scale(scale_factor),
             bounds: self.snap_bounds(bounds),
             corner_radii: corner_radii.scale(scale_factor),
             content_mask: self.snapped_content_mask(),
