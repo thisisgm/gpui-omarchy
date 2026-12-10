@@ -5113,8 +5113,7 @@ impl Window {
         }
     }
 
-    /// Blurs what was painted under `bounds`, like CSS `backdrop-filter: blur()`; paint phase only.
-    /// Radii outside the supported range after scaling to device pixels are ignored.
+    /// Blurs what was painted under `bounds` during paint, capping the radius in device pixels.
     pub fn paint_backdrop_blur(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -5126,10 +5125,12 @@ impl Window {
         // An element fading in fades its blur in with it.
         let opacity = self.element_opacity();
         let scale_factor = self.scale_factor();
-        let radius = radius.scale(scale_factor);
-        if !BackdropBlur::supports_radius(radius) || opacity <= 0. {
+        if opacity <= 0. {
             return;
         }
+        let Some(radius) = BackdropBlur::clamp_radius(radius.scale(scale_factor)) else {
+            return;
+        };
         self.insert_primitive(BackdropBlur {
             order: 0,
             radius,

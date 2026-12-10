@@ -96,12 +96,13 @@ impl Scene {
             return;
         }
 
-        let order = match &primitive {
+        let order = match &mut primitive {
             // A blur orders after everything its gaussian reads and all its open layers hold.
             Primitive::BackdropBlur(blur) => {
-                if !BackdropBlur::supports_radius(blur.radius) {
+                let Some(radius) = BackdropBlur::clamp_radius(blur.radius) else {
                     return;
-                }
+                };
+                blur.radius = radius;
                 let sampled_bounds = blur.sampled_bounds();
                 let drawn_before = self
                     .layer_stack
@@ -661,11 +662,16 @@ pub struct BackdropBlur {
 /// Standard deviations a blur's gaussian reads; shaders.wgsl `BACKDROP_REACH` matches it.
 const BACKDROP_BLUR_REACH: f32 = 3.;
 
+/// Maximum radius in device pixels, limiting downsampling to a 64 by 64 grid.
+pub const MAX_BACKDROP_BLUR_RADIUS: f32 = 256.0;
+
 impl BackdropBlur {
-    /// Whether the radius is positive, finite, and at most 256 device pixels.
-    pub fn supports_radius(radius: ScaledPixels) -> bool {
-        // This caps the downsample shader at a 64 by 64 grid per shrunk pixel.
-        radius.0.is_finite() && radius.0 > 0. && radius.0 <= 256.
+    /// Rejects invalid device radii and caps finite positive ones.
+    pub fn clamp_radius(radius: ScaledPixels) -> Option<ScaledPixels> {
+        if !radius.0.is_finite() || radius.0 <= 0.0 {
+            return None;
+        }
+        Some(ScaledPixels(radius.0.min(MAX_BACKDROP_BLUR_RADIUS)))
     }
 
     /// How far the gaussian reads around the bounds.
@@ -1070,6 +1076,28 @@ mod tests {
 
     fn kinds(scene: &Scene) -> Vec<String> {
         scene.batches().map(|batch| batch.label()).collect()
+    }
+
+    #[test]
+    fn insert_backdrop_blur_rejects_invalid_radii_and_clamps_large_ones() {
+        let mut scene = Scene::default();
+        let mut blur = blur(bounds(20., 20., 40., 40.));
+        for radius in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            blur.radius = ScaledPixels(radius);
+            scene.insert_primitive(blur);
+            assert!(scene.backdrop_blurs.is_empty(), "{radius}");
+            assert_eq!(scene.len(), 0, "{radius}");
+        }
+
+        for radius in [MAX_BACKDROP_BLUR_RADIUS + 1.0, f32::MAX] {
+            blur.radius = ScaledPixels(radius);
+            scene.insert_primitive(blur);
+            assert_eq!(
+                scene.backdrop_blurs.last().unwrap().radius,
+                ScaledPixels(MAX_BACKDROP_BLUR_RADIUS)
+            );
+        }
+        assert_eq!(scene.len(), 2);
     }
 
     #[test]

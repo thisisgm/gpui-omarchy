@@ -497,8 +497,7 @@ impl LineWrapper {
             width += char_width;
 
             if line < max_lines - 1 {
-                // Count width-driven wraps here. Only LF counts as a physical line break,
-                // matching shape_text's line splitting.
+                // Count width-driven wraps here. LF is handled above, as in shape_text.
                 if width > wrap_width
                     && ix > last_wrap_ix
                     && grapheme_start
