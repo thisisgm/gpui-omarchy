@@ -2,13 +2,19 @@ use gpui::{
     ClipboardEntry, ClipboardItem, ClipboardReadError, ExternalPaths, Image, ImageFormat,
     MimePayload, MimeRepresentation, SelectionIntent, hash,
 };
+#[cfg(feature = "wayland")]
+use std::sync::OnceLock;
+#[cfg(any(feature = "wayland", test))]
 use std::{
     fs::File,
     io::{Read, Write},
     os::fd::AsRawFd,
+    sync::atomic::AtomicUsize,
+};
+use std::{
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -22,11 +28,14 @@ pub(crate) const BYTE_LIMIT: usize = 64 * 1024 * 1024;
 pub(crate) const PATH_LIMIT: usize = 100_000;
 pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const TYPE_LIMIT: usize = 64;
+#[cfg(any(feature = "wayland", test))]
 // X selection requests that GTK lists as drag targets; reading DELETE asks the source to delete its data, and GTK never closes that pipe.
 const REQUEST_TARGETS: [&str; 5] = ["DELETE", "MULTIPLE", "SAVE_TARGETS", "TARGETS", "TIMESTAMP"];
 pub(crate) type Cancel = Arc<AtomicBool>;
+#[cfg(any(feature = "wayland", test))]
 #[derive(Clone, Default)]
 pub(crate) struct TransferPool(Arc<AtomicUsize>);
+#[cfg(any(feature = "wayland", test))]
 impl TransferPool {
     pub fn acquire(&self) -> Result<TransferPermit, ClipboardReadError> {
         self.0
@@ -37,15 +46,18 @@ impl TransferPool {
             .map_err(|_| ClipboardReadError::Unavailable)
     }
 }
+#[cfg(any(feature = "wayland", test))]
 pub(crate) struct TransferPermit {
     pool: TransferPool,
 }
+#[cfg(feature = "wayland")]
 impl TransferPermit {
     pub fn acquire() -> Result<Self, ClipboardReadError> {
         static TRANSFERS: OnceLock<TransferPool> = OnceLock::new();
         TRANSFERS.get_or_init(TransferPool::default).acquire()
     }
 }
+#[cfg(any(feature = "wayland", test))]
 impl Drop for TransferPermit {
     fn drop(&mut self) {
         self.pool.0.fetch_sub(1, Ordering::Release);
@@ -70,6 +82,7 @@ pub(crate) fn transport(error: impl std::fmt::Display) -> ClipboardReadError {
     ClipboardReadError::Transport(error.to_string())
 }
 
+#[cfg(any(feature = "wayland", test))]
 fn nonblocking(file: &File) -> Result<(), ClipboardReadError> {
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     if flags < 0
@@ -80,6 +93,7 @@ fn nonblocking(file: &File) -> Result<(), ClipboardReadError> {
     Ok(())
 }
 
+#[cfg(any(feature = "wayland", test))]
 fn wait(
     file: &File,
     events: i16,
@@ -117,6 +131,7 @@ pub(crate) fn read(
     read_reserved(file, cancel, deadline, limit, |_| Ok(()))
 }
 
+#[cfg(any(feature = "wayland", test))]
 pub(crate) fn read_reserved(
     mut file: File,
     cancel: &Cancel,
@@ -151,6 +166,7 @@ pub(crate) fn read_reserved(
     }
 }
 
+#[cfg(any(feature = "wayland", test))]
 pub(crate) fn write(
     mut file: File,
     bytes: Arc<[u8]>,
@@ -333,6 +349,7 @@ pub(crate) fn decode_offered(
     Ok(ClipboardItem { entries })
 }
 
+#[cfg(any(feature = "wayland", test))]
 pub(crate) fn selected_types(offered: &[String], arbitrary: bool) -> Vec<String> {
     let preferred = [GNOME_FILES, URI_LIST]
         .into_iter()
@@ -369,6 +386,7 @@ pub(crate) fn selected_types(offered: &[String], arbitrary: bool) -> Vec<String>
     types
 }
 
+#[cfg(feature = "wayland")]
 pub(crate) fn preferred_drag_type(types: &[String], arbitrary: bool) -> Option<&String> {
     types
         .iter()
@@ -397,6 +415,7 @@ pub(crate) fn notify_clipboard(
         .detach();
 }
 
+#[cfg(feature = "wayland")]
 pub(crate) fn notify_drag(
     common: &std::rc::Rc<std::cell::RefCell<super::LinuxCommon>>,
     event: gpui::NativeDragEvent,
@@ -417,6 +436,7 @@ pub(crate) fn notify_drag(
         .detach();
 }
 
+#[cfg(feature = "wayland")]
 pub(crate) fn allow_drop(
     common: &std::rc::Rc<std::cell::RefCell<super::LinuxCommon>>,
     event: gpui::NativeDropEvent,
@@ -682,6 +702,7 @@ mod cost_tests {
     }
 }
 
+#[cfg(feature = "wayland")]
 pub(crate) fn destination_actions(
     common: &std::rc::Rc<std::cell::RefCell<super::LinuxCommon>>,
     event: gpui::NativeDragOffer,
