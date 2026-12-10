@@ -1155,9 +1155,6 @@ fn aligned_bidi_row_x(
     align: TextAlign,
     align_width: Option<Pixels>,
 ) -> Pixels {
-    if align == TextAlign::Left {
-        return origin;
-    }
     let ink_end = text.trim_end_matches(' ').len();
     let mut left = Pixels::ZERO;
     let mut right = layout.width;
@@ -1175,10 +1172,10 @@ fn aligned_bidi_row_x(
     }
     let remaining = align_width.unwrap_or(layout.width) - (right - left);
     origin - left
-        + if align == TextAlign::Center {
-            remaining / 2.
-        } else {
-            remaining
+        + match align {
+            TextAlign::Left => Pixels::ZERO,
+            TextAlign::Center => remaining / 2.,
+            TextAlign::Right => remaining,
         }
 }
 
@@ -1269,16 +1266,74 @@ mod tests {
             40.,
             &[],
         );
+        let origin = px(10.);
+        let first_visible_x = line.layout.runs[0].glyphs[1].position.x;
         for (align, expected) in [
-            (TextAlign::Left, 10.),
-            (TextAlign::Center, 10.),
-            (TextAlign::Right, 20.),
+            (TextAlign::Left, origin),
+            (TextAlign::Center, px(20.)),
+            (TextAlign::Right, px(30.)),
         ] {
             assert_eq!(
-                aligned_bidi_row_x(px(10.), &line.layout, &line.text, align, Some(px(50.))),
-                px(expected)
+                aligned_bidi_row_x(origin, &line.layout, &line.text, align, Some(px(50.)))
+                    + first_visible_x,
+                expected,
+                "{align:?}"
             );
         }
+    }
+
+    #[test]
+    fn bidi_alignment_keeps_ltr_row_at_left_origin() {
+        let line = make_shaped_line("ab ", &[(0, 0.), (1, 10.), (2, 20.)], 30., &[]);
+        let origin = px(10.);
+        assert_eq!(
+            aligned_bidi_row_x(
+                origin,
+                &line.layout,
+                &line.text,
+                TextAlign::Left,
+                Some(px(50.)),
+            ),
+            origin
+        );
+    }
+
+    #[test]
+    fn right_aligned_single_row_keeps_trailing_spaces_that_fit() {
+        let line = make_shaped_line("a  ", &[(0, 0.), (1, 10.), (2, 20.)], 30., &[]);
+        let align_width = px(50.);
+        let wrapped = WrappedLine {
+            layout: Arc::new(WrappedLineLayout {
+                unwrapped_layout: line.layout,
+                wrap_width: Some(align_width),
+                ..Default::default()
+            }),
+            text: line.text,
+            decoration_runs: Vec::new(),
+        };
+        let origin = point(px(10.), px(20.));
+        let mut row_origins = Vec::new();
+        wrapped
+            .paint_rows(
+                origin,
+                px(16.),
+                TextAlign::Right,
+                Some(align_width),
+                |origin, layout, text, align, _, boundaries| {
+                    row_origins.push(aligned_origin_x(
+                        origin,
+                        align_width,
+                        Pixels::ZERO,
+                        &align,
+                        layout,
+                        text,
+                        boundaries.first().as_ref(),
+                    ));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(row_origins, [px(30.)]);
     }
 
     #[test]
