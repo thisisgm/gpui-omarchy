@@ -4052,28 +4052,69 @@ mod startup_environment_tests {
             return;
         }
 
+        run_child(
+            "prewarm_takes_the_startup_environment_out_of_the_process",
+            None,
+        );
+    }
+
+    #[test]
+    fn headless_aliases_skip_prewarm_and_disable_windowing() {
+        use futures::FutureExt as _;
+        use gpui::{GraphicalEnvironment, WindowingRequest};
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let environment = GraphicalEnvironment::detect();
+            assert_eq!(environment.guess_compositor(), "Wayland");
+            assert_eq!(gpui::guess_compositor(), "Headless");
+            crate::linux::prewarm_gpu();
+            assert_eq!(std::env::var("XDG_ACTIVATION_TOKEN").as_deref(), Ok(TOKEN));
+            let platform = crate::linux::current_platform(false);
+            let error = platform
+                .request_windowing(WindowingRequest::Windowed(environment))
+                .now_or_never()
+                .expect("headless platform must reject the windowing request immediately")
+                .unwrap_err();
+            assert!(error.to_string().contains("allows"), "{error}");
+            return;
+        }
+
+        for variable in ["GPUI_HEADLESS", "ZED_HEADLESS"] {
+            run_child(
+                "headless_aliases_skip_prewarm_and_disable_windowing",
+                Some(variable),
+            );
+        }
+    }
+
+    fn run_child(name: &str, headless: Option<&str>) {
         // Test names don't include the crate's name.
         let module = module_path!()
             .split_once("::")
             .map_or(module_path!(), |(_, module)| module);
-        let test_name =
-            format!("{module}::prewarm_takes_the_startup_environment_out_of_the_process");
+        let test_name = format!("{module}::{name}");
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("current test executable"));
+        command
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env("XDG_ACTIVATION_TOKEN", TOKEN)
+            .env("WAYLAND_DISPLAY", "gpui-headless-test")
+            .env_remove("DISPLAY")
+            .env_remove("ZED_HEADLESS")
+            .env_remove("GPUI_HEADLESS");
+        if let Some(variable) = headless {
+            command.env(variable, "1");
+        }
         #[allow(
             clippy::disallowed_methods,
             reason = "the test thread has nothing else to do while the child runs"
         )]
-        let output =
-            std::process::Command::new(std::env::current_exe().expect("current test executable"))
-                .args(["--exact", &test_name, "--nocapture"])
-                .env(CHILD_ENV, "1")
-                .env("XDG_ACTIVATION_TOKEN", TOKEN)
-                .env_remove("ZED_HEADLESS")
-                .output()
-                .expect("run the prewarm in a child process");
+        let output = command.output().expect("run the test in a child process");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed"),
-            "child failed\nstdout:\n{stdout}\nstderr:\n{}",
+            "child with {headless:?} failed\nstdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr),
         );
     }

@@ -207,7 +207,7 @@ impl ActivityGuard {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[inline]
 pub fn guess_compositor() -> &'static str {
-    if std::env::var_os("ZED_HEADLESS").is_some() {
+    if std::env::var_os("GPUI_HEADLESS").is_some() || std::env::var_os("ZED_HEADLESS").is_some() {
         return "Headless";
     }
     GraphicalEnvironment::detect().guess_compositor()
