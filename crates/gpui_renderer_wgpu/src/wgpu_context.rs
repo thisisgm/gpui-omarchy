@@ -9,6 +9,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::TextureFormat;
 
+#[cfg(not(target_family = "wasm"))]
+/// A Vulkan instance being created ahead of the first window.
+enum Prewarmed {
+    Pending(std::thread::JoinHandle<wgpu::Instance>),
+    Taken,
+}
+
+#[cfg(not(target_family = "wasm"))]
+static PREWARMED_VULKAN_INSTANCE: Mutex<Option<Prewarmed>> = Mutex::new(None);
+
 #[derive(Clone)]
 pub struct WgpuContext {
     pub instance: wgpu::Instance,
@@ -39,10 +49,11 @@ impl DeviceErrorState {
         device.set_device_lost_callback({
             let errors = Arc::clone(&errors);
             move |reason, message| {
-                log::error!("wgpu device lost: reason={reason:?}, message={message}");
+                // Stored before the log line, so a frame ending on another thread reads the loss as early as it can.
                 if reason != wgpu::DeviceLostReason::Destroyed {
                     errors.lost.store(true, Ordering::Relaxed);
                 }
+                log::error!("wgpu device lost: reason={reason:?}, message={message}");
             }
         });
         device.on_uncaptured_error(Arc::new({
@@ -490,8 +501,39 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        Self::instance_with_backends(display, wgpu::Backends::VULKAN | wgpu::Backends::GL)
+    }
+
+    /// The first renderer that needs a Vulkan instance takes this one, waiting for it; later calls do nothing.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn prewarm_vulkan_instance() {
+        let mut slot = PREWARMED_VULKAN_INSTANCE.lock();
+        if slot.is_none() {
+            *slot = std::thread::Builder::new()
+                .name("gpu-instance-prewarm".into())
+                .spawn(|| Self::instance_with_backends(None, wgpu::Backends::VULKAN))
+                .log_err()
+                .map(Prewarmed::Pending);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn take_prewarmed_vulkan_instance() -> Option<wgpu::Instance> {
+        let mut slot = PREWARMED_VULKAN_INSTANCE.lock();
+        match slot.replace(Prewarmed::Taken)? {
+            Prewarmed::Pending(thread) => thread.join().ok(),
+            Prewarmed::Taken => None,
+        }
+    }
+
+    /// An instance limited to `backends`; each backend in the set is brought up when the instance is created.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn instance_with_backends(
+        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+        backends: wgpu::Backends,
+    ) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),

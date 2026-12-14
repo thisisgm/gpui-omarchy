@@ -43,6 +43,8 @@ mod inspector;
 mod interactive;
 mod key_dispatch;
 mod keymap;
+mod mime;
+pub use mime::*;
 mod path_builder;
 mod path_winding;
 mod platform;
@@ -57,6 +59,9 @@ mod svg_renderer;
 mod tab_stop;
 mod taffy;
 mod text_system;
+#[cfg(test)]
+#[path = "elements/uniform_list_fixed_size_tests.rs"]
+mod uniform_list_fixed_size_tests;
 mod util;
 mod view;
 mod window;

@@ -951,6 +951,8 @@ impl GpuiMode {
 struct PlatformOwnedDrag {
     source_window: WindowId,
     state: PlatformOwnedDragState,
+    // The platform draws the payload's image under the pointer, so the window does not draw the drag view too.
+    image: bool,
 }
 
 enum PlatformOwnedDragState {
@@ -2118,7 +2120,35 @@ impl App {
         self.power_mode
     }
 
-    /// Writes data to the platform clipboard.
+    /// Clears only the selection this application currently owns.
+    pub fn clear_clipboard_if_owned(&self) -> bool {
+        self.platform.clear_clipboard_if_owned()
+    }
+
+    /// Observes native selection changes and receive errors.
+    pub fn on_clipboard_change(&self, callback: impl FnMut(crate::ClipboardChange) + 'static) {
+        self.platform.on_clipboard_change(Box::new(callback));
+    }
+
+    /// Chooses transport actions at Enter; payload validation remains the drop handler's job.
+    pub fn on_native_drag_offer(
+        &self,
+        callback: impl FnMut(crate::NativeDragOffer) -> crate::NativeDragActions + 'static,
+    ) {
+        self.platform.on_native_drag_offer(Box::new(callback));
+    }
+
+    /// Installs MIME-aware destination policy; return false to reject the drop.
+    pub fn on_native_drop(&self, callback: impl FnMut(crate::NativeDropEvent) -> bool + 'static) {
+        self.platform.on_native_drop(Box::new(callback));
+    }
+
+    /// Observes native source completion without performing file operations.
+    pub fn on_native_drag(&self, callback: impl FnMut(crate::NativeDragEvent) + 'static) {
+        self.platform.on_native_drag(Box::new(callback));
+    }
+
+    /// Replaces the platform clipboard with the supplied item.
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
         self.platform.write_to_clipboard(item)
     }
@@ -2128,6 +2158,14 @@ impl App {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn read_from_primary(&self) -> Option<ClipboardItem> {
         self.platform.read_from_primary()
+    }
+
+    /// Reads PRIMARY after acquisition completes, including a pending native prefetch.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn read_from_primary_async(
+        &self,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        self.platform.read_from_primary_async()
     }
 
     /// Writes data to the primary selection buffer.
@@ -3270,16 +3308,29 @@ impl App {
         self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
     }
 
+    /// Starts an in-app drag without a pointer gesture; it drops through `on_drop::<T>` like a pointer drag.
+    pub fn start_drag<T: 'static, W: Render>(
+        &mut self,
+        value: T,
+        view: Entity<W>,
+        cursor_offset: Point<Pixels>,
+        external_payload: Option<ExternalDragPayloadSource>,
+    ) {
+        self.active_drag = Some(AnyDrag {
+            view: view.into(),
+            value: Arc::new(value),
+            cursor_offset,
+            cursor_style: None,
+            external_payload_source: external_payload,
+            external_at_start: false,
+        });
+    }
+
     /// Stops active drag and clears any related effects.
     pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
         if self.active_drag.is_some() {
             self.active_drag = None;
-            if self.platform_owned_drag.as_ref().is_some_and(|drag| {
-                drag.source_window == window.window_handle().window_id()
-                    && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-            }) {
-                self.platform_owned_drag = None;
-            }
+            self.forget_restored_platform_drag(window.window_handle().window_id());
             window.refresh();
             true
         } else {
@@ -3287,15 +3338,64 @@ impl App {
         }
     }
 
-    pub(crate) fn hand_active_drag_to_platform(&mut self, source_window: WindowId) -> bool {
+    pub(crate) fn hand_active_drag_to_platform(
+        &mut self,
+        source_window: WindowId,
+        image: bool,
+    ) -> bool {
         let Some(drag) = self.active_drag.take() else {
             return false;
         };
         self.platform_owned_drag = Some(PlatformOwnedDrag {
             source_window,
             state: PlatformOwnedDragState::Suspended(drag),
+            image,
         });
         true
+    }
+
+    /// Keeps a platform drag started over its source window restored there, so its drop targets answer at once.
+    pub(crate) fn keep_active_drag_with_platform(
+        &mut self,
+        source_window: WindowId,
+        image: bool,
+    ) -> bool {
+        if self.active_drag.is_none() {
+            return false;
+        }
+        self.platform_owned_drag = Some(PlatformOwnedDrag {
+            source_window,
+            state: PlatformOwnedDragState::RestoredInSourceWindow,
+            image,
+        });
+        true
+    }
+
+    pub(crate) fn forget_restored_platform_drag(&mut self, source_window: WindowId) {
+        if self.platform_owned_drag.as_ref().is_some_and(|drag| {
+            drag.source_window == source_window
+                && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
+        }) {
+            self.platform_owned_drag = None;
+        }
+    }
+
+    /// Whether this window's active drag is a platform drag restored in its source window.
+    pub(crate) fn platform_drag_restored_in(&self, window: WindowId) -> bool {
+        self.active_drag.is_some()
+            && self.platform_owned_drag.as_ref().is_some_and(|drag| {
+                drag.source_window == window
+                    && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
+            })
+    }
+
+    /// Whether the platform already draws this window's active drag image.
+    pub(crate) fn platform_draws_drag_in(&self, window: WindowId) -> bool {
+        self.platform_drag_restored_in(window)
+            && self
+                .platform_owned_drag
+                .as_ref()
+                .is_some_and(|drag| drag.image)
     }
 
     pub(crate) fn restore_platform_drag(&mut self, source_window: WindowId) -> bool {
@@ -3836,9 +3936,11 @@ pub struct AnyDrag {
     /// The cursor style to use while dragging
     pub cursor_style: Option<CursorStyle>,
 
-    /// Resolves the payload to offer the platform if the drag leaves the window.
-    /// Invoked at most once per drag gesture, at promotion time.
+    /// Resolves the payload offered at promotion (viewport exit, or the first move with `external_at_start`); once per gesture.
     pub external_payload_source: Option<ExternalDragPayloadSource>,
+
+    /// Offers the payload to the platform at the first drag move, not at viewport exit; one attempt.
+    pub(crate) external_at_start: bool,
 }
 
 /// Lazily resolves the payload handed to the platform when an internal drag is

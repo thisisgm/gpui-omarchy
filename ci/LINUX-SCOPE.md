@@ -18,5 +18,5 @@ cargo tree --locked --workspace --target all --all-features
 ```
 
 Every GPUI entry must resolve inside this workspace. Run `ci/check.sh`
-for the supported Linux CI feature set and its documented inherited test
-exclusions in `ci/UPSTREAM-EXCLUSIONS.md`.
+for the supported Linux CI feature set. `ci/UPSTREAM-EXCLUSIONS.md` records
+that the 0.3.0 base needs no test exclusions.

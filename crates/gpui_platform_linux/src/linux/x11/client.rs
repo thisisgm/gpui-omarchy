@@ -20,6 +20,7 @@ use std::{
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -45,30 +46,29 @@ use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
-    XimHandler, button_or_scroll_from_event_detail, check_reply,
-    clipboard::{self, Clipboard},
-    get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, xcb_flush,
+    XimHandler, button_or_scroll_from_event_detail, check_reply, get_reply,
+    get_valuator_axis_index, handle_connection_error, modifiers_from_state,
+    pressed_button_from_mask, selection::Clipboard, xcb_flush,
 };
 
 #[cfg(feature = "xdg-portal")]
 use crate::linux::xdg_desktop_portal::{Event as XDPEvent, XDPEventSource};
 use crate::linux::{
-    DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    DEFAULT_CURSOR_ICON_NAME, XkbKeyboardLayout, capslock_from_xkb, composes,
+    cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
+    keystroke_from_xkb, keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb,
+    new_xkb_context, open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
-    reveal_path_internal,
+    prefers_character_input, reveal_path_internal,
 };
-use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
+use crate::linux::{LinuxCommon, X11Window, modifiers_from_xinput_info};
 #[cfg(feature = "xdg-portal")]
 use gpui::WindowButtonLayout;
-
 use gpui::{
-    AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowParams, WindowVisibility, point, px,
+    AnyWindowHandle, Bounds, CursorStyle, FileDropEvent, FrameRequestSource, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta,
+    Size, TouchPhase, WindowParams, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -206,7 +206,7 @@ pub struct X11ClientState {
     pub(crate) scale_factor: f32,
 
     xkb_context: xkbc::Context,
-    pub(crate) xcb_connection: Rc<XCBConnection>,
+    pub(crate) xcb_connection: Arc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
     pub(crate) x_root_index: usize,
@@ -216,8 +216,8 @@ pub struct X11ClientState {
     pub(crate) mouse_focused_window: Option<xproto::Window>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
     pub(crate) xkb: xkbc::State,
-    keyboard_layout: LinuxKeyboardLayout,
-    pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
+    keyboard_layout: XkbKeyboardLayout,
+    pub(crate) ximc: Option<X11rbClient<Arc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
@@ -242,7 +242,7 @@ pub struct X11ClientState {
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
-    pub(crate) clipboard_item: Option<ClipboardItem>,
+    clipboard_timer: Option<RegistrationToken>,
     pub(crate) xdnd_state: Xdnd,
 }
 
@@ -342,6 +342,10 @@ impl Drop for X11Connection {
     fn drop(&mut self) {
         let mut state = self.0.0.borrow_mut();
         state.common.borrow_mut().after_runnable = None;
+        state.common.borrow_mut().keyboard_mapper = None;
+        if let Some(token) = state.clipboard_timer.take() {
+            state.loop_handle.remove(token);
+        }
         for token in std::mem::take(&mut state.registrations) {
             state.loop_handle.remove(token);
         }
@@ -386,6 +390,8 @@ impl X11Connection {
             std::ffi::CString::new(display).context("X display name contains a NUL byte")?;
         let (xcb_connection, x_root_index) = XCBConnection::connect(Some(&display_name))
             .with_context(|| format!("failed to connect to X server {display:?}"))?;
+        xcb_connection
+            .prefetch_extension_information(x11rb::protocol::xfixes::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(xkb::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
@@ -473,12 +479,10 @@ impl X11Connection {
             xkbc::x11::state_new_from_device(&xkb_keymap, &xcb_connection, xkb_device_id)
         };
         let compose_state = get_xkb_compose_state(&xkb_context);
-        let layout_idx = xkb_state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
-        let layout_name = xkb_state
-            .get_keymap()
-            .layout_get_name(layout_idx)
-            .to_string();
-        let keyboard_layout = LinuxKeyboardLayout::new(layout_name.into());
+        let keyboard_layout = XkbKeyboardLayout::unknown()
+            .follow(Some(&xkb_state))
+            .unwrap_or_else(XkbKeyboardLayout::unknown);
+        common.borrow_mut().keyboard_mapper = Some(keyboard_layout.mapper());
 
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
             .context("Failed to create resource database")?;
@@ -488,14 +492,18 @@ impl X11Connection {
             .reply()
             .context("Failed to initialize cursor theme handler")?;
 
-        let clipboard = Clipboard::new(display).context("Failed to initialize clipboard")?;
-
         let screen = &xcb_connection.setup().roots[x_root_index];
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
 
-        let xcb_connection = Rc::new(xcb_connection);
+        let xcb_connection = Arc::new(xcb_connection);
 
-        let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
+        let clipboard = Clipboard::new(
+            xcb_connection.clone(),
+            xcb_connection.setup().roots[x_root_index].root,
+        )
+        .context("Failed to initialize clipboard")?;
+
+        let ximc = X11rbClient::init(Arc::clone(&xcb_connection), x_root_index, None).ok();
         let xim_handler = if ximc.is_some() {
             Some(XimHandler::new())
         } else {
@@ -557,12 +565,13 @@ impl X11Connection {
                 supports_xinput_gestures,
 
                 clipboard,
-                clipboard_item: None,
+                clipboard_timer: None,
                 xdnd_state: Xdnd::default(),
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
         connection.register_sources(&handle, background_executor)?;
+        connection.0.clipboard_progress();
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -581,8 +590,23 @@ impl X11Client {
         let this = self.0.borrow().this.clone();
         let xcb_connection = self.0.borrow().xcb_connection.clone();
 
+        let token = self
+            .0
+            .borrow_mut()
+            .clipboard
+            .register_event_wakeup(handle, {
+                let this = this.clone();
+                let xcb_connection = xcb_connection.clone();
+                move || {
+                    if let Some(client) = this.get_client() {
+                        client.process_x11_events(&xcb_connection).log_err();
+                    }
+                }
+            })?;
+        self.0.borrow_mut().registrations.push(token);
+
         // Safety: Safe if xcb::Connection always returns a valid fd
-        let fd = unsafe { FdWrapper::new(Rc::clone(&xcb_connection)) };
+        let fd = unsafe { FdWrapper::new(Arc::clone(&xcb_connection)) };
         let token = handle
             .insert_source(
                 Generic::new_with_error::<EventHandlerError>(
@@ -893,6 +917,17 @@ impl X11Client {
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
+        let selection_event = self.0.borrow_mut().clipboard.handle_event(&event);
+        self.clipboard_progress();
+        match selection_event {
+            Ok(true) => return Some(()),
+            Err(error) => {
+                log::debug!("native clipboard event: {error}");
+                return Some(());
+            }
+            Ok(false) => (),
+        }
+
         match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1166,6 +1201,7 @@ impl X11Client {
                 state.pre_key_char_down.take();
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
+                let mut prefer_character_input = prefers_character_input(&key_event_state);
                 let keystroke = {
                     let code = event.detail.into();
                     let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
@@ -1175,10 +1211,13 @@ impl X11Client {
                         return Some(());
                     }
 
-                    if let Some(mut compose_state) = state.compose_state.take() {
+                    if composes(modifiers)
+                        && let Some(mut compose_state) = state.compose_state.take()
+                    {
                         compose_state.feed(keysym);
                         match compose_state.status() {
                             xkbc::Status::Composed => {
+                                prefer_character_input = true;
                                 state.pre_edit_text.take();
                                 keystroke.key_char = compose_state.utf8();
                                 if let Some(keysym) = compose_state.keysym() {
@@ -1186,6 +1225,7 @@ impl X11Client {
                                 }
                             }
                             xkbc::Status::Composing => {
+                                prefer_character_input = true;
                                 keystroke.key_char = None;
                                 state.pre_edit_text = compose_state
                                     .utf8()
@@ -1211,6 +1251,14 @@ impl X11Client {
                             _ => {}
                         }
                         state.compose_state = Some(compose_state);
+                    } else if let Some(pre_edit) = state.pre_edit_text.take() {
+                        // A shortcut ends a pending composition the way an unmatched key does: its text is committed.
+                        if let Some(compose_state) = state.compose_state.as_mut() {
+                            compose_state.reset();
+                        }
+                        drop(state);
+                        window.handle_ime_commit(pre_edit);
+                        state = self.0.borrow_mut();
                     }
                     keystroke
                 };
@@ -1218,7 +1266,7 @@ impl X11Client {
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
                     is_held: false,
-                    prefer_character_input: false,
+                    prefer_character_input,
                 }));
             }
             Event::KeyRelease(event) => {
@@ -1623,11 +1671,9 @@ impl X11Client {
 
     fn handle_keyboard_layout_change(&self) {
         let mut state = self.0.borrow_mut();
-        let layout_idx = state.xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
-        let keymap = state.xkb.get_keymap();
-        let layout_name = keymap.layout_get_name(layout_idx);
-        if layout_name != state.keyboard_layout.name() {
-            state.keyboard_layout = LinuxKeyboardLayout::new(layout_name.to_string().into());
+        if let Some(layout) = state.keyboard_layout.follow(Some(&state.xkb)) {
+            state.common.borrow_mut().keyboard_mapper = Some(layout.mapper());
+            state.keyboard_layout = layout;
             let callback = state
                 .common
                 .borrow_mut()
@@ -1840,57 +1886,134 @@ impl X11Client {
         );
     }
 
+    pub(crate) fn begin_clipboard_handover(
+        &self,
+    ) -> Option<futures::channel::oneshot::Receiver<()>> {
+        let receiver = self
+            .0
+            .borrow_mut()
+            .clipboard
+            .begin_handover()
+            .unwrap_or_else(|error| {
+                log::debug!("native clipboard manager handover: {error}");
+                None
+            });
+        self.clipboard_progress();
+        receiver
+    }
+    pub(crate) fn clipboard_handover_pending(&self) -> bool {
+        self.0.borrow().clipboard.handover_pending()
+    }
+
+    pub(crate) fn clear_clipboard_if_owned(&self) -> bool {
+        let cleared = self
+            .0
+            .borrow_mut()
+            .clipboard
+            .clear_if_owned()
+            .unwrap_or_else(|error| {
+                log::debug!("native clipboard clear: {error}");
+                false
+            });
+        self.clipboard_progress();
+        cleared
+    }
+
     pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
-        let state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                clipboard::ClipboardKind::Primary,
-                clipboard::WaitConfig::None,
-            )
-            .context("X11 Failed to write to clipboard (primary)")
-            .log_with_level(log::Level::Debug);
+        self.set_clipboard(true, item);
     }
-
     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
-        let mut state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                clipboard::ClipboardKind::Clipboard,
-                clipboard::WaitConfig::None,
-            )
-            .context("X11: Failed to write to clipboard (clipboard)")
-            .log_with_level(log::Level::Debug);
-        state.clipboard_item.replace(item);
+        self.set_clipboard(false, item);
     }
-
-    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
-        let state = self.0.borrow_mut();
-        state
-            .clipboard
-            .get_any(clipboard::ClipboardKind::Primary)
-            .context("X11: Failed to read from clipboard (primary)")
-            .log_with_level(log::Level::Debug)
-    }
-
-    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
-        let state = self.0.borrow_mut();
-        // if the last copy was from this app, return our cached item
-        // which has metadata attached.
-        if state
-            .clipboard
-            .is_owner(clipboard::ClipboardKind::Clipboard)
-        {
-            return state.clipboard_item.clone();
+    fn set_clipboard(&self, primary: bool, item: gpui::ClipboardItem) {
+        let result = self.0.borrow_mut().clipboard.set(primary, item);
+        if let Err(error) = result {
+            log::debug!("native clipboard write: {error}");
         }
-        state
-            .clipboard
-            .get_any(clipboard::ClipboardKind::Clipboard)
-            .context("X11: Failed to read from clipboard (clipboard)")
-            .log_with_level(log::Level::Debug)
+        self.clipboard_progress();
+    }
+    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
+        let item = self.0.borrow_mut().clipboard.cached_or_request(true);
+        self.clipboard_progress();
+        item
+    }
+    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
+        let item = self.0.borrow_mut().clipboard.cached_or_request(false);
+        self.clipboard_progress();
+        item
+    }
+    pub(crate) fn read_from_clipboard_async(
+        &self,
+    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        self.read_selection_async(false)
+    }
+    pub(crate) fn read_from_primary_async(
+        &self,
+    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        self.read_selection_async(true)
+    }
+    fn read_selection_async(
+        &self,
+        primary: bool,
+    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        let receiver = self.0.borrow_mut().clipboard.read(primary);
+        self.clipboard_progress();
+        self.0
+            .borrow()
+            .common
+            .borrow()
+            .foreground_executor
+            .spawn(async move {
+                receiver
+                    .await
+                    .unwrap_or(Err(gpui::ClipboardReadError::Cancelled))
+            })
+    }
+    fn clipboard_progress(&self) {
+        let mut state = self.0.borrow_mut();
+        for event in std::mem::take(&mut state.clipboard.changes) {
+            crate::linux::transfer::notify_clipboard(&state.common, event);
+        }
+        for job in std::mem::take(&mut state.clipboard.decode_jobs) {
+            let this = state.this.clone();
+            let background = state.common.borrow().background_executor.clone();
+            let foreground = state.common.borrow().foreground_executor.clone();
+            let task = background.spawn(async move { job.run() });
+            foreground
+                .spawn(async move {
+                    let decoded = task.await;
+                    if let Some(client) = this.get_client() {
+                        client.0.borrow_mut().clipboard.finish_decoded(decoded);
+                        client.clipboard_progress();
+                    }
+                })
+                .detach();
+        }
+        if !state.clipboard.active() || state.clipboard_timer.is_some() {
+            return;
+        }
+        let this = state.this.clone();
+        let token = state.loop_handle.insert_source(
+            calloop::timer::Timer::from_duration(Duration::from_millis(1)),
+            move |_, _, _| {
+                let Some(client) = this.get_client() else {
+                    return calloop::timer::TimeoutAction::Drop;
+                };
+                client.0.borrow_mut().clipboard.tick();
+                client.clipboard_progress();
+                let mut state = client.0.borrow_mut();
+                if state.clipboard.active() {
+                    calloop::timer::TimeoutAction::ToDuration(Duration::from_millis(5))
+                } else {
+                    state.clipboard_timer = None;
+                    calloop::timer::TimeoutAction::Drop
+                }
+            },
+        );
+        match token {
+            Ok(token) => state.clipboard_timer = Some(token),
+            Err(error) => log::error!("native clipboard deadline timer: {error}"),
+        }
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -1962,7 +2085,7 @@ impl X11ClientState {
         self.ximc.is_some() && self.xim_handler.is_some()
     }
 
-    fn take_xim(&mut self) -> Option<(X11rbClient<Rc<XCBConnection>>, XimHandler)> {
+    fn take_xim(&mut self) -> Option<(X11rbClient<Arc<XCBConnection>>, XimHandler)> {
         let ximc = self
             .ximc
             .take()
@@ -1977,7 +2100,7 @@ impl X11ClientState {
         }
     }
 
-    fn restore_xim(&mut self, ximc: X11rbClient<Rc<XCBConnection>>, xim_handler: XimHandler) {
+    fn restore_xim(&mut self, ximc: X11rbClient<Arc<XCBConnection>>, xim_handler: XimHandler) {
         self.ximc = Some(ximc);
         self.xim_handler = Some(xim_handler);
     }
@@ -3004,6 +3127,51 @@ mod tests {
             shifted_with_button_state.key_get_utf8(keycode),
             shifted_state.key_get_utf8(keycode)
         );
+    }
+
+    #[test]
+    fn keypad_keys_carry_keypad_identity_without_changing_key() {
+        let keymap = test_keymap("us");
+        let server_state = xkbc::State::new(&keymap);
+        let keypad_one = keymap
+            .key_by_name("KP1")
+            .expect("test key should exist in the keymap");
+        let main_one = keymap
+            .key_by_name("AE01")
+            .expect("test key should exist in the keymap");
+        let keypad_enter = keymap
+            .key_by_name("KPEN")
+            .expect("test key should exist in the keymap");
+        let num_lock = xproto::KeyButMask::MOD2;
+        let num_lock_state = xkb_state_for_key_event(&server_state, num_lock);
+        let num_lock_modifiers = modifiers_from_state(num_lock);
+        let no_lock_state = xkb_state_for_key_event(&server_state, xproto::KeyButMask::default());
+        let no_lock_modifiers = modifiers_from_state(xproto::KeyButMask::default());
+
+        // NumLock on: KP_1 keeps key "1" and key_char "1", flagged as keypad.
+        let keystroke = keystroke_from_xkb(&num_lock_state, num_lock_modifiers, keypad_one);
+        assert_eq!(keystroke.key, "1");
+        assert_eq!(keystroke.key_char.as_deref(), Some("1"));
+        assert!(keystroke.is_keypad);
+        // The main-row 1 is never keypad, with or without NumLock.
+        for (state, modifiers) in [
+            (&num_lock_state, num_lock_modifiers),
+            (&no_lock_state, no_lock_modifiers),
+        ] {
+            let keystroke = keystroke_from_xkb(state, modifiers, main_one);
+            assert_eq!(keystroke.key, "1");
+            assert_eq!(keystroke.key_char.as_deref(), Some("1"));
+            assert!(!keystroke.is_keypad);
+        }
+        // NumLock off: the same key is KP_End, still keypad.
+        let keystroke = keystroke_from_xkb(&no_lock_state, no_lock_modifiers, keypad_one);
+        assert_eq!(keystroke.key, "end");
+        assert_eq!(keystroke.key_char, None);
+        assert!(keystroke.is_keypad);
+        // KP_Enter keeps the key name of Return.
+        let keystroke = keystroke_from_xkb(&no_lock_state, no_lock_modifiers, keypad_enter);
+        assert_eq!(keystroke.key, "enter");
+        assert!(keystroke.is_keypad);
     }
 
     #[test]

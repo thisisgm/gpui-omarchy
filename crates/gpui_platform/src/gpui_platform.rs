@@ -58,6 +58,15 @@ pub fn web_init() {
     gpui_platform_web::init_logging();
 }
 
+/// Call at the top of `main` so Vulkan instance creation overlaps the app's own startup work.
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos")
+))]
+pub fn prewarm_gpu() {
+    gpui_platform_linux::prewarm_gpu();
+}
+
 /// Returns the default [`Platform`] for the current OS.
 pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     cfg_select! {

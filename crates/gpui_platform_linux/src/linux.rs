@@ -8,6 +8,8 @@ mod power;
 mod system_notifications;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod text_system;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod transfer;
 #[cfg(feature = "wayland")]
 mod wayland;
 #[cfg(feature = "x11")]
@@ -32,13 +34,13 @@ use std::rc::Rc;
 
 use gpui::WindowingModes;
 
-/// Returns the default platform implementation for the current OS.
-///
-/// A windowed platform connects to the display server the process environment names, or starts
-/// headless when it names none, and can switch between those modes later. A headless platform
-/// stays headless.
+fn headless_env_set() -> bool {
+    std::env::var_os("GPUI_HEADLESS").is_some() || std::env::var_os("ZED_HEADLESS").is_some()
+}
+
+/// Default platform; forces headless when `headless` or `GPUI_HEADLESS`/`ZED_HEADLESS` is set.
 pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
-    if headless || std::env::var_os("GPUI_HEADLESS").is_some() {
+    if headless || headless_env_set() {
         linux_platform(WindowingModes::HEADLESS)
     } else {
         linux_platform(WindowingModes::all())
@@ -51,4 +53,14 @@ pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
 /// display server. Set another initial mode with [`gpui::Application::with_windowing`].
 pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::new(allowed_modes))
+}
+
+/// Prewarms Vulkan off-thread on Wayland/X11 unless `GPUI_HEADLESS` or `ZED_HEADLESS` is set; unused on GL, it is held until exit.
+pub fn prewarm_gpu() {
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    if !headless_env_set() {
+        // The Vulkan loader reads the environment, so the platform's startup edits must come first.
+        take_startup_environment_before_threads();
+        gpui_renderer_wgpu::WgpuContext::prewarm_vulkan_instance();
+    }
 }
