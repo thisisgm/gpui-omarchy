@@ -36,11 +36,17 @@ bench-support = [
     "gpui/bench-support",
     "gpui_wgpu/bench-support",
 ]
+credentials = ["gpui_linux/credentials"]
 default = ["multithreaded"]
-font-kit = []
+font-kit = [
+    "gpui/font-kit",
+    "gpui_linux/font-kit",
+]
 inspector = ["gpui/inspector"]
 multithreaded = []
+notifications = ["gpui_linux/notifications"]
 runtime_shaders = []
+schema = ["gpui/schema"]
 screen-capture = [
     "gpui/screen-capture",
     "gpui_linux/screen-capture",
@@ -51,6 +57,7 @@ test-support = [
 ]
 wayland = ["gpui_linux/wayland"]
 x11 = ["gpui_linux/x11"]
+xdg-portal = ["gpui_linux/xdg-portal"]
 
 [lib]
 name = "gpui_platform"

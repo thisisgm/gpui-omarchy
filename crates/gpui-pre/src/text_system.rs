@@ -9,6 +9,7 @@ pub use font_features::*;
 pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
+#[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -1613,6 +1614,7 @@ impl FontWeight {
     ];
 }
 
+#[cfg(feature = "schema")]
 impl schemars::JsonSchema for FontWeight {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "FontWeight".into()
@@ -1631,7 +1633,8 @@ impl schemars::JsonSchema for FontWeight {
 }
 
 /// Allows italic or oblique faces to be selected.
-#[derive(Clone, Copy, Eq, PartialEq, Debug, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Eq, PartialEq, Debug, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub enum FontStyle {
     /// A face that is neither italic not obliqued.
     #[default]

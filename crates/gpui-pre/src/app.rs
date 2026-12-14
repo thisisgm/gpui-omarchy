@@ -2715,6 +2715,7 @@ impl App {
     }
 
     /// Get all non-internal actions that have been registered, along with their schemas.
+    #[cfg(feature = "schema")]
     pub fn action_schemas(
         &self,
         generator: &mut schemars::SchemaGenerator,
@@ -2726,6 +2727,7 @@ impl App {
     /// Returns `None` if the action is not found.
     /// Returns `Some(None)` if the action exists but has no schema.
     /// Returns `Some(Some(schema))` if the action exists and has a schema.
+    #[cfg(feature = "schema")]
     pub fn action_schema_by_name(
         &self,
         name: &str,

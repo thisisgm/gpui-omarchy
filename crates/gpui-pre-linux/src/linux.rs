@@ -13,7 +13,7 @@ mod wayland;
 #[cfg(feature = "x11")]
 mod x11;
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 mod xdg_desktop_portal;
 
 pub use dispatcher::*;

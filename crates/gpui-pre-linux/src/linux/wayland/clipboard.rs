@@ -1,9 +1,8 @@
 use crate::linux::transfer::{self, BYTE_LIMIT, Cancel, TRANSFER_TIMEOUT, TYPE_LIMIT};
-use filedescriptor::Pipe;
 use gpui::{ClipboardItem, ClipboardReadError, MimePayload, MimeRepresentation};
 use std::{
     fs::File,
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -69,12 +68,10 @@ impl<T: ReceiveData> DataOffer<T> {
         }
     }
     pub fn receive(&self, mime: &str) -> Result<File, ClipboardReadError> {
-        let pipe = Pipe::new().map_err(transfer::transport)?;
-        self.inner.receive_data(mime.to_owned(), unsafe {
-            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
-        });
-        drop(pipe.write);
-        Ok(unsafe { File::from_raw_fd(pipe.read.into_raw_fd()) })
+        let (read, write) = std::io::pipe().map_err(transfer::transport)?;
+        self.inner.receive_data(mime.to_owned(), write.as_fd());
+        drop(write);
+        Ok(File::from(OwnedFd::from(read)))
     }
 }
 

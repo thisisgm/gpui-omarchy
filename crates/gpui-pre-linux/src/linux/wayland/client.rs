@@ -19,6 +19,7 @@ use std::{
 };
 
 use anyhow::Context as _;
+#[cfg(feature = "xdg-portal")]
 use ashpd::WindowIdentifier;
 use calloop::{
     LoopHandle, RegistrationToken,
@@ -29,7 +30,7 @@ use calloop_wayland_source::WaylandSource;
 use collections::HashMap;
 use gpui_util::ResultExt as _;
 #[cfg(test)]
-use http_client::Url;
+use url::Url;
 use wayland_backend::client::ObjectId;
 use wayland_backend::protocol::WEnum;
 use wayland_client::event_created_child;
@@ -99,6 +100,8 @@ use super::{
     window::{ImeInput, WaylandWindowStatePtr},
 };
 
+#[cfg(feature = "xdg-portal")]
+use crate::linux::xdg_desktop_portal::{Event as XDPEvent, XDPEventSource};
 use crate::linux::{
     LinuxCommon, XkbKeyboardLayout, capslock_from_xkb, composes, cursor_style_to_icon_names,
     get_xkb_compose_state, keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb,
@@ -110,15 +113,16 @@ use crate::linux::{
         to_shape,
         window::WaylandWindow,
     },
-    xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
+#[cfg(feature = "xdg-portal")]
+use gpui::WindowButtonLayout;
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
     FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke,
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
-    PlatformKeyboardLayout, PlatformWindow, Point, ScrollWheelEvent, Size, TouchPhase,
-    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
+    PlatformKeyboardLayout, PlatformWindow, Point, ScrollWheelEvent, Size, TouchPhase, WindowKind,
+    WindowParams, point, px, size,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -1348,6 +1352,7 @@ impl WaylandConnection {
             "failed to register Wayland frame source",
         )?;
 
+        #[cfg(feature = "xdg-portal")]
         client.register_source(
             handle.insert_source(XDPEventSource::new(&background_executor), {
                 let client = pointer.clone();
@@ -1392,6 +1397,8 @@ impl WaylandConnection {
             }),
             "failed to register desktop portal source",
         )?;
+        #[cfg(not(feature = "xdg-portal"))]
+        let _ = &background_executor;
 
         // Receive the outputs' descriptions now, so displays are known before
         // the app's first windows open.
@@ -1815,6 +1822,7 @@ impl WaylandConnection {
         "Wayland"
     }
 
+    #[cfg(feature = "xdg-portal")]
     pub(crate) fn window_identifier(
         &self,
     ) -> impl Future<Output = Option<WindowIdentifier>> + Send + 'static {

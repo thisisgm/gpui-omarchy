@@ -2,17 +2,17 @@
 //! `notify-rust`.
 
 use std::cell::RefCell;
+#[cfg(feature = "notifications")]
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use gpui::{
-    ForegroundExecutor, SharedString, SystemNotification, SystemNotificationResponse, Task,
-};
+#[cfg(feature = "notifications")]
+use gpui::SharedString;
+use gpui::{ForegroundExecutor, SystemNotification, SystemNotificationResponse, Task};
 
-/// The XDG action key invoked when the user activates the notification body
-/// rather than a specific action button.
+#[cfg(feature = "notifications")]
 const DEFAULT_ACTION: &str = "default";
 
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
@@ -35,6 +35,7 @@ impl SystemNotificationState {
         }
     }
 
+    #[cfg(feature = "notifications")]
     pub(crate) fn show(&self, app_name: Option<&str>, notification: SystemNotification) {
         let mut builder = notify_rust::Notification::new();
         if let Some(app_name) = app_name {
@@ -86,6 +87,11 @@ impl SystemNotificationState {
         }
     }
 
+    #[cfg(not(feature = "notifications"))]
+    pub(crate) fn show(&self, _app_name: Option<&str>, _notification: SystemNotification) {
+        let _ = &self.response_sender;
+    }
+
     pub(crate) fn dismiss(&self, _tag: &str) {
         // The XDG notifications protocol only allows closing via the
         // server-assigned id on a live handle, which `wait_for_action`
@@ -118,6 +124,7 @@ impl SystemNotificationState {
     }
 }
 
+#[cfg(feature = "notifications")]
 fn response_action_id(
     transport_id: &str,
     action_ids: &HashMap<String, SharedString>,
@@ -129,7 +136,7 @@ fn response_action_id(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "notifications"))]
 mod tests {
     use super::*;
 

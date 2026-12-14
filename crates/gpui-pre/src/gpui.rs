@@ -88,6 +88,7 @@ pub mod private {
     pub use anyhow;
     pub use inventory;
     pub use rand;
+    #[cfg(feature = "schema")]
     pub use schemars;
     pub use serde;
     pub use serde_json;

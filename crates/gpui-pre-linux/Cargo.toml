@@ -35,10 +35,16 @@ zed-version = "0.1.0"
 zed-rev = "93d745668805029476e6d7fbb19652116fed51de"
 
 [features]
+credentials = ["dep:oo7"]
 default = [
     "wayland",
     "x11",
+    "credentials",
+    "notifications",
+    "xdg-portal",
 ]
+font-kit = ["gpui_wgpu?/font-kit"]
+notifications = ["dep:notify-rust"]
 screen-capture = [
     "gpui/screen-capture",
     "scap",
@@ -47,7 +53,7 @@ test-support = ["gpui/test-support"]
 wayland = [
     "dep:accesskit_unix",
     "gpui_wgpu",
-    "ashpd/wayland",
+    "ashpd?/wayland",
     "calloop-wayland-source",
     "wayland-backend",
     "wayland-client",
@@ -55,7 +61,6 @@ wayland = [
     "wayland-protocols",
     "wayland-protocols-plasma",
     "wayland-protocols-wlr",
-    "filedescriptor",
     "xkbcommon/wayland",
     "open",
     "gpui/wayland",
@@ -64,7 +69,6 @@ wayland = [
 x11 = [
     "dep:accesskit_unix",
     "gpui_wgpu",
-    "ashpd",
     "as-raw-xcb-connection",
     "x11rb",
     "xkbcommon/x11",
@@ -72,6 +76,7 @@ x11 = [
     "open",
     "scap?/x11",
 ]
+xdg-portal = ["dep:ashpd"]
 
 [lib]
 name = "gpui_linux"
@@ -123,10 +128,6 @@ path = "../gpui-pre-collections"
 version = "=0.3.9"
 package = "gpui-pre-collections"
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.filedescriptor]
-version = "0.8.2"
-optional = true
-
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.futures]
 version = "0.3.34"
 
@@ -144,14 +145,8 @@ package = "gpui-pre-util"
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.gpui_wgpu]
 path = "../gpui-pre-wgpu"
 version = "=0.3.9"
-features = ["font-kit"]
 optional = true
 package = "gpui-pre-wgpu"
-
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.http_client]
-path = "../gpui-pre-http-client"
-version = "=0.3.9"
-package = "gpui-pre-http-client"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.libc]
 version = "0.2"
@@ -163,6 +158,7 @@ default-features = false
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.notify-rust]
 version = "4"
+optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.oo7]
 version = "0.6"
@@ -170,6 +166,7 @@ features = [
     "async-std",
     "native_crypto",
 ]
+optional = true
 default-features = false
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.open]

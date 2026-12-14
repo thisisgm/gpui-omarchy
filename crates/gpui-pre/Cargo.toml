@@ -62,6 +62,7 @@ bench-support = [
 ]
 default = [
     "font-kit",
+    "schema",
     "wayland",
     "x11",
     "windows-manifest",
@@ -70,6 +71,11 @@ font-kit = []
 inspector = ["gpui_macros/inspector"]
 leak-detection = []
 profiler = ["dep:hdrhistogram"]
+schema = [
+    "dep:schemars",
+    "gpui_macros/schema",
+    "gpui_shared_string/schema",
+]
 screen-capture = ["scap"]
 stacker = ["dep:stacksafe"]
 test-support = [
@@ -314,6 +320,7 @@ required-features = ["imported-examples"]
 [[test]]
 name = "action_macros"
 path = "tests/action_macros.rs"
+required-features = ["schema"]
 
 [[test]]
 name = "uniform_list_fixed_size"
@@ -418,18 +425,11 @@ package = "gpui-pre-http-client"
 version = "0.25.1"
 features = [
     "bmp",
-    "dds",
-    "exr",
-    "ff",
     "gif",
-    "hdr",
     "ico",
     "jpeg",
     "png",
     "pnm",
-    "qoi",
-    "rayon",
-    "tga",
     "tiff",
     "webp",
 ]
@@ -528,6 +528,7 @@ features = [
     "indexmap2",
     "derive",
 ]
+optional = true
 default-features = false
 
 [dependencies.seahash]
@@ -558,7 +559,7 @@ features = [
 ]
 
 [dependencies.spin]
-version = "0.10"
+version = "0.9"
 features = [
     "mutex",
     "spin_mutex",
