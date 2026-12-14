@@ -73,6 +73,7 @@ impl Cursor {
         }
     }
 
+    #[cfg(feature = "xdg-portal")]
     pub fn set_theme(&mut self, theme_name: String) {
         self.set_theme_internal(Some(theme_name));
     }
@@ -86,6 +87,7 @@ impl Cursor {
         self.set_theme_internal(theme_name);
     }
 
+    #[cfg(feature = "xdg-portal")]
     pub fn set_size(&mut self, size: u32) {
         self.size = size;
         self.set_scaled_size(size);

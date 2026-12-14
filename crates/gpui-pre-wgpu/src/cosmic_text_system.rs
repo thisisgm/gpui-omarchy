@@ -2,7 +2,8 @@ use anyhow::{Context as _, Ok, Result};
 use collections::HashMap;
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
-    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
+    FontFeatures as CosmicFontFeatures, FontSystem, LayoutLine, ShapeBuffer, ShapeLine, Stretch,
+    Style, Weight,
 };
 use gpui::{
     Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
@@ -22,6 +23,9 @@ use swash::{
     zeno::{Format, Vector},
 };
 use unicode_segmentation::UnicodeSegmentation;
+
+// Subtracting glyph advances in cosmic-text RTL layout can leave a residual of about 1e-5 px.
+const RTL_ORIGIN_SNAP_EPSILON: f32 = 1e-4;
 
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
 
@@ -54,6 +58,8 @@ struct CosmicTextSystemState {
     preferred_fallbacks: HashMap<(FontId, char), SharedString>,
     font_system: FontSystem,
     scratch: ShapeBuffer,
+    shape_line: Option<ShapeLine>,
+    layout_lines: Vec<LayoutLine>,
     swash_scale_context: ScaleContext,
     pending_glyph_images: HashMap<RenderGlyphParams, swash::scale::image::Image>,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
@@ -73,6 +79,10 @@ struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
     is_known_emoji_font: bool,
+    primary_family_name: Option<SharedString>,
+    stretch: Stretch,
+    style: Style,
+    weight: Weight,
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
@@ -119,17 +129,12 @@ impl CosmicTextSystem {
             .get(font_id.local_index())
             .filter(|_| font_id.text_epoch() == state.generation)
             .context("invalid font ID")?;
-        let face = state
-            .font_system
-            .db()
-            .face(font.font.id())
-            .context("font face not found")?;
-        let style = match face.style {
+        let style = match font.style {
             cosmic_text::Style::Normal => gpui::FontStyle::Normal,
             cosmic_text::Style::Italic => gpui::FontStyle::Italic,
             cosmic_text::Style::Oblique => gpui::FontStyle::Oblique,
         };
-        Ok((gpui::FontWeight(face.weight.0 as f32), style))
+        Ok((gpui::FontWeight(font.weight.0 as f32), style))
     }
 
     /// Builds reports for unresolved source indices after an outer text system
@@ -176,6 +181,8 @@ impl CosmicTextSystem {
             preferred_fallbacks: HashMap::default(),
             font_system,
             scratch: ShapeBuffer::default(),
+            shape_line: None,
+            layout_lines: Vec::with_capacity(1),
             swash_scale_context: ScaleContext::new(),
             pending_glyph_images: HashMap::default(),
             loaded_fonts: Vec::new(),
@@ -473,20 +480,16 @@ impl CosmicTextSystemState {
             return None;
         }
         let loaded_font = self.loaded_font(font_id);
-        let Some(face) = self.font_system.db().face(loaded_font.font.id()) else {
-            log::warn!("font face not found in database for font_id {:?}", font_id);
-            return None;
-        };
-        let Some(first_family) = face.families.first() else {
+        let Some(primary_family_name) = loaded_font.primary_family_name.clone() else {
             log::warn!("font face has no family names for font_id {:?}", font_id);
             return None;
         };
 
         Some(FontMatchProperties {
-            primary_family_name: first_family.0.clone().into(),
-            stretch: face.stretch,
-            style: face.style,
-            weight: face.weight,
+            primary_family_name,
+            stretch: loaded_font.stretch,
+            style: loaded_font.style,
+            weight: loaded_font.weight,
             features: loaded_font.features.clone(),
             fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
         })
@@ -694,6 +697,15 @@ impl CosmicTextSystemState {
                 continue;
             }
 
+            let Some(face) = self.font_system.db().face(database_id) else {
+                log::warn!("font face {database_id:?} not found in cosmic-text database");
+                continue;
+            };
+            let primary_family_name = face
+                .families
+                .first()
+                .map(|family| SharedString::from(family.0.clone()));
+            let (stretch, style, weight) = (face.stretch, face.style, face.weight);
             let font = self
                 .font_system
                 .get_font(database_id, cosmic_text::Weight::NORMAL)
@@ -720,11 +732,16 @@ impl CosmicTextSystemState {
             };
 
             let font_id = FontId::for_text_epoch(self.loaded_fonts.len(), self.generation)?;
+            let is_known_emoji_font = check_is_known_emoji_font(&postscript_name);
             loaded_font_ids.push(font_id);
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: cosmic_features.clone(),
-                is_known_emoji_font: check_is_known_emoji_font(&postscript_name),
+                is_known_emoji_font,
+                primary_family_name,
+                stretch,
+                style,
+                weight,
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
@@ -890,10 +907,22 @@ impl CosmicTextSystemState {
                 .context("fallback font face not found in cosmic-text database")?;
 
             let font_id = FontId::for_text_epoch(self.loaded_fonts.len(), self.generation)?;
+            let is_known_emoji_font = check_is_known_emoji_font(&face.post_script_name);
+            let primary_family_name = face
+                .families
+                .first()
+                .map(|family| SharedString::from(family.0.clone()));
+            let stretch = face.stretch;
+            let style = face.style;
+            let weight = face.weight;
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: CosmicFontFeatures::new(),
-                is_known_emoji_font: check_is_known_emoji_font(&face.post_script_name),
+                is_known_emoji_font,
+                primary_family_name,
+                stretch,
+                style,
+                weight,
                 user_fallback_chain: Arc::from(Vec::new()),
             });
 
@@ -1060,28 +1089,44 @@ impl CosmicTextSystemState {
                 };
                 attrs_list.add_span(span.start..span.end, attrs);
             }
-            for (offset, grapheme) in text[offs..run_end].grapheme_indices(true) {
-                if let Some(family) = grapheme
-                    .chars()
-                    .find_map(|ch| self.preferred_fallbacks.get(&(run.font_id, ch)))
-                {
-                    attrs_list.add_span(
-                        offs + offset..offs + offset + grapheme.len(),
-                        &primary_attrs.clone().family(Family::Name(family)),
-                    );
+            if !self.preferred_fallbacks.is_empty() {
+                for (offset, grapheme) in text[offs..run_end].grapheme_indices(true) {
+                    if let Some(family) = grapheme
+                        .chars()
+                        .find_map(|ch| self.preferred_fallbacks.get(&(run.font_id, ch)))
+                    {
+                        attrs_list.add_span(
+                            offs + offset..offs + offset + grapheme.len(),
+                            &primary_attrs.clone().family(Family::Name(family)),
+                        );
+                    }
                 }
             }
             offs = run_end;
         }
 
-        let line = ShapeLine::new(
-            &mut self.font_system,
-            text,
-            &attrs_list,
-            cosmic_text::Shaping::Advanced,
-            4,
-        );
-        let mut layout_lines = Vec::with_capacity(1);
+        let mut shape_line = self.shape_line.take();
+        let line = match shape_line.as_mut() {
+            Some(existing) => {
+                existing.build(
+                    &mut self.font_system,
+                    text,
+                    &attrs_list,
+                    cosmic_text::Shaping::Advanced,
+                    4,
+                );
+                existing
+            }
+            None => shape_line.insert(ShapeLine::new(
+                &mut self.font_system,
+                text,
+                &attrs_list,
+                cosmic_text::Shaping::Advanced,
+                4,
+            )),
+        };
+        let mut layout_lines = std::mem::take(&mut self.layout_lines);
+        layout_lines.clear();
         line.layout_to_buffer(
             &mut self.scratch,
             f32::from(font_size),
@@ -1093,8 +1138,11 @@ impl CosmicTextSystemState {
             None,
             cosmic_text::Hinting::Disabled,
         );
+        let line_rtl = line.rtl;
+        self.shape_line = shape_line;
 
         let Some(layout) = layout_lines.first() else {
+            self.layout_lines = layout_lines;
             return LineLayout {
                 font_size,
                 width: Pixels::ZERO,
@@ -1105,9 +1153,10 @@ impl CosmicTextSystemState {
             };
         };
 
+        let has_missing_glyph = layout.glyphs.iter().any(|glyph| glyph.glyph_id == 0);
         // Each character is looked up once, so this re-layout happens at most once per new script.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if self.on_demand.is_some() {
+        if has_missing_glyph && self.on_demand.is_some() {
             let uncovered: SmallVec<[char; 8]> = layout
                 .glyphs
                 .iter()
@@ -1115,23 +1164,28 @@ impl CosmicTextSystemState {
                 .filter_map(|glyph| text.get(glyph.start..).and_then(|rest| rest.chars().next()))
                 .collect();
             if !uncovered.is_empty() && self.load_on_demand_fallbacks(uncovered) {
+                self.layout_lines = layout_lines;
                 return self.layout_line_no_separators(text, font_size, font_runs);
             }
         }
 
-        let missing_glyphs = self.missing_glyph_sink.as_ref().map(|_| {
-            self.missing_glyphs(
-                text,
-                font_runs,
-                layout
-                    .glyphs
-                    .iter()
-                    .filter(|glyph| glyph.glyph_id == 0)
-                    .map(|glyph| glyph.start),
-            )
-        });
+        let missing_glyphs = has_missing_glyph
+            .then(|| self.missing_glyph_sink.as_ref())
+            .flatten()
+            .map(|_| {
+                self.missing_glyphs(
+                    text,
+                    font_runs,
+                    layout
+                        .glyphs
+                        .iter()
+                        .filter(|glyph| glyph.glyph_id == 0)
+                        .map(|glyph| glyph.start),
+                )
+            });
 
-        let mut runs: Vec<ShapedRun> = Vec::new();
+        let mut runs: Vec<ShapedRun> = Vec::with_capacity(1);
+        let total_glyphs = layout.glyphs.len();
         for glyph in &layout.glyphs {
             let mut font_id = FontId(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
@@ -1157,9 +1211,14 @@ impl CosmicTextSystemState {
                 continue;
             }
 
+            let gx = if line_rtl && glyph.x.abs() < RTL_ORIGIN_SNAP_EPSILON {
+                0.0
+            } else {
+                glyph.x
+            };
             let shaped_glyph = ShapedGlyph {
                 id: GlyphId(glyph.glyph_id as u32),
-                position: point(glyph.x.into(), glyph.y.into()),
+                position: point(gx.into(), glyph.y.into()),
                 index: glyph.start,
                 is_emoji,
             };
@@ -1170,10 +1229,9 @@ impl CosmicTextSystemState {
             {
                 last_run.glyphs.push(shaped_glyph);
             } else {
-                runs.push(ShapedRun {
-                    font_id,
-                    glyphs: vec![shaped_glyph],
-                });
+                let mut glyphs = Vec::with_capacity(if runs.is_empty() { total_glyphs } else { 4 });
+                glyphs.push(shaped_glyph);
+                runs.push(ShapedRun { font_id, glyphs });
             }
         }
 
@@ -1181,14 +1239,16 @@ impl CosmicTextSystemState {
             sink.report(missing_glyphs);
         }
 
-        LineLayout {
+        let result = LineLayout {
             font_size,
             width: layout.w.into(),
             ascent: layout.max_ascent.into(),
             descent: layout.max_descent.into(),
             runs,
             len: text.len(),
-        }
+        };
+        self.layout_lines = layout_lines;
+        result
     }
 
     fn missing_glyphs(
@@ -1354,20 +1414,32 @@ fn find_best_match(
     let mut best_score = u32::MAX;
 
     for (index, font_id) in candidates.iter().enumerate() {
-        let database_id = state.loaded_font(*font_id).font.id();
-        let face_info = state
-            .font_system
-            .db()
-            .face(database_id)
-            .context("font face not found in database")?;
-
+        let face = state.loaded_font(*font_id);
+        let stretch_rank = |stretch: Stretch| -> i32 {
+            match stretch {
+                Stretch::UltraCondensed => 1,
+                Stretch::ExtraCondensed => 2,
+                Stretch::Condensed => 3,
+                Stretch::SemiCondensed => 4,
+                Stretch::Normal => 5,
+                Stretch::SemiExpanded => 6,
+                Stretch::Expanded => 7,
+                Stretch::ExtraExpanded => 8,
+                Stretch::UltraExpanded => 9,
+            }
+        };
+        // Stretch takes priority over style and weight when matching a face.
+        const STRETCH_RANK_PENALTY: u32 = 100_000;
+        let stretch_penalty = (stretch_rank(face.stretch) - stretch_rank(Stretch::Normal))
+            .unsigned_abs()
+            * STRETCH_RANK_PENALTY;
         let is_italic = matches!(
-            face_info.style,
+            face.style,
             cosmic_text::Style::Italic | cosmic_text::Style::Oblique
         );
         let style_penalty: u32 = if is_italic == target_italic { 0 } else { 1000 };
-        let weight_diff = (face_info.weight.0 as i32 - target_weight as i32).unsigned_abs();
-        let score = style_penalty + weight_diff;
+        let weight_diff = (face.weight.0 as i32 - target_weight as i32).unsigned_abs();
+        let score = stretch_penalty + style_penalty + weight_diff;
 
         if score < best_score {
             best_score = score;
@@ -2388,6 +2460,69 @@ mod tests {
         let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
         text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
         Ok(text_system)
+    }
+
+    #[test]
+    fn jetbrains_mono_uses_opentype_substitutions_in_ascii_lines() -> Result<()> {
+        let bytes = include_bytes!("../testdata/JetBrainsMono-Regular.ttf");
+        let system = CosmicTextSystem::new_without_system_fonts("JetBrains Mono");
+        system.add_fonts(vec![Cow::Borrowed(bytes)])?;
+        let font_id = system.font_id(&gpui::font("JetBrains Mono"))?;
+        let state = system.0.read();
+        let charmap = state.loaded_font(font_id).font.as_swash().charmap();
+        assert_eq!(charmap.map('`'), 1666);
+        assert_eq!(charmap.map(':'), 811);
+        drop(state);
+
+        for (text, index, expected_id) in
+            [("A`", 1, 1703), ("12:34", 2, 832), ("Dec 13 23:58", 9, 832)]
+        {
+            let layout = system.layout_line(
+                text,
+                gpui::px(14.),
+                &[FontRun {
+                    len: text.len(),
+                    font_id,
+                }],
+            );
+            let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
+            assert_eq!(glyphs.len(), text.len(), "{text}");
+            assert_eq!(glyphs[index].index, index, "{text}");
+            assert_eq!(glyphs[index].id, GlyphId(expected_id), "{text}");
+            if text == "A`" {
+                assert_eq!(glyphs[0].id, GlyphId(1));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "font-kit"))]
+    #[test]
+    fn slim_font_matching_prefers_normal_stretch_over_style_and_weight() -> Result<()> {
+        let bytes = include_bytes!("../testdata/JetBrainsMono-Regular.ttf");
+        let system = CosmicTextSystem::new_without_system_fonts("JetBrains Mono");
+        system.add_fonts(vec![Cow::Borrowed(bytes)])?;
+        let request = gpui::font("JetBrains Mono");
+        let normal = system.font_id(&request)?;
+        let mut state = system.0.write();
+        let condensed = FontId::for_text_epoch(state.loaded_fonts.len(), state.generation)?;
+        let normal_face = &state.loaded_fonts[normal.local_index()];
+        let condensed_face = LoadedFont {
+            font: normal_face.font.clone(),
+            features: normal_face.features.clone(),
+            is_known_emoji_font: normal_face.is_known_emoji_font,
+            primary_family_name: normal_face.primary_family_name.clone(),
+            stretch: Stretch::Condensed,
+            style: Style::Normal,
+            weight: Weight::NORMAL,
+            user_fallback_chain: normal_face.user_fallback_chain.clone(),
+        };
+        state.loaded_fonts.push(condensed_face);
+        let normal_face = &mut state.loaded_fonts[normal.local_index()];
+        normal_face.style = Style::Italic;
+        normal_face.weight = Weight::BOLD;
+        assert_eq!(find_best_match(&request, &[condensed, normal], &state)?, 1);
+        Ok(())
     }
 
     #[test]

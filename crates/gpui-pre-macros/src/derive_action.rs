@@ -127,11 +127,23 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
         quote! { Ok(Box::new(gpui::private::serde_json::from_value::<Self>(_value)?)) }
     };
 
-    let json_schema_fn_body = if no_json || is_unit_struct {
-        quote! { None }
-    } else {
-        quote! { Some(<Self as gpui::private::schemars::JsonSchema>::json_schema(_generator)) }
+    #[cfg(feature = "schema")]
+    let json_schema_method = {
+        let json_schema_fn_body = if no_json || is_unit_struct {
+            quote! { None }
+        } else {
+            quote! { Some(<Self as gpui::private::schemars::JsonSchema>::json_schema(_generator)) }
+        };
+        quote! {
+            fn action_json_schema(
+                _generator: &mut gpui::private::schemars::SchemaGenerator,
+            ) -> Option<gpui::private::schemars::Schema> {
+                #json_schema_fn_body
+            }
+        }
     };
+    #[cfg(not(feature = "schema"))]
+    let json_schema_method = quote! {};
 
     let deprecated_aliases_fn_body = if deprecated_aliases.is_empty() {
         quote! { &[] }
@@ -189,11 +201,7 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
                 #build_fn_body
             }
 
-            fn action_json_schema(
-                _generator: &mut gpui::private::schemars::SchemaGenerator,
-            ) -> Option<gpui::private::schemars::Schema> {
-                #json_schema_fn_body
-            }
+            #json_schema_method
 
             fn deprecated_aliases() -> &'static [&'static str] {
                 #deprecated_aliases_fn_body

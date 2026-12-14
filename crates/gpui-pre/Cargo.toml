@@ -48,6 +48,7 @@ zed-version = "0.2.2"
 zed-rev = "93d745668805029476e6d7fbb19652116fed51de"
 
 [features]
+extra-image-formats = ["image/dds", "image/exr", "image/ff", "image/hdr", "image/qoi", "image/tga"]
 # The imported examples lack their upstream development dependencies.
 imported-examples = []
 # Named CI exclusions for imported test blockers; see ci/UPSTREAM-EXCLUSIONS.md.
@@ -61,7 +62,9 @@ bench-support = [
     "dep:bench_metrics",
 ]
 default = [
+    "extra-image-formats",
     "font-kit",
+    "schema",
     "wayland",
     "x11",
     "windows-manifest",
@@ -70,6 +73,11 @@ font-kit = []
 inspector = ["gpui_macros/inspector"]
 leak-detection = []
 profiler = ["dep:hdrhistogram"]
+schema = [
+    "dep:schemars",
+    "gpui_macros/schema",
+    "gpui_shared_string/schema",
+]
 screen-capture = ["scap"]
 stacker = ["dep:stacksafe"]
 test-support = [
@@ -314,6 +322,7 @@ required-features = ["imported-examples"]
 [[test]]
 name = "action_macros"
 path = "tests/action_macros.rs"
+required-features = ["schema"]
 
 [[test]]
 name = "uniform_list_fixed_size"
@@ -414,22 +423,19 @@ path = "../gpui-pre-http-client"
 version = "=0.3.9"
 package = "gpui-pre-http-client"
 
+[dependencies.bytemuck]
+version = "1"
+features = ["derive"]
+
 [dependencies.image]
 version = "0.25.1"
 features = [
     "bmp",
-    "dds",
-    "exr",
-    "ff",
     "gif",
-    "hdr",
     "ico",
     "jpeg",
     "png",
     "pnm",
-    "qoi",
-    "rayon",
-    "tga",
     "tiff",
     "webp",
 ]
@@ -528,6 +534,7 @@ features = [
     "indexmap2",
     "derive",
 ]
+optional = true
 default-features = false
 
 [dependencies.seahash]
@@ -558,7 +565,7 @@ features = [
 ]
 
 [dependencies.spin]
-version = "0.10"
+version = "0.9"
 features = [
     "mutex",
     "spin_mutex",

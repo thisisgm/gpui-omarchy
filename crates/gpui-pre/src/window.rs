@@ -2411,6 +2411,12 @@ pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
     pub bounds: Bounds<P>,
 }
 
+// SAFETY: The repr(C) mask has a single padding-free bounds field.
+unsafe impl<P: bytemuck::NoUninit + std::fmt::Debug + Default + PartialEq> bytemuck::NoUninit
+    for ContentMask<P>
+{
+}
+
 impl ContentMask<Pixels> {
     /// Scale the content mask's pixel units by the given scaling factor.
     pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> {

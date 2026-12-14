@@ -222,12 +222,37 @@ pub fn img(source: impl Into<ImageSource>) -> Img {
 }
 
 impl Img {
-    /// A list of all format extensions currently supported by this img element
+    /// Returns core image extensions and additional extensions enabled by `extra-image-formats`.
     pub fn extensions() -> &'static [&'static str] {
-        // This is the list in [image::ImageFormat::from_extension] + `svg`
         &[
-            "avif", "jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "tga", "dds", "bmp", "ico",
-            "hdr", "exr", "pbm", "pam", "ppm", "pgm", "ff", "farbfeld", "qoi", "svg",
+            "jpg",
+            "jpeg",
+            "png",
+            "gif",
+            "webp",
+            "tif",
+            "tiff",
+            "bmp",
+            "ico",
+            "pbm",
+            "pam",
+            "ppm",
+            "pgm",
+            "svg",
+            #[cfg(feature = "extra-image-formats")]
+            "tga",
+            #[cfg(feature = "extra-image-formats")]
+            "dds",
+            #[cfg(feature = "extra-image-formats")]
+            "hdr",
+            #[cfg(feature = "extra-image-formats")]
+            "exr",
+            #[cfg(feature = "extra-image-formats")]
+            "ff",
+            #[cfg(feature = "extra-image-formats")]
+            "farbfeld",
+            #[cfg(feature = "extra-image-formats")]
+            "qoi",
         ]
     }
 
