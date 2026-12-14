@@ -585,6 +585,11 @@ impl WaylandClientState {
 pub struct WaylandClientStatePtr(Weak<RefCell<WaylandClientState>>);
 
 impl WaylandClientStatePtr {
+    #[cfg(test)]
+    pub(super) fn disconnected() -> Self {
+        Self(Weak::new())
+    }
+
     pub fn get_client(&self) -> Rc<RefCell<WaylandClientState>> {
         self.0
             .upgrade()
@@ -2460,7 +2465,8 @@ fn keyboard_key(
 }
 
 fn next_key_repeat(deadline: Instant, now: Instant, interval: Duration) -> Instant {
-    deadline.max(now) + interval
+    let next = deadline + interval;
+    if next > now { next } else { now + interval }
 }
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
@@ -2797,11 +2803,18 @@ fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
     })
 }
 
-fn pointer_event_breaks_hover_run(event: &wl_pointer::Event) -> bool {
-    !matches!(
+fn dispatch_pointer_event(
+    event: wl_pointer::Event,
+    flush_hover: impl FnOnce(),
+    dispatch: impl FnOnce(wl_pointer::Event),
+) {
+    if !matches!(
         event,
         wl_pointer::Event::Motion { .. } | wl_pointer::Event::Frame
-    )
+    ) {
+        flush_hover();
+    }
+    dispatch(event);
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
@@ -2813,10 +2826,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if pointer_event_breaks_hover_run(&event) {
-            this.flush_hover_motion();
-        }
-        let client = this.get_client();
+        dispatch_pointer_event(
+            event,
+            || this.flush_hover_motion(),
+            |event| this.handle_pointer_event(wl_pointer, event),
+        );
+    }
+}
+
+impl WaylandClientStatePtr {
+    fn handle_pointer_event(&self, wl_pointer: &wl_pointer::WlPointer, event: wl_pointer::Event) {
+        let client = self.get_client();
         let mut state = client.borrow_mut();
 
         // Axis events are read whole at the frame; ScrollFrame alone decides which events are axis events.
@@ -2951,13 +2971,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                             Some(motion)
                         };
                     drop(state);
-                    touch_events::pointer_motion(this, &window);
+                    touch_events::pointer_motion(self, &window);
                     if let Some(motion) = immediate {
                         window.handle_input(PlatformInput::MouseMove(motion));
                     } else {
-                        // A parked window needs a wakeup to deliver hover. An animated
-                        // window will flush it on its already-armed compositor tick.
-                        window.schedule_frame();
+                        // Queued hover still wakes parked windows and backed-off presents.
+                        window.schedule_frame_for_demand();
                     }
                 }
             }
@@ -2986,14 +3005,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
                 if let Some(window) = state.mouse_focused_window.clone() {
                     drop(state);
-                    touch_events::pointer_button(this, &window);
+                    touch_events::pointer_button(self, &window);
                     state = client.borrow_mut();
                 }
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
                         let position = state.mouse_location.unwrap();
                         drop(state);
-                        touch_events::pointer_pressed(this, button, position, Instant::now());
+                        touch_events::pointer_pressed(self, button, position, Instant::now());
                         state = client.borrow_mut();
 
                         state.button_pressed = Some(button);
@@ -3036,7 +3055,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     let position = state.mouse_location.unwrap();
                     let modifiers = state.modifiers;
                     drop(state);
-                    this.flush_hover_motion();
+                    self.flush_hover_motion();
                     for (touch_phase, delta, timestamp_ms) in scrolls {
                         window.handle_input_with_timestamp(
                             PlatformInput::ScrollWheel(ScrollWheelEvent {
@@ -3668,57 +3687,87 @@ mod tests {
 
     #[test]
     fn latest_hover_motion_is_dispatched_before_button_input() {
-        let mut hover = HoverMotion::default();
-        let mut positions = Vec::new();
+        let hover = RefCell::new(HoverMotion::default());
+        let delivered = RefCell::new(Vec::new());
+        let dispatch = |event| {
+            dispatch_pointer_event(
+                event,
+                || {
+                    if let Some(motion) = hover.borrow_mut().take() {
+                        delivered
+                            .borrow_mut()
+                            .push(PlatformInput::MouseMove(motion));
+                    }
+                },
+                |event| match event {
+                    wl_pointer::Event::Motion {
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => hover.borrow_mut().push(MouseMoveEvent {
+                        position: point(px(surface_x as f32), px(surface_y as f32)),
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }),
+                    wl_pointer::Event::Button { button, .. } => {
+                        let input = PlatformInput::MouseDown(MouseDownEvent {
+                            button: linux_button_to_gpui(button).unwrap(),
+                            position: point(px(5.0), px(1.0)),
+                            modifiers: Modifiers::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        });
+                        delivered.borrow_mut().push(input);
+                    }
+                    wl_pointer::Event::Frame => {}
+                    _ => unreachable!(),
+                },
+            );
+        };
         for x in 1..=5 {
-            let position = point(px(x as f32), px(1.0));
-            let wire_motion = wl_pointer::Event::Motion {
+            dispatch(wl_pointer::Event::Motion {
                 time: x,
                 surface_x: f64::from(x),
                 surface_y: 1.0,
-            };
-            assert!(!pointer_event_breaks_hover_run(&wire_motion));
-            hover.push(MouseMoveEvent {
-                position,
-                pressed_button: None,
-                modifiers: Modifiers::default(),
             });
-            assert!(!pointer_event_breaks_hover_run(&wl_pointer::Event::Frame));
+            dispatch(wl_pointer::Event::Frame);
         }
+        assert!(delivered.borrow().is_empty());
 
-        let wire_button = wl_pointer::Event::Button {
+        dispatch(wl_pointer::Event::Button {
             serial: 1,
             time: 6,
             button: 0x110,
             state: WEnum::Value(wl_pointer::ButtonState::Pressed),
-        };
-        if pointer_event_breaks_hover_run(&wire_button) {
-            positions.extend(hover.take().map(|event| ("hover", event.position)));
+        });
+        assert!(matches!(
+            delivered.borrow().as_slice(),
+            [PlatformInput::MouseMove(motion), PlatformInput::MouseDown(button)]
+                if motion.position == point(px(5.0), px(1.0))
+                    && button.button == MouseButton::Left
+        ));
+        assert!(hover.borrow_mut().take().is_none());
+    }
+
+    #[test]
+    fn key_repeat_keeps_cadence_with_dispatch_jitter() {
+        let deadline = Instant::now();
+        let interval = Duration::from_millis(20);
+        for now in [deadline, deadline + Duration::from_millis(2)] {
+            assert_eq!(
+                next_key_repeat(deadline, now, interval),
+                deadline + interval
+            );
         }
-        positions.push(("button", point(px(5.0), px(1.0))));
-        assert_eq!(
-            positions,
-            [
-                ("hover", point(px(5.0), px(1.0))),
-                ("button", point(px(5.0), px(1.0))),
-            ],
-        );
-        assert!(hover.take().is_none());
     }
 
     #[test]
     fn key_repeat_drops_ticks_missed_during_a_stall() {
         let deadline = Instant::now();
-        let stalled_until = deadline + Duration::from_millis(100);
         let interval = Duration::from_millis(20);
-        assert_eq!(
-            next_key_repeat(deadline, stalled_until, interval),
-            stalled_until + interval,
-        );
-        assert_eq!(
-            next_key_repeat(deadline, deadline, interval),
-            deadline + interval
-        );
+        for now in [deadline + interval, deadline + Duration::from_millis(200)] {
+            assert_eq!(next_key_repeat(deadline, now, interval), now + interval);
+        }
     }
 
     #[test]

@@ -8,6 +8,8 @@ use wayland_backend::client::ObjectId;
 use wayland_client::Proxy;
 use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback;
 
+const STALE_PRESENTATION_REFRESHES: u32 = 4;
+
 /// One feedback object's surface and frame number, 0 until its present succeeds.
 pub(crate) struct FrameFeedbackData {
     pub(crate) surface_id: ObjectId,
@@ -201,7 +203,7 @@ pub(crate) fn frame_target(
             let elapsed = clock_now.checked_sub(presented_at)?;
             let refresh = Duration::from_nanos(u64::from(refresh_ns));
             // Once the last presentation is stale, trust the callback until new feedback arrives.
-            if refresh.is_zero() || elapsed >= refresh * 4 {
+            if refresh.is_zero() || elapsed >= refresh * STALE_PRESENTATION_REFRESHES {
                 return None;
             }
             let phase_ns = (elapsed.as_nanos() % u128::from(refresh_ns)) as u64;

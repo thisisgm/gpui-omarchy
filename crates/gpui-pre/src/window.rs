@@ -3878,15 +3878,12 @@ impl Window {
         self.capslock
     }
 
-    /// Returns the platform's target presentation time for this frame.
-    /// Platforms without frame timing use the application clock at draw start.
+    /// Returns the target presentation time for this frame, or the application clock at draw start.
     pub fn frame_time(&self) -> Instant {
         self.platform_window.frame_time().unwrap_or(self.frame_time)
     }
 
-    /// Returns the current scroll wheel event's device time, in wrapping milliseconds.
-    /// Use wrapping subtraction for successive events from the same device clock.
-    /// Outside wheel event dispatch, or when the platform has no timestamp, returns `None`.
+    /// Returns the device time in wrapping milliseconds during a timestamped wheel event.
     pub fn scroll_event_timestamp_ms(&self) -> Option<u32> {
         self.scroll_event_timestamp_ms
     }

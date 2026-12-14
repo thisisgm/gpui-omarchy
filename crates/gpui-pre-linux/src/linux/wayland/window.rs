@@ -1523,28 +1523,168 @@ impl FrameLoop {
 mod deferred_frame_tests {
     use super::*;
 
-    #[test]
-    fn compositor_callback_leaves_one_draw_for_dispatch_after_input() {
-        let state = FrameLoop::AwaitingCallback.schedule_native();
-        assert_eq!(state, FrameLoop::NativeScheduled);
-        assert_eq!(state.schedule_native(), state);
-        assert_eq!(
-            state.scheduled_source(),
-            Some(FrameRequestSource::NativeCallback)
-        );
+    fn frame_test_window(
+        cx: &mut gpui::TestAppContext,
+    ) -> (WaylandWindowStatePtr, calloop::ping::PingSource) {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{
+            Connection,
+            protocol::{wl_compositor, wl_shm},
+        };
+        use wayland_protocols::xdg::shell::client::xdg_wm_base;
 
-        // The callback is consumed as the frame starts, and does not wake a waiting or parked window.
-        for state in [
-            FrameLoop::Ticking,
-            FrameLoop::AwaitingCallback,
-            FrameLoop::Parked,
-        ] {
-            assert_eq!(state.scheduled_source(), None);
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(socket).unwrap();
+        let queue = connection.new_event_queue::<WaylandClientStatePtr>();
+        let qh = queue.handle();
+        let backend = connection.backend().downgrade();
+        let (frame_ping, source) = calloop::ping::make_ping().unwrap();
+        let globals = Globals {
+            qh,
+            activation: None,
+            compositor: wl_compositor::WlCompositor::inert(backend.clone()),
+            cursor_shape_manager: None,
+            data_device_manager: None,
+            primary_selection_manager: None,
+            wm_base: xdg_wm_base::XdgWmBase::inert(backend.clone()),
+            shm: wl_shm::WlShm::inert(backend.clone()),
+            seat: wl_seat::WlSeat::inert(backend.clone()),
+            viewporter: None,
+            presentation: None,
+            fractional_scale_manager: None,
+            decoration_manager: None,
+            layer_shell: None,
+            blur_manager: None,
+            text_input_manager: None,
+            gesture_manager: None,
+            dialog: None,
+            system_bell: None,
+            executor: cx.foreground_executor().clone(),
+            frame_ping: frame_ping.clone(),
+        };
+        let bounds = Bounds::default();
+        let window = WaylandWindowStatePtr {
+            state: Rc::new(RefCell::new(WaylandWindowState {
+                surface_state: WaylandSurfaceState::Xdg(WaylandXdgSurfaceState {
+                    xdg_surface: xdg_surface::XdgSurface::inert(backend.clone()),
+                    toplevel: xdg_toplevel::XdgToplevel::inert(backend.clone()),
+                    decoration: None,
+                    dialog: None,
+                }),
+                parent: None,
+                children: FxHashMap::default(),
+                surface: wl_surface::WlSurface::inert(backend.clone()),
+                app_id: None,
+                appearance: WindowAppearance::Light,
+                blur: None,
+                viewport: None,
+                outputs: HashMap::default(),
+                display: None,
+                globals,
+                renderer: None,
+                bounds,
+                scale: 1.0,
+                input_handler: None,
+                decorations: WindowDecorations::Client,
+                background_appearance: WindowBackgroundAppearance::Opaque,
+                fullscreen: false,
+                maximized: false,
+                visibility: WindowVisibility::Visible,
+                tiling: Tiling::default(),
+                window_bounds: bounds,
+                client: WaylandClientStatePtr::disconnected(),
+                handle: cx.add_window(|_, _| gpui::Empty).into(),
+                active: false,
+                hovered: false,
+                redraw_requested: false,
+                presentation: PresentationState::Unpresented,
+                present_failures: PresentFailures::default(),
+                last_present_failure: None,
+                pending_frame_callback: Some(wl_callback::WlCallback::inert(backend)),
+                presented_frames: WindowFrameCounter::new(false),
+                in_progress_configure: None,
+                resize_throttle: ResizeThrottle::default(),
+                frame_time: None,
+                in_progress_window_controls: None,
+                window_controls: WindowControls::default(),
+                client_inset: None,
+                accesskit_adapter: None,
+            })),
+            callbacks: Rc::new(RefCell::new(Callbacks::default())),
+            gpu_completion: Rc::new(GpuCompletionCallback::default()),
+            frame_loop: Rc::new(Cell::new(FrameLoop::AwaitingCallback)),
+            frame_ping,
+            scheduled_frame_at: Rc::new(Cell::new(None)),
+            retry_token: Rc::new(Cell::new(0)),
+            retry_wait: Rc::new(Cell::new(Duration::ZERO)),
+        };
+        (window, source)
+    }
+
+    #[gpui::test]
+    fn compositor_callback_leaves_one_draw_for_dispatch_after_input(cx: &mut gpui::TestAppContext) {
+        let (window, source) = frame_test_window(cx);
+        let mut event_loop = calloop::EventLoop::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(source, {
+                let window = window.clone();
+                move |_, _, _| window.scheduled_frame_fired()
+            })
+            .unwrap();
+        let input_dispatched = Rc::new(Cell::new(false));
+        let draws = Rc::new(Cell::new(0));
+        window.callbacks.borrow_mut().request_frame = Some(Box::new({
+            let input_dispatched = input_dispatched.clone();
+            let draws = draws.clone();
+            move |options| {
+                assert!(input_dispatched.get(), "frame ran before input dispatch");
+                assert_eq!(options.signal_source, FrameRequestSource::NativeCallback);
+                draws.set(draws.get() + 1);
+            }
+        }));
+
+        let signal_at = Instant::now();
+        window.frame_callback_fired(Some(signal_at));
+        assert!(window.state.borrow().pending_frame_callback.is_none());
+        assert_eq!(window.frame_loop.get(), FrameLoop::NativeScheduled);
+        window.frame_callback_fired(None);
+        assert_eq!(window.scheduled_frame_at.get(), Some(signal_at));
+        assert_eq!(draws.get(), 0);
+
+        input_dispatched.set(true);
+        event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+        window.scheduled_frame_fired();
+        assert_eq!(draws.get(), 1);
+        assert_eq!(window.scheduled_frame_at.get(), None);
+        assert_eq!(window.frame_loop.get(), FrameLoop::Parked);
+    }
+
+    #[gpui::test]
+    fn parked_hover_wakes_failed_present_retry(cx: &mut gpui::TestAppContext) {
+        let (window, _source) = frame_test_window(cx);
+        let failures = PresentFailures(COMPOSITOR_PACED_FAILURES + 1);
+        window.frame_loop.set(FrameLoop::RetryScheduled);
+        window.retry_wait.set(PRESENT_RETRY_CAP);
+        {
+            let mut state = window.state.borrow_mut();
+            state.presentation = PresentationState::RetryAfterPresent;
+            state.present_failures = failures;
+            state.last_present_failure = Some(Instant::now() - DEMAND_RETRY_AFTER);
         }
-        assert_eq!(
-            FrameLoop::RetryScheduled.schedule_native(),
-            FrameLoop::RetryScheduled
-        );
+
+        window.frame_callback_fired(None);
+        assert_eq!(window.frame_loop.get(), FrameLoop::RetryScheduled);
+        window.schedule_frame_for_demand();
+
+        assert_eq!(window.frame_loop.get(), FrameLoop::Scheduled);
+        assert_eq!(window.state.borrow().present_failures, failures);
+        assert!(!retry_timer_is_current(
+            window.frame_loop.get(),
+            window.retry_token.get(),
+            0,
+        ));
+        assert_eq!(window.retry_token.get(), 1);
     }
 
     #[test]
@@ -1905,8 +2045,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn frame_callback_fired(&self, signal_at: Option<Instant>) {
-        // Another wl_surface commit may have carried this callback while a retry
-        // timer owned the render-loop wakeup.
+        // A surface commit can carry this callback while a retry timer owns the wakeup.
         self.state.borrow_mut().pending_frame_callback = None;
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
             self.schedule_native_frame(signal_at);
@@ -1994,6 +2133,11 @@ impl WaylandWindowStatePtr {
             // presented buffer guarantees a compositor frame callback.
             _ => {}
         }
+    }
+
+    pub(super) fn schedule_frame_for_demand(&self) {
+        self.restart_failed_present(RetryWake::Demand);
+        self.schedule_frame();
     }
 
     fn request_redraw(&self) {
@@ -3112,8 +3256,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn schedule_frame(&self) {
-        self.0.restart_failed_present(RetryWake::Demand);
-        self.0.schedule_frame();
+        self.0.schedule_frame_for_demand();
     }
 
     fn presented_frames(&self) -> Option<PresentedFrames> {
