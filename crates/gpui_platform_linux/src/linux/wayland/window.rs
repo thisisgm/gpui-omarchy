@@ -1692,6 +1692,7 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    #[cfg_attr(not(feature = "xdg-portal"), allow(dead_code))]
     pub fn set_appearance(&mut self, appearance: WindowAppearance) {
         self.state.borrow_mut().appearance = appearance;
 
@@ -1702,6 +1703,7 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    #[cfg_attr(not(feature = "xdg-portal"), allow(dead_code))]
     pub fn set_button_layout(&self) {
         let callback = self.callbacks.borrow_mut().button_layout_changed.take();
         if let Some(mut fun) = callback {

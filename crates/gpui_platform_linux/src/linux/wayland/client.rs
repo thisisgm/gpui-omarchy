@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::Context as _;
+#[cfg(feature = "xdg-portal")]
 use ashpd::WindowIdentifier;
 use calloop::{
     LoopHandle, RegistrationToken,
@@ -87,6 +88,8 @@ use super::{
     window::{ImeInput, WaylandWindowStatePtr},
 };
 
+#[cfg(feature = "xdg-portal")]
+use crate::linux::xdg_desktop_portal::{Event as XDPEvent, XDPEventSource};
 use crate::linux::{
     DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
     capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
@@ -99,16 +102,17 @@ use crate::linux::{
         to_shape,
         window::WaylandWindow,
     },
-    xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
+#[cfg(feature = "xdg-portal")]
+use gpui::WindowButtonLayout;
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
     FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowKind, WindowParams, point, px,
+    size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -1041,6 +1045,7 @@ impl WaylandConnection {
             calloop::ping::make_ping().context("failed to create Wayland frame ping")?;
         let seat = seat.context("Wayland compositor does not provide wl_seat")?;
         let foreground_executor = common.borrow().foreground_executor.clone();
+        #[cfg(feature = "xdg-portal")]
         let background_executor = common.borrow().background_executor.clone();
         let globals = Globals::new(
             globals,
@@ -1157,6 +1162,7 @@ impl WaylandConnection {
             "failed to register Wayland frame source",
         )?;
 
+        #[cfg(feature = "xdg-portal")]
         client.register_source(
             handle.insert_source(XDPEventSource::new(&background_executor), {
                 let client = pointer.clone();
@@ -1531,6 +1537,7 @@ impl WaylandConnection {
         "Wayland"
     }
 
+    #[cfg(feature = "xdg-portal")]
     pub(crate) fn window_identifier(
         &self,
     ) -> impl Future<Output = Option<WindowIdentifier>> + Send + 'static {

@@ -2204,6 +2204,7 @@ dependencies = [
  "anyhow",
  "as-raw-xcb-connection",
  "ashpd 0.13.13",
+ "async-process",
  "bytemuck",
  "calloop",
  "calloop-wayland-source",

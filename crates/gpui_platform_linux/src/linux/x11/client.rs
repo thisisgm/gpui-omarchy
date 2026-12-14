@@ -1,4 +1,5 @@
 use anyhow::{Context as _, anyhow};
+#[cfg(feature = "xdg-portal")]
 use ashpd::WindowIdentifier;
 use calloop::{
     LoopHandle, RegistrationToken,
@@ -50,22 +51,24 @@ use super::{
     pressed_button_from_mask, xcb_flush,
 };
 
+#[cfg(feature = "xdg-portal")]
+use crate::linux::xdg_desktop_portal::{Event as XDPEvent, XDPEventSource};
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
     log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     reveal_path_internal,
-    xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
+#[cfg(feature = "xdg-portal")]
+use gpui::WindowButtonLayout;
 
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px,
+    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowParams, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -601,6 +604,9 @@ impl X11Client {
             .map_err(|err| anyhow!("Failed to initialize X11 event source: {err:?}"))?;
         self.0.borrow_mut().registrations.push(token);
 
+        #[cfg(not(feature = "xdg-portal"))]
+        let _ = background_executor;
+        #[cfg(feature = "xdg-portal")]
         let token = handle
             .insert_source(XDPEventSource::new(&background_executor), {
                 let this = this.clone();
@@ -635,6 +641,7 @@ impl X11Client {
                 }
             })
             .map_err(|err| anyhow!("Failed to initialize XDP event source: {err:?}"))?;
+        #[cfg(feature = "xdg-portal")]
         self.0.borrow_mut().registrations.push(token);
 
         // Runnables' requests can read events into xcb's queue, where they don't wake the loop.
@@ -1936,6 +1943,7 @@ impl X11Client {
         Some(handles)
     }
 
+    #[cfg(feature = "xdg-portal")]
     pub(crate) fn window_identifier(
         &self,
     ) -> impl Future<Output = Option<WindowIdentifier>> + Send + 'static {

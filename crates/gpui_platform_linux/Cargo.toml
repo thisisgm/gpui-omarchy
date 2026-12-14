@@ -15,12 +15,20 @@ path = "src/gpui_platform_linux.rs"
 doctest = false
 
 [features]
-default = ["wayland", "x11"]
+default = ["wayland", "x11", "credentials", "font-kit", "notifications", "xdg-portal"]
+# Secret Service credential storage through oo7.
+credentials = ["dep:oo7"]
+font-kit = ["gpui_renderer_wgpu?/font-kit"]
+# Desktop notifications through notify-rust.
+notifications = ["dep:notify-rust"]
 test-support = ["gpui/test-support"]
+# XDG desktop portals and logind through ashpd: file pickers, desktop settings,
+# idle inhibit, sleep and power profile events.
+xdg-portal = ["dep:ashpd"]
 wayland = [
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
-    "ashpd/wayland",
+    "ashpd?/wayland",
 
     "calloop-wayland-source",
     "wayland-backend",
@@ -38,7 +46,6 @@ wayland = [
 x11 = [
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
-    "ashpd",
 
     "as-raw-xcb-connection",
     "x11rb",
@@ -61,24 +68,23 @@ bytemuck.workspace = true
 futures.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
-gpui_renderer_wgpu = { workspace = true, optional = true, features = ["font-kit"] }
+gpui_renderer_wgpu = { workspace = true, optional = true }
 http_client.workspace = true
 libc.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 smallvec.workspace = true
-smol.workspace = true
 strum.workspace = true
 url.workspace = true
 uuid.workspace = true
 
-# Always used
-oo7 = { workspace = true, features = [
+async-process = "2.5"
+oo7 = { workspace = true, optional = true, features = [
     "async-std",
     "native_crypto",
 ] }
 calloop = "0.14.3"
-notify-rust.workspace = true
+notify-rust = { workspace = true, optional = true }
 raw-window-handle.workspace = true
 
 # Used in both windowing options
@@ -131,6 +137,7 @@ xim = { features = [
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
 gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["test-support"] }
+smol.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]

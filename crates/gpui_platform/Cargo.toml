@@ -15,12 +15,16 @@ path = "src/gpui_platform.rs"
 doctest = false
 
 [features]
-default = ["multithreaded"]
+default = ["multithreaded", "credentials", "extra-image-formats", "font-kit", "notifications", "xdg-portal"]
+extra-image-formats = ["gpui/extra-image-formats"]
+credentials = ["gpui_platform_linux/credentials"]
+notifications = ["gpui_platform_linux/notifications"]
+xdg-portal = ["gpui_platform_linux/xdg-portal"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
 multithreaded = []
 bench-support = ["gpui/bench-support", "gpui_renderer_wgpu/bench-support", "font-kit"]
-font-kit = []
+font-kit = ["gpui_platform_linux/font-kit"]
 inspector = ["gpui/inspector"]
 test-support = ["gpui/test-support", "gpui_renderer_wgpu/test-support"]
 screen-capture = ["gpui/screen-capture", "gpui_platform_linux/screen-capture"]

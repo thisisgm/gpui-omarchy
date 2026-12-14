@@ -16,7 +16,9 @@ categories = ["gui"]
 workspace = true
 
 [features]
-default = ["font-kit", "wayland", "x11", "windows-manifest"]
+default = ["extra-image-formats", "font-kit", "wayland", "x11", "windows-manifest"]
+# DDS, OpenEXR, farbfeld, HDR, QOI and TGA decoding, with rayon for parallel decoders.
+extra-image-formats = ["image/dds", "image/exr", "image/ff", "image/hdr", "image/qoi", "image/rayon", "image/tga"]
 test-support = [
     "bench_metrics?/test-support",
     "http_client/test-support",
