@@ -41,7 +41,7 @@ bench-support = [
     "dep:image",
 ]
 default = ["extra-image-formats"]
-extra-image-formats = ["image/dds", "image/exr", "image/ff", "image/hdr", "image/qoi", "image/tga"]
+extra-image-formats = ["image?/dds", "image?/exr", "image?/ff", "image?/hdr", "image?/qoi", "image?/tga"]
 font-kit = ["dep:font-kit"]
 test-support = [
     "gpui/test-support",
@@ -106,6 +106,10 @@ features = [
     "webp",
 ]
 optional = true
+default-features = false
+
+[dev-dependencies.image]
+version = "0.25.1"
 default-features = false
 
 [dependencies.itertools]

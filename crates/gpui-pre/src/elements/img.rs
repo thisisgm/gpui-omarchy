@@ -222,9 +222,8 @@ pub fn img(source: impl Into<ImageSource>) -> Img {
 }
 
 impl Img {
-    /// A list of all format extensions currently supported by this img element
+    /// Returns core image extensions and additional extensions enabled by `extra-image-formats`.
     pub fn extensions() -> &'static [&'static str] {
-        // This is the list in [image::ImageFormat::from_extension] + `svg`
         &[
             "jpg",
             "jpeg",

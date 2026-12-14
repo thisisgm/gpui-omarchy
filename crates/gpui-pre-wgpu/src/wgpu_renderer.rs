@@ -3613,6 +3613,52 @@ mod tests {
         let webgl_capacity = frame_instance_bytes(&scene, webgl_alignment);
         assert_eq!(webgl_capacity, webgl_cursor);
         assert!(ensure_instance_capacity(webgl_cursor, webgl_capacity - 1).is_err());
+
+        #[cfg(target_os = "linux")]
+        {
+            use gpui::{AtlasKey, PlatformAtlas, RenderGlyphParams, TransformationMatrix};
+
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let key = AtlasKey::Glyph(RenderGlyphParams {
+                font_id: gpui::FontId(1),
+                glyph_id: gpui::GlyphId(1),
+                font_size: gpui::px(14.),
+                subpixel_variant: Point::default(),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            });
+            let tile = renderer
+                .core
+                .atlas
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((
+                        device_size(4, 4),
+                        std::borrow::Cow::Borrowed(&[255; 16]),
+                    )))
+                })?
+                .context("the builder always returns a tile")?;
+            let bounds = solid_quad(4., 4., 4., 4., gpui::white()).bounds;
+            scene.monochrome_sprites.push(MonochromeSprite {
+                order: 1,
+                pad: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: gpui::white(),
+                tile,
+                transformation: TransformationMatrix::unit(),
+            });
+
+            let capacity = frame_instance_bytes(&scene, renderer.core.instance_byte_alignment());
+            // Limit real uploads to the estimate even though the backing buffer is larger.
+            renderer.core.instance_data_capacity = capacity;
+            let image = renderer.render_scene_to_image(&scene, device_size(16, 16))?;
+            assert_pixel(&image, 5, 5, [255; 4]);
+            assert_eq!(renderer.core.path_vertices_scratch.len(), vertices.len());
+            assert_eq!(renderer.core.path_sprites_scratch.len(), sprites.len());
+            assert_eq!(renderer.core.instance_data_capacity, capacity);
+        }
         Ok(())
     }
 

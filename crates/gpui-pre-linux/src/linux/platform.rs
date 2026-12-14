@@ -1375,6 +1375,7 @@ pub(super) fn reveal_path_internal(
                 path.parent().unwrap_or(Path::new(""))
             };
             if directory.as_os_str().is_empty() {
+                log::warn!("reveal_path: cannot resolve parent for {:?}", path);
                 return;
             }
             run_open_commands(
