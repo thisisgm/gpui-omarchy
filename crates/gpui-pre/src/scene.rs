@@ -23,6 +23,49 @@ pub type PathVertex_ScaledPixels = PathVertex<ScaledPixels>;
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
 
+fn sort_by_key_if_unsorted<T, K: Ord>(
+    slice: &mut [T],
+    mut key_fn: impl FnMut(&T) -> K,
+    order: &mut Vec<usize>,
+) {
+    if slice.len() <= 1 || slice.is_sorted_by(|a, b| key_fn(a) <= key_fn(b)) {
+        return;
+    }
+    if slice.len() <= 128 {
+        let mut stack = [0usize; 128];
+        let indices = &mut stack[..slice.len()];
+        for (i, slot) in indices.iter_mut().enumerate() {
+            *slot = i;
+        }
+        indices.sort_unstable_by_key(|&i| (key_fn(&slice[i]), i));
+        apply_permutation(slice, indices);
+        return;
+    }
+    order.clear();
+    order.extend(0..slice.len());
+    order.sort_unstable_by_key(|&i| (key_fn(&slice[i]), i));
+    apply_permutation(slice, order);
+}
+
+fn apply_permutation<T>(slice: &mut [T], order: &mut [usize]) {
+    for i in 0..slice.len() {
+        let mut cur = i;
+        if order[cur] == cur || order[cur] == usize::MAX {
+            order[cur] = usize::MAX;
+            continue;
+        }
+        loop {
+            let next = order[cur];
+            order[cur] = usize::MAX;
+            if next == i {
+                break;
+            }
+            slice.swap(cur, next);
+            cur = next;
+        }
+    }
+}
+
 /// A boolean stored as a `u32` so that GPU-facing structs contain no
 /// compiler-inserted padding bytes, which would be undefined behavior to
 /// reinterpret as `&[u8]` when writing instance buffers. Guaranteed to be
@@ -52,6 +95,7 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub backdrop_blurs: Vec<BackdropBlur>,
+    sort_indices: Vec<usize>,
 }
 
 #[expect(missing_docs)]
@@ -178,18 +222,43 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
-        self.shadows.sort_by_key(|shadow| shadow.order);
-        self.quads.sort_by_key(|quad| quad.order);
-        self.paths.sort_by_key(|path| path.order);
-        self.underlines.sort_by_key(|underline| underline.order);
-        self.monochrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.subpixel_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.polychrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.surfaces.sort_by_key(|surface| surface.order);
-        self.backdrop_blurs.sort_by_key(|blur| blur.order);
+        sort_by_key_if_unsorted(
+            &mut self.shadows,
+            |shadow| shadow.order,
+            &mut self.sort_indices,
+        );
+        sort_by_key_if_unsorted(&mut self.quads, |quad| quad.order, &mut self.sort_indices);
+        sort_by_key_if_unsorted(&mut self.paths, |path| path.order, &mut self.sort_indices);
+        sort_by_key_if_unsorted(
+            &mut self.underlines,
+            |underline| underline.order,
+            &mut self.sort_indices,
+        );
+        sort_by_key_if_unsorted(
+            &mut self.monochrome_sprites,
+            |sprite| (sprite.order, sprite.tile.texture_id),
+            &mut self.sort_indices,
+        );
+        sort_by_key_if_unsorted(
+            &mut self.subpixel_sprites,
+            |sprite| (sprite.order, sprite.tile.texture_id),
+            &mut self.sort_indices,
+        );
+        sort_by_key_if_unsorted(
+            &mut self.polychrome_sprites,
+            |sprite| (sprite.order, sprite.tile.texture_id),
+            &mut self.sort_indices,
+        );
+        sort_by_key_if_unsorted(
+            &mut self.surfaces,
+            |surface| surface.order,
+            &mut self.sort_indices,
+        );
+        sort_by_key_if_unsorted(
+            &mut self.backdrop_blurs,
+            |blur| blur.order,
+            &mut self.sort_indices,
+        );
     }
 
     #[cfg_attr(
@@ -327,7 +396,7 @@ impl<'a> Iterator for BatchIterator<'a> {
     type Item = PrimitiveBatch;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut orders_and_kinds = [
+        let orders_and_kinds = [
             (
                 self.shadows_iter.peek().map(|s| s.order),
                 PrimitiveKind::Shadow,
@@ -359,12 +428,26 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::BackdropBlur,
             ),
         ];
-        orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
-
-        let first = orders_and_kinds[0];
-        let second = orders_and_kinds[1];
-        let (batch_kind, max_order_and_kind) = if first.0.is_some() {
-            (first.1, (second.0.unwrap_or(u32::MAX), second.1))
+        let mut first = (u32::MAX, PrimitiveKind::BackdropBlur);
+        let mut second = (u32::MAX, PrimitiveKind::BackdropBlur);
+        let mut has_any = false;
+        for (order_opt, kind) in orders_and_kinds {
+            let Some(order) = order_opt else {
+                continue;
+            };
+            let key = (order, kind);
+            if !has_any || key < first {
+                if has_any {
+                    second = first;
+                }
+                first = key;
+                has_any = true;
+            } else if key < second {
+                second = key;
+            }
+        }
+        let (batch_kind, max_order_and_kind) = if has_any {
+            (first.1, second)
         } else {
             return None;
         };

@@ -162,25 +162,41 @@ impl AtlasBackend for WgpuAtlasTextures {
     }
 }
 
+const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(1024),
+    height: DevicePixels(1024),
+};
+
 impl WgpuAtlasTextures {
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
     ) -> Option<AtlasTile> {
+        let max_texture_size = self.max_texture_size as i32;
+        if size.width.0 <= 0
+            || size.height.0 <= 0
+            || size.width.0 > max_texture_size
+            || size.height.0 > max_texture_size
         {
+            return None;
+        }
+        let oversized =
+            size.width > DEFAULT_ATLAS_SIZE.width || size.height > DEFAULT_ATLAS_SIZE.height;
+        if !oversized {
             let textures = &mut self.storage[texture_kind];
 
             if let Some(tile) = textures
                 .iter_mut()
                 .rev()
+                .filter(|texture| !texture.dedicated)
                 .find_map(|texture| texture.allocate(size))
             {
                 return Some(tile);
             }
         }
 
-        let texture = self.push_texture(size, texture_kind);
+        let texture = self.push_texture(size, texture_kind, oversized);
         texture.allocate(size)
     }
 
@@ -188,18 +204,19 @@ impl WgpuAtlasTextures {
         &mut self,
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
+        dedicated: bool,
     ) -> &mut WgpuAtlasTexture {
-        const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(1024),
-            height: DevicePixels(1024),
-        };
         let max_texture_size = self.max_texture_size as i32;
         let max_atlas_size = Size {
             width: DevicePixels(max_texture_size),
             height: DevicePixels(max_texture_size),
         };
 
-        let size = min_size.min(&max_atlas_size).max(&DEFAULT_ATLAS_SIZE);
+        let size = if dedicated {
+            min_size.min(&max_atlas_size)
+        } else {
+            min_size.min(&max_atlas_size).max(&DEFAULT_ATLAS_SIZE)
+        };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
@@ -238,6 +255,7 @@ impl WgpuAtlasTextures {
             texture,
             view,
             live_atlas_keys: 0,
+            dedicated,
         };
 
         if let Some(ix) = index {
@@ -347,6 +365,7 @@ struct WgpuAtlasTexture {
     view: wgpu::TextureView,
     format: wgpu::TextureFormat,
     live_atlas_keys: u32,
+    dedicated: bool,
 }
 
 impl WgpuAtlasTexture {
