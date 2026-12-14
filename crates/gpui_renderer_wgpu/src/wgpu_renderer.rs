@@ -129,6 +129,7 @@ struct WgpuPipelines {
     path_tiles: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
     mono_sprites: wgpu::RenderPipeline,
+    /// Built by the first frame that draws subpixel text.
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
@@ -225,11 +226,7 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    /// The format pipelines draw into: the headless render target, and lazily built pipelines.
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -269,6 +266,13 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    suboptimal: SuboptimalRebuild,
+    /// The device's shared fence watcher, taken on first use and again after device recovery.
+    #[cfg(not(target_family = "wasm"))]
+    gpu_fence: Option<(Arc<crate::gpu_fence::GpuFence>, Arc<wgpu::Device>)>,
+    /// This window's GPU completions, which outlive any one device's watcher and survive [`Self::recover`].
+    #[cfg(not(target_family = "wasm"))]
+    gpu_completions: Arc<crate::GpuCompletionSink>,
 }
 
 impl WgpuRenderer {
@@ -309,43 +313,42 @@ impl WgpuRenderer {
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
 
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            // Fall back to the display handle already provided via InstanceDescriptor::display.
-            raw_display_handle: None,
-            raw_window_handle: window_handle.as_raw(),
-        };
+        let raw_window_handle = window_handle.as_raw();
+        // Named on every surface: a prewarmed instance was created without a display.
+        let raw_display_handle = window
+            .display_handle()
+            .map_err(|e| anyhow::anyhow!("Failed to get display handle: {e}"))?
+            .as_raw();
 
         // Use the existing context's instance if available, otherwise create a new one.
         // The surface must be created with the same instance that will be used for
         // adapter selection, otherwise wgpu will panic.
-        let instance = gpu_context
+        let existing_instance = gpu_context
             .borrow()
             .as_ref()
-            .map(|ctx| ctx.instance.clone())
-            .unwrap_or_else(|| WgpuContext::instance(Some(Box::new(window.clone()))));
-
-        // Safety: The caller guarantees that the window handle is valid for the
-        // lifetime of this renderer. In practice, the RawWindow struct is created
-        // from the native window handles and the surface is dropped before the window.
-        let surface = unsafe {
-            instance
-                .create_surface_unsafe(target)
-                .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))?
-        };
+            .map(|ctx| ctx.instance.clone());
 
         let mut ctx_ref = gpu_context.borrow_mut();
-        let surface_configured = ctx_ref.is_none();
-        let context = match ctx_ref.as_mut() {
-            Some(context) => {
+        let surface_configured = existing_instance.is_none();
+        let (context, surface) = match existing_instance {
+            Some(instance) => {
+                let surface = create_surface(&instance, raw_display_handle, raw_window_handle)?;
+                let context = ctx_ref
+                    .as_mut()
+                    .context("GPU context vanished while its instance was in use")?;
                 context.check_compatible_with_surface(&surface)?;
-                context
+                (context, surface)
             }
-            None => ctx_ref.insert(WgpuContext::new(
-                instance,
-                &surface,
-                &config,
-                compositor_gpu,
-            )?),
+            None => {
+                let (context, surface) = Self::new_context_vulkan_first(
+                    window,
+                    raw_display_handle,
+                    raw_window_handle,
+                    &config,
+                    compositor_gpu,
+                )?;
+                (ctx_ref.insert(context), surface)
+            }
         };
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
@@ -359,6 +362,44 @@ impl WgpuRenderer {
             compositor_gpu,
             atlas,
         )
+    }
+
+    /// Tries Vulkan alone before GL: an instance listing both brings up EGL on every launch even when Vulkan wins.
+    #[cfg(not(target_family = "wasm"))]
+    fn new_context_vulkan_first<W>(
+        window: &W,
+        raw_display_handle: raw_window_handle::RawDisplayHandle,
+        raw_window_handle: raw_window_handle::RawWindowHandle,
+        config: &WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+    ) -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        let mut last_error = None;
+        for backends in [wgpu::Backends::VULKAN, wgpu::Backends::GL] {
+            let instance = if backends == wgpu::Backends::VULKAN {
+                WgpuContext::take_prewarmed_vulkan_instance()
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                WgpuContext::instance_with_backends(Some(Box::new(window.clone())), backends)
+            });
+            let attempt = create_surface(&instance, raw_display_handle, raw_window_handle)
+                .and_then(|surface| {
+                    WgpuContext::new(instance, &surface, config, compositor_gpu)
+                        .map(|context| (context, surface))
+                });
+            match attempt {
+                Ok(created) => return Ok(created),
+                Err(error) => {
+                    warn!("No usable {backends:?} adapter for this window: {error:#}");
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no GPU backend was tried")))
     }
 
     #[cfg(target_family = "wasm")]
@@ -522,6 +563,11 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            suboptimal: SuboptimalRebuild::default(),
+            #[cfg(not(target_family = "wasm"))]
+            gpu_fence: None,
+            #[cfg(not(target_family = "wasm"))]
+            gpu_completions: Arc::default(),
         })
     }
 }
@@ -729,49 +775,17 @@ impl WgpuRendererCore {
         layouts: &WgpuBindGroupLayouts,
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
-        dual_source_blending: bool,
         uses_texture_instance_data: bool,
     ) -> WgpuPipelines {
-        // Diagnostic guard: verify the device actually has
-        // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
-        // feature mismatch caused a wgpu-hal abort, but we haven't
-        // identified the code path that produces the mismatch. This
-        // guard prevents the crash and logs more evidence.
-        // Remove this check once:
-        // a) We find and fix the root cause, or
-        // b) There are no reports of this warning appearing for some time.
-        let device_has_feature = device
-            .features()
-            .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
-        if dual_source_blending && !device_has_feature {
-            log::error!(
-                "BUG: dual_source_blending flag is true but device does not \
-                 have DUAL_SOURCE_BLENDING enabled (device features: {:?}). \
-                 Falling back to mono text rendering. Please report this at \
-                 https://github.com/zed-industries/zed/issues",
-                device.features(),
-            );
-        }
-        let dual_source_blending = dual_source_blending && device_has_feature;
-
-        let (shader_source, subpixel_shader_source) = if uses_texture_instance_data {
-            (WEBGL_SHADERS, SUBPIXEL_WEBGL_SHADERS)
+        let shader_source = if uses_texture_instance_data {
+            WEBGL_SHADERS
         } else {
-            (STORAGE_BUFFER_SHADERS, SUBPIXEL_STORAGE_BUFFER_SHADERS)
+            STORAGE_BUFFER_SHADERS
         };
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gpui_shaders"),
             source: wgpu::ShaderSource::Wgsl(shader_source.into()),
         });
-
-        let subpixel_shader_module = if dual_source_blending {
-            Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("gpui_subpixel_shaders"),
-                source: wgpu::ShaderSource::Wgsl(subpixel_shader_source.into()),
-            }))
-        } else {
-            None
-        };
 
         let premultiplied_alpha = alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
         let blend_mode = if premultiplied_alpha {
@@ -786,202 +800,144 @@ impl WgpuRendererCore {
             write_mask: wgpu::ColorWrites::ALL,
         };
 
-        let create_pipeline = |name: &str,
-                               vs_entry: &str,
-                               fs_entry: &str,
-                               globals_layout: &wgpu::BindGroupLayout,
-                               data_layout: &wgpu::BindGroupLayout,
-                               texture_layout: Option<&wgpu::BindGroupLayout>,
-                               topology: wgpu::PrimitiveTopology,
-                               color_targets: &[Option<wgpu::ColorTargetState>],
-                               depth_write_enabled: bool,
-                               module: &wgpu::ShaderModule| {
-            let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
-            bind_group_layouts.extend(texture_layout.map(Some));
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(&format!("{name}_layout")),
-                bind_group_layouts: &bind_group_layouts,
-                immediate_size: 0,
-            });
-
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(name),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(vs_entry),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fs_entry),
-                    targets: color_targets,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(depth_write_enabled),
-                    depth_compare: Some(wgpu::CompareFunction::Greater),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-
-        let quads = create_pipeline(
-            "quads",
-            "vs_quad",
-            "fs_quad",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let opaque_quads = create_pipeline(
-            "opaque_quads",
-            "vs_opaque_quad",
-            "fs_opaque_quad",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            true,
-            &shader_module,
-        );
-
-        let shadows = create_pipeline(
-            "shadows",
-            "vs_shadow",
-            "fs_shadow",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let path_tiles = create_pipeline(
-            "path_tiles",
-            "vs_path_tile",
-            "fs_path_tile",
-            &layouts.globals,
-            &layouts.path_tiles,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let underlines = create_pipeline(
-            "underlines",
-            "vs_underline",
-            "fs_underline",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let mono_sprites = create_pipeline(
-            "mono_sprites",
-            "vs_mono_sprite",
-            "fs_mono_sprite",
-            &layouts.globals,
-            &layouts.instances,
-            Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let subpixel_sprites = if let Some(subpixel_module) = &subpixel_shader_module {
-            let subpixel_blend = wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Src1,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrc1,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            };
-
-            Some(create_pipeline(
-                "subpixel_sprites",
-                "vs_mono_sprite",
-                "fs_subpixel_sprite",
-                &layouts.globals,
-                &layouts.instances,
-                Some(&layouts.texture),
-                wgpu::PrimitiveTopology::TriangleStrip,
-                &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(subpixel_blend),
-                    write_mask: wgpu::ColorWrites::COLOR,
-                })],
-                false,
-                subpixel_module,
-            ))
-        } else {
-            None
-        };
-
-        let poly_sprites = create_pipeline(
-            "poly_sprites",
-            "vs_poly_sprite",
-            "fs_poly_sprite",
-            &layouts.globals,
-            &layouts.instances,
-            Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let surfaces = create_pipeline(
-            "surfaces",
-            "vs_surface",
-            "fs_surface",
-            &layouts.globals,
-            &layouts.surfaces,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target)],
-            false,
-            &shader_module,
-        );
+        let shader_module = &shader_module;
+        let color_target = &color_target;
+        let jobs: Vec<Box<dyn FnOnce() -> wgpu::RenderPipeline + Send + '_>> = vec![
+            Box::new(move || {
+                create_render_pipeline(
+                    device,
+                    "quads",
+                    "vs_quad",
+                    "fs_quad",
+                    &layouts.globals,
+                    &layouts.instances,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    shader_module,
+                )
+            }),
+            Box::new(move || {
+                create_render_pipeline(
+                    device,
+                    "opaque_quads",
+                    "vs_opaque_quad",
+                    "fs_opaque_quad",
+                    &layouts.globals,
+                    &layouts.instances,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    true,
+                    shader_module,
+                )
+            }),
+            Box::new(move || {
+                create_render_pipeline(
+                    device,
+                    "shadows",
+                    "vs_shadow",
+                    "fs_shadow",
+                    &layouts.globals,
+                    &layouts.instances,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    shader_module,
+                )
+            }),
+            Box::new(move || {
+                create_render_pipeline(
+                    device,
+                    "path_tiles",
+                    "vs_path_tile",
+                    "fs_path_tile",
+                    &layouts.globals,
+                    &layouts.path_tiles,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    shader_module,
+                )
+            }),
+            Box::new(move || {
+                create_render_pipeline(
+                    device,
+                    "underlines",
+                    "vs_underline",
+                    "fs_underline",
+                    &layouts.globals,
+                    &layouts.instances,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    shader_module,
+                )
+            }),
+            Box::new(move || {
+                create_render_pipeline(
+                    device,
+                    "mono_sprites",
+                    "vs_mono_sprite",
+                    "fs_mono_sprite",
+                    &layouts.globals,
+                    &layouts.instances,
+                    Some(&layouts.texture),
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    shader_module,
+                )
+            }),
+            Box::new(move || {
+                create_render_pipeline(
+                    device,
+                    "poly_sprites",
+                    "vs_poly_sprite",
+                    "fs_poly_sprite",
+                    &layouts.globals,
+                    &layouts.instances,
+                    Some(&layouts.texture),
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    shader_module,
+                )
+            }),
+            Box::new(move || {
+                create_render_pipeline(
+                    device,
+                    "surfaces",
+                    "vs_surface",
+                    "fs_surface",
+                    &layouts.globals,
+                    &layouts.surfaces,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    false,
+                    shader_module,
+                )
+            }),
+        ];
+        let mut pipelines = build_in_parallel(jobs).into_iter();
+        let mut next = || pipelines.next().expect("one pipeline per job");
+        let quads = next();
+        let opaque_quads = next();
+        let shadows = next();
+        let path_tiles = next();
+        let underlines = next();
+        let mono_sprites = next();
+        let poly_sprites = next();
+        let surfaces = next();
 
         WgpuPipelines {
             quads,
@@ -990,7 +946,7 @@ impl WgpuRendererCore {
             path_tiles,
             underlines,
             mono_sprites,
-            subpixel_sprites,
+            subpixel_sprites: None,
             poly_sprites,
             surfaces,
             premultiplied_alpha,
@@ -1021,6 +977,7 @@ impl WgpuRenderer {
         self.surface_config.width = clamped_width.max(1);
         self.surface_config.height = clamped_height.max(1);
 
+        self.suboptimal.swapchain_replaced();
         if let RendererState::Ready { surface, core } = &self.state {
             surface.configure(&core.resources.device, &self.surface_config);
         }
@@ -1050,6 +1007,7 @@ impl WgpuRenderer {
         };
         core.rebuild_pipelines(format, new_alpha_mode);
 
+        self.suboptimal.swapchain_replaced();
         if let RendererState::Ready { surface, core } = &self.state {
             surface.configure(&core.resources.device, &self.surface_config);
         }
@@ -1130,17 +1088,11 @@ impl WgpuRenderer {
             self.failed_frame_count = 0;
         }
 
-        let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                // Textures must be destroyed before the surface can be reconfigured.
-                drop(frame);
-                surface.configure(&core.resources.device, &self.surface_config);
-                return false;
-            }
+        let (acquired, frame) = match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => (Acquired::Clean, Some(frame)),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (Acquired::Suboptimal, Some(frame)),
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                surface.configure(&core.resources.device, &self.surface_config);
-                return false;
+                (Acquired::Unusable, None)
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return false;
@@ -1149,6 +1101,15 @@ impl WgpuRenderer {
                 self.last_surface_error = Some("Surface texture validation error".to_string());
                 return false;
             }
+        };
+        if self.suboptimal.rebuilds(acquired) {
+            // Textures must be destroyed before the surface can be reconfigured.
+            drop(frame);
+            surface.configure(&core.resources.device, &self.surface_config);
+            return false;
+        }
+        let Some(frame) = frame else {
+            return false;
         };
 
         // The acquired texture is the authority on frame dimensions; the surface
@@ -1160,20 +1121,215 @@ impl WgpuRenderer {
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        if let Err(error) =
-            core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
-        {
+        let rendered = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None);
+        if let Err(error) = &rendered {
             log::error!("{error:#}");
-            return false;
         }
-
-        core.resources.queue.present(frame);
+        let device_errors = &self.device_errors;
+        let queue = &core.resources.queue;
+        let presented = finish_frame(
+            frame,
+            rendered.is_ok(),
+            |frame| queue.present(frame),
+            || device_errors.device_lost(),
+        );
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
         }
-        true
+        presented
     }
+}
+
+/// A swapchain image acquired for the frame being drawn.
+trait AcquiredFrame {
+    /// A handle to the image that outlives the frame.
+    type Image;
+    fn image(&self) -> Self::Image;
+    /// Takes out an image a refused present left in the surface, which cannot be dropped while it owns one.
+    fn take_image(image: Self::Image);
+}
+
+impl AcquiredFrame for wgpu::SurfaceTexture {
+    type Image = wgpu::Texture;
+
+    fn image(&self) -> wgpu::Texture {
+        self.texture.clone()
+    }
+
+    fn take_image(image: wgpu::Texture) {
+        image.destroy();
+    }
+}
+
+/// Ends a frame; false when nothing reached the compositor, so no frame callback is waited for.
+fn finish_frame<F: AcquiredFrame>(
+    frame: F,
+    rendered: bool,
+    present: impl FnOnce(F),
+    device_lost: impl Fn() -> bool,
+) -> bool {
+    if !rendered && !device_lost() {
+        // Dropping the frame discards its image, which only a working device accepts.
+        return false;
+    }
+    let image = frame.image();
+    present(frame);
+    // A device lost on any thread refuses the present and keeps the image, so it is taken out after every present.
+    F::take_image(image);
+    // A loss on another thread between wgpu's two stores reads as presented; a Wayland window then stalls until a commit.
+    !device_lost()
+}
+
+/// What an acquire handed back, as far as the swapchain is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Acquired {
+    Clean,
+    Suboptimal,
+    /// Lost or outdated: no image, and the swapchain has to be rebuilt.
+    Unusable,
+}
+
+/// Whether the current swapchain was already rebuilt for a suboptimal acquire.
+#[derive(Debug, Default)]
+struct SuboptimalRebuild(bool);
+
+impl SuboptimalRebuild {
+    /// Whether this acquire rebuilds the swapchain and fails the frame; one that stays suboptimal is rebuilt once.
+    fn rebuilds(&mut self, acquired: Acquired) -> bool {
+        match acquired {
+            Acquired::Clean => {
+                self.0 = false;
+                false
+            }
+            Acquired::Suboptimal => !std::mem::replace(&mut self.0, true),
+            // The mark stays: cleared here, a driver that alternates outdated and suboptimal would never present.
+            Acquired::Unusable => true,
+        }
+    }
+
+    /// A swapchain built for another reason (size, alpha mode, surface) earns its own rebuild.
+    fn swapchain_replaced(&mut self) {
+        self.0 = false;
+    }
+}
+
+fn create_render_pipeline(
+    device: &wgpu::Device,
+    name: &str,
+    vs_entry: &str,
+    fs_entry: &str,
+    globals_layout: &wgpu::BindGroupLayout,
+    data_layout: &wgpu::BindGroupLayout,
+    texture_layout: Option<&wgpu::BindGroupLayout>,
+    topology: wgpu::PrimitiveTopology,
+    color_targets: &[Option<wgpu::ColorTargetState>],
+    depth_write_enabled: bool,
+    module: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
+    bind_group_layouts.extend(texture_layout.map(Some));
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{name}_layout")),
+        bind_group_layouts: &bind_group_layouts,
+        immediate_size: 0,
+    });
+
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(name),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(vs_entry),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs_entry),
+            targets: color_targets,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(depth_write_enabled),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Runs independent jobs on a few scoped threads and returns their results in job order.
+fn build_in_parallel<'a, T: Send>(jobs: Vec<Box<dyn FnOnce() -> T + Send + 'a>>) -> Vec<T> {
+    // The slowest shader bounds wall time; each extra thread keeps a malloc arena of driver memory.
+    const MAX_WORKERS: usize = 4;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_WORKERS);
+    run_on_threads(workers, jobs)
+}
+
+/// Runs the jobs on the calling thread and up to `workers - 1` scoped threads, in job order.
+fn run_on_threads<'a, T: Send>(
+    workers: usize,
+    jobs: Vec<Box<dyn FnOnce() -> T + Send + 'a>>,
+) -> Vec<T> {
+    let workers = workers.min(jobs.len());
+    let queue = std::sync::Mutex::new(jobs.into_iter().enumerate());
+    let drain = || {
+        let mut done = Vec::new();
+        loop {
+            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some((index, job)) = next else { break };
+            done.push((index, job()));
+        }
+        done
+    };
+    let mut results = std::thread::scope(|scope| {
+        // A worker that fails to spawn only means the others drain more of the queue.
+        let handles: Vec<_> = (1..workers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("gpu-pipeline".into())
+                    .spawn_scoped(scope, &drain)
+                    .ok()
+            })
+            .collect();
+        // The calling thread works the queue too instead of idling until the others finish.
+        let mut results = drain();
+        for handle in handles {
+            results.extend(
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        results
+    });
+    // Cold shader compiles leave freed memory resident in the exited workers' malloc arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: malloc_trim only releases free heap pages and is safe to call at any time.
+        unsafe { malloc_trim(0) };
+    }
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 impl WgpuRendererCore {
@@ -1195,7 +1351,6 @@ impl WgpuRendererCore {
             &bind_group_layouts,
             target_format,
             alpha_mode,
-            dual_source_blending,
             uses_texture_instance_data,
         );
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1301,10 +1456,6 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(
-                not(target_family = "wasm"),
-                any(test, feature = "bench-support", feature = "test-support")
-            ))]
             target_format,
             max_texture_size,
         }
@@ -1319,14 +1470,86 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        // Subpixel text blends without the alpha mode, so a pipeline built already stays.
+        let subpixel_sprites = self
+            .resources
+            .pipelines
+            .subpixel_sprites
+            .take()
+            .filter(|_| surface_format == self.target_format);
+        self.target_format = surface_format;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
             surface_format,
             alpha_mode,
-            self.dual_source_blending,
             self.uses_texture_instance_data,
         );
+        self.resources.pipelines.subpixel_sprites = subpixel_sprites;
+    }
+
+    /// Without dual-source blending, subpixel sprites keep drawing through the mono pipeline.
+    fn ensure_subpixel_pipeline(&mut self) {
+        if !self.dual_source_blending || self.resources.pipelines.subpixel_sprites.is_some() {
+            return;
+        }
+        let device = &self.resources.device;
+        // ZED-5G1 guard: a flag and device feature mismatch aborted wgpu-hal, root cause unknown.
+        if !device
+            .features()
+            .contains(wgpu::Features::DUAL_SOURCE_BLENDING)
+        {
+            log::error!(
+                "BUG: dual_source_blending flag is true but device does not \
+                 have DUAL_SOURCE_BLENDING enabled (device features: {:?}). \
+                 Falling back to mono text rendering. Please report this at \
+                 https://github.com/zed-industries/zed/issues",
+                device.features(),
+            );
+            // Logged once: later frames take the mono pipeline without asking again.
+            self.dual_source_blending = false;
+            return;
+        }
+        let source = if self.uses_texture_instance_data {
+            SUBPIXEL_WEBGL_SHADERS
+        } else {
+            SUBPIXEL_STORAGE_BUFFER_SHADERS
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpui_subpixel_shaders"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let subpixel_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Src1,
+                dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let layouts = &self.resources.bind_group_layouts;
+        let pipeline = create_render_pipeline(
+            device,
+            "subpixel_sprites",
+            "vs_mono_sprite",
+            "fs_subpixel_sprite",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                format: self.target_format,
+                blend: Some(subpixel_blend),
+                write_mask: wgpu::ColorWrites::COLOR,
+            })],
+            false,
+            &module,
+        );
+        self.resources.pipelines.subpixel_sprites = Some(pipeline);
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -1353,6 +1576,9 @@ impl WgpuRendererCore {
         );
 
         self.atlas.before_frame();
+        if !scene.subpixel_sprites.is_empty() {
+            self.ensure_subpixel_pipeline();
+        }
 
         let gamma_params = GammaParams {
             gamma_ratios: self.rendering_params.gamma_ratios,
@@ -2113,7 +2339,7 @@ impl WgpuRenderer {
     /// different instance will cause a "Device does not exist" panic because
     /// the wgpu device is bound to its originating instance.
     #[cfg(not(target_family = "wasm"))]
-    pub fn replace_surface<W: HasWindowHandle>(
+    pub fn replace_surface<W: HasWindowHandle + HasDisplayHandle>(
         &mut self,
         window: &W,
         config: WgpuSurfaceConfig,
@@ -2122,8 +2348,12 @@ impl WgpuRenderer {
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+        let raw_display_handle = window
+            .display_handle()
+            .map_err(|e| anyhow::anyhow!("Failed to get display handle: {e}"))?
+            .as_raw();
 
-        let surface = create_surface(instance, window_handle.as_raw())?;
+        let surface = create_surface(instance, raw_display_handle, window_handle.as_raw())?;
 
         let width = (config.size.width.0 as u32).max(1);
         let height = (config.size.height.0 as u32).max(1);
@@ -2159,6 +2389,7 @@ impl WgpuRenderer {
             core.rebuild_pipelines(self.surface_config.format, alpha_mode);
         }
         surface.configure(&core.resources.device, &self.surface_config);
+        self.suboptimal.swapchain_replaced();
         self.state = RendererState::Ready { surface, core };
 
         Ok(())
@@ -2173,6 +2404,42 @@ impl WgpuRenderer {
     /// Returns true if the GPU device was lost and recovery is needed.
     pub fn device_lost(&self) -> bool {
         self.device_errors.device_lost()
+    }
+
+    /// Watches the GPU work submitted so far, which includes a frame [`Self::draw`] just presented.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn track_gpu_completion(
+        &mut self,
+        frame_id: u64,
+        submitted_at: std::time::Duration,
+        clock: crate::FenceClock,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let Some(core) = self.core() else {
+            return;
+        };
+        let device = Arc::clone(&core.resources.device);
+        let queue = Arc::clone(&core.resources.queue);
+        if !matches!(&self.gpu_fence, Some((_, watched)) if Arc::ptr_eq(watched, &device)) {
+            // Frames an old watcher still holds resolve, go stale or are reported unobserved when it drops.
+            let started = crate::gpu_fence::fence_for(&device, &self.device_errors, clock);
+            self.gpu_fence = match started {
+                Ok(fence) => Some((fence, device)),
+                Err(error) => {
+                    warn!("GPU completion watcher could not start: {error}");
+                    None
+                }
+            };
+        }
+        if let Some((fence, _)) = &self.gpu_fence {
+            fence.track(&queue, frame_id, submitted_at, &self.gpu_completions, wake);
+        }
+    }
+
+    /// GPU completions observed since the last drain, and how many were dropped unretained.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn drain_gpu_completions(&self) -> (Vec<gpui::GpuCompletion>, usize) {
+        self.gpu_completions.drain()
     }
 
     /// Returns true if a redraw is needed because GPU state was cleared.
@@ -2204,6 +2471,10 @@ impl WgpuRenderer {
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+        let raw_display_handle = window
+            .display_handle()
+            .map_err(|e| anyhow::anyhow!("Failed to get display handle: {e}"))?
+            .as_raw();
 
         let config = WgpuSurfaceConfig {
             size: gpui::Size {
@@ -2219,6 +2490,7 @@ impl WgpuRenderer {
 
             // Drop old resources to release Arc<Device>/Arc<Queue> and GPU resources
             self.state = RendererState::Released;
+            self.gpu_fence = None;
             *gpu_context.borrow_mut() = None;
 
             // Wait briefly for the GPU driver to stabilize, then try to
@@ -2228,7 +2500,7 @@ impl WgpuRenderer {
             std::thread::sleep(std::time::Duration::from_millis(350));
 
             let instance = WgpuContext::instance(Some(Box::new(window.clone())));
-            let surface = create_surface(&instance, window_handle.as_raw())?;
+            let surface = create_surface(&instance, raw_display_handle, window_handle.as_raw())?;
             let new_context = WgpuContext::new_rejecting_software(
                 instance,
                 &surface,
@@ -2240,7 +2512,7 @@ impl WgpuRenderer {
         } else {
             let ctx_ref = gpu_context.borrow();
             let instance = &ctx_ref.as_ref().unwrap().instance;
-            create_surface(instance, window_handle.as_raw())?
+            create_surface(instance, raw_display_handle, window_handle.as_raw())?
         };
 
         let gpu_context = Rc::clone(gpu_context);
@@ -2251,6 +2523,7 @@ impl WgpuRenderer {
         self.atlas.handle_device_lost(context);
 
         let is_bgr = self.is_bgr;
+        let gpu_completions = Arc::clone(&self.gpu_completions);
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
@@ -2261,6 +2534,7 @@ impl WgpuRenderer {
             self.atlas.clone(),
         )?;
         self.set_subpixel_layout(is_bgr);
+        self.gpu_completions = gpu_completions;
 
         log::info!("GPU recovery complete");
         Ok(())
@@ -2811,13 +3085,14 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
 #[cfg(not(target_family = "wasm"))]
 fn create_surface(
     instance: &wgpu::Instance,
+    raw_display_handle: raw_window_handle::RawDisplayHandle,
     raw_window_handle: raw_window_handle::RawWindowHandle,
 ) -> anyhow::Result<wgpu::Surface<'static>> {
+    // SAFETY: The caller keeps the window and its display connection alive until the surface is dropped.
     unsafe {
         instance
             .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                // Fall back to the display handle already provided via InstanceDescriptor::display.
-                raw_display_handle: None,
+                raw_display_handle: Some(raw_display_handle),
                 raw_window_handle,
             })
             .map_err(|e| anyhow::anyhow!("{e}"))
@@ -2918,6 +3193,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn build_in_parallel_returns_results_in_job_order() {
+        // More jobs than workers, and jobs that finish out of order.
+        let jobs: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..9_usize)
+            .map(|index| {
+                Box::new(move || {
+                    std::thread::sleep(std::time::Duration::from_millis((9 - index) as u64));
+                    index * 10
+                }) as Box<dyn FnOnce() -> usize + Send>
+            })
+            .collect();
+        assert_eq!(
+            build_in_parallel(jobs),
+            (0..9).map(|index| index * 10).collect::<Vec<_>>()
+        );
+        assert!(build_in_parallel::<usize>(Vec::new()).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "pipeline job failed")]
+    fn run_on_threads_propagates_a_worker_panic() {
+        // Only the worker panics, so the message can reach the caller only through join.
+        let worker_ran = std::sync::atomic::AtomicBool::new(false);
+        let worker_ran = &worker_ran;
+        let jobs: Vec<Box<dyn FnOnce() -> usize + Send + '_>> = (0..2_usize)
+            .map(|index| {
+                Box::new(move || {
+                    if std::thread::current().name() == Some("gpu-pipeline") {
+                        worker_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                        panic!("pipeline job failed");
+                    }
+                    // Leave the other job to the worker; give up if it never spawned.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !worker_ran.load(std::sync::atomic::Ordering::SeqCst)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    index
+                }) as Box<dyn FnOnce() -> usize + Send + '_>
+            })
+            .collect();
+        run_on_threads(2, jobs);
+    }
+
     #[cfg(target_os = "linux")]
     const RED: [u8; 4] = [255, 0, 0, 255];
     #[cfg(target_os = "linux")]
@@ -2940,6 +3260,75 @@ mod tests {
         assert_pixel(&image, 24, 16, RED);
         assert_pixel(&image, 40, 16, BLUE);
         assert_pixel(&image, 56, 16, BLUE);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_builds_the_subpixel_pipeline_on_first_use() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, PlatformAtlas, RenderGlyphParams, TransformationMatrix};
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let built = |renderer: &WgpuHeadlessRenderer| {
+            renderer.core.resources.pipelines.subpixel_sprites.is_some()
+        };
+        assert!(
+            !built(&renderer),
+            "a new renderer has drawn no subpixel text"
+        );
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 8.0, 8.0, gpui::red()));
+        scene.finish();
+        renderer.render_scene(&scene, device_size(16, 16))?;
+        assert!(
+            !built(&renderer),
+            "a frame without subpixel text builds nothing"
+        );
+
+        let key = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: gpui::FontId(1),
+            glyph_id: gpui::GlyphId(1),
+            font_size: gpui::px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        });
+        let tile = renderer
+            .core
+            .atlas
+            .get_or_insert_with(key, &mut || {
+                Ok(Some((
+                    device_size(4, 4),
+                    std::borrow::Cow::Owned(vec![255; 4 * 4 * 4]),
+                )))
+            })?
+            .expect("the builder always returns a tile");
+        let bounds = solid_quad(0.0, 0.0, 4.0, 4.0, gpui::red()).bounds;
+        let mut scene = Scene::default();
+        scene.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            color: gpui::white(),
+            tile,
+            transformation: TransformationMatrix::unit(),
+        });
+        scene.finish();
+        assert!(
+            renderer.core.dual_source_blending,
+            "the test adapter needs dual-source blending to reach the subpixel pipeline"
+        );
+        renderer.render_scene(&scene, device_size(16, 16))?;
+        assert!(
+            built(&renderer),
+            "the first subpixel frame builds the pipeline"
+        );
+        // A pipeline the device rejected would surface here as a GPU error.
+        renderer.render_scene(&scene, device_size(16, 16))?;
         Ok(())
     }
 
@@ -3254,5 +3643,130 @@ mod tests {
                 33.0_f32.to_bits(),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn a_swapchain_that_stays_suboptimal_is_rebuilt_once() {
+        let mut mark = SuboptimalRebuild::default();
+        let rebuilds = (0..10_000)
+            .filter(|_| mark.rebuilds(Acquired::Suboptimal))
+            .count();
+        assert_eq!(rebuilds, 1);
+    }
+
+    /// Whether a swapchain that spent its one rebuild is rebuilt again for a suboptimal acquire after `event`.
+    fn rebuilds_after(event: impl FnOnce(&mut SuboptimalRebuild)) -> bool {
+        let mut mark = SuboptimalRebuild::default();
+        assert!(mark.rebuilds(Acquired::Suboptimal));
+        assert!(!mark.rebuilds(Acquired::Suboptimal));
+        event(&mut mark);
+        mark.rebuilds(Acquired::Suboptimal)
+    }
+
+    #[test]
+    fn a_new_swapchain_earns_its_own_suboptimal_rebuild() {
+        assert!(rebuilds_after(|mark| {
+            assert!(!mark.rebuilds(Acquired::Clean));
+        }));
+        assert!(rebuilds_after(SuboptimalRebuild::swapchain_replaced));
+        assert!(!rebuilds_after(|mark| {
+            assert!(mark.rebuilds(Acquired::Unusable));
+        }));
+        assert!(!rebuilds_after(|_| {}));
+    }
+
+    #[test]
+    fn suboptimal_and_outdated_in_turn_present_every_suboptimal_frame() {
+        let mut mark = SuboptimalRebuild::default();
+        let rebuilt = [Acquired::Suboptimal, Acquired::Unusable]
+            .into_iter()
+            .cycle()
+            .take(10_000)
+            .map(|acquired| (acquired, mark.rebuilds(acquired)))
+            .filter(|&(_, rebuilds)| rebuilds)
+            .collect::<Vec<_>>();
+        // The first suboptimal acquire and every outdated one rebuild; the other 4,999 suboptimal frames present.
+        assert_eq!(rebuilt.len(), 5_001);
+        assert_eq!(rebuilt[0].0, Acquired::Suboptimal);
+        assert!(
+            rebuilt[1..]
+                .iter()
+                .all(|&(acquired, _)| acquired == Acquired::Unusable)
+        );
+    }
+
+    /// Records what `finish_frame` does with the image; a present may lose the device.
+    struct FakeFrame<'a> {
+        calls: &'a std::cell::RefCell<Vec<&'static str>>,
+        lost: &'a std::cell::Cell<bool>,
+        present_loses_device: bool,
+    }
+
+    impl<'a> AcquiredFrame for FakeFrame<'a> {
+        type Image = &'a std::cell::RefCell<Vec<&'static str>>;
+
+        fn image(&self) -> Self::Image {
+            self.calls
+        }
+
+        fn take_image(image: Self::Image) {
+            image.borrow_mut().push("take_image");
+        }
+    }
+
+    /// (what happened to the image, whether the frame counts as presented)
+    fn finished(
+        lost_before: bool,
+        present_loses_device: bool,
+        rendered: bool,
+    ) -> (Vec<&'static str>, bool) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let lost = std::cell::Cell::new(lost_before);
+        let frame = FakeFrame {
+            calls: &calls,
+            lost: &lost,
+            present_loses_device,
+        };
+        let presented = finish_frame(
+            frame,
+            rendered,
+            |frame| {
+                frame.calls.borrow_mut().push("present");
+                if frame.present_loses_device {
+                    frame.lost.set(true);
+                }
+            },
+            || lost.get(),
+        );
+        (calls.into_inner(), presented)
+    }
+
+    #[test]
+    fn a_frame_on_a_lost_device_is_released_and_never_counts_as_presented() {
+        // The image is taken out after the present, never before: taken first, a working device presents nothing.
+        let presented_then_taken = vec!["present", "take_image"];
+        assert_eq!(
+            finished(true, false, true),
+            (presented_then_taken.clone(), false),
+            "a lost device keeps an image it was asked to present, and reports a frame no commit carried"
+        );
+        // A frame that failed to encode is not dropped on a lost device, where the discard is fatal.
+        assert_eq!(
+            finished(true, false, false),
+            (presented_then_taken.clone(), false)
+        );
+        assert_eq!(
+            finished(false, true, true),
+            (presented_then_taken.clone(), false),
+            "a present that loses the device reached no compositor"
+        );
+        assert_eq!(finished(false, false, true), (presented_then_taken, true));
+        // A frame that failed to encode on a working device is dropped, which discards its image.
+        assert_eq!(finished(false, false, false), (vec![], false));
     }
 }

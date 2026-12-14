@@ -8,7 +8,7 @@ use lyon_path::{ArcFlags, Event, Polygon};
 pub use lyon_path::math::Transform;
 pub use lyon_path::{FillRule, LineCap, LineJoin};
 
-use crate::{PathCurve, PathTiles, Pixels, Point, point, px};
+use crate::{Bounds, PathCurve, PathTiles, Pixels, Point, point, px};
 use std::sync::Arc;
 
 /// Style of the PathBuilder
@@ -400,6 +400,39 @@ impl Path {
 
     pub(crate) fn even_odd(&self) -> bool {
         self.even_odd
+    }
+
+    /// The logical bounds of every contour, which monotone curves keep between their endpoints.
+    pub(crate) fn logical_bounds(&self) -> Option<Bounds<Pixels>> {
+        let mut points = self.curves.iter().flat_map(|curve| [curve.p0, curve.p1]);
+        let first = points.next()?;
+        let (min, max) = points.fold((first, first), |(min, max), point| {
+            (
+                Point::new(min.x.min(point.x), min.y.min(point.y)),
+                Point::new(max.x.max(point.x), max.y.max(point.y)),
+            )
+        });
+        Some(Bounds::from_corners(
+            Point::new(px(min.x), px(min.y)),
+            Point::new(px(max.x), px(max.y)),
+        ))
+    }
+
+    /// The same path moved right by `dx` logical pixels.
+    pub(crate) fn translated_x(&self, dx: f32) -> Self {
+        let curves: Vec<PathCurve> = self
+            .curves
+            .iter()
+            .map(|curve| PathCurve {
+                p0: Point::new(curve.p0.x + dx, curve.p0.y),
+                p1: Point::new(curve.p1.x + dx, curve.p1.y),
+                ..*curve
+            })
+            .collect();
+        Self {
+            curves: curves.into(),
+            even_odd: self.even_odd,
+        }
     }
 
     /// Bin the curves into tiles in device pixels, for painting at the given

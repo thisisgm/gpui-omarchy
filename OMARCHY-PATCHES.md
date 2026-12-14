@@ -135,3 +135,78 @@ Ported on this branch in the slim build commit that follows the import:
 
 Not yet ported from the slim features entry: optional `schemars`, and
 `std::io::pipe` in place of `filedescriptor`.
+
+## 0.3.0 port status
+
+The rows follow the numbering of the rebase plan's porting matrix. Commits:
+`e55f33e43a262dca3d999b1b2458286c8fb96301` (input, clipboard and drag),
+`dfff369ca1b5a281d0a6d1a691cb5b62a376a861` (text),
+`52e507e4f8bf0d0da943dfadea966fc184eef9b6` (frame feedback and timing), and the
+renderer, mirroring and glyph run commit that adds this section. The split
+groups files by row. A row whose Wayland or X11 code shares a file with the
+input rows has that code in the input commit. Only the last commit of the four
+is built and tested; the earlier three do not build on their own.
+
+| Row | Entry | Status | Commits |
+| --- | --- | --- | --- |
+| 1 | Vulkan first with OpenGL fallback | Ported | `e55f33e4` (instance prewarm), renderer commit |
+| 2 | Lazy path textures | Superseded by the 0.3.0 path tile pipeline | none |
+| 3 | On-demand fontconfig fonts | Ported | `dfff369c` |
+| 4 | Fixed uniform-list item size | Ported | `52e507e4` |
+| 5 | Intra-fork path dependencies | Superseded by 0.3.0 sibling paths | slim build commit |
+| 6 | Glyph runs keep atlas tiles | Ported; a run clears the window glyph cache when the atlas reports removed glyph tiles | renderer commit |
+| 7 | MIME-aware clipboard and Wayland drag | Ported | `e55f33e4` |
+| 8 | Keypad identity on Linux keystrokes | Ported | `e55f33e4` |
+| 9 | Presented-frame feedback on Wayland | Ported | `52e507e4`, `e55f33e4` |
+| 10 | Text-input-v3 IME on Wayland | Ported onto the 0.3.0 IME | `e55f33e4` |
+| 11 | Wayland scroll stroke phases | Ported; scroll events carry `ScrollSource` | `e55f33e4` |
+| 12 | Linux IME, drag, scroll and SVG hardening | Ported | `e55f33e4`, `dfff369c` |
+| 13 | Untrusted SVG parsing and raster bounds | Ported | `dfff369c` |
+| 14 | Resized Wayland opaque regions | Ported | `e55f33e4` |
+| 15 | Typed per-frame presentation feedback | Ported | `52e507e4`, `e55f33e4` |
+| 16 | Main-loop ownership and test teardown | Ported | `52e507e4` |
+| 17 | Keyboard input before a keymap | Ported | `e55f33e4` |
+| 18 | Unicode line breaking and wrapped bidi | Ported; the fork's UAX 14 wrapping replaces the 0.3.0 wrap pass, and wrap boundaries name logical glyphs | `dfff369c` |
+| 19 | Backdrop blur in paint order | PARKED: no consumer call site; the 0.3.0 opaque quad prepass needs a split pass design | none |
+| 20 | Per-frame GPU completion feedback | Ported | renderer commit, `52e507e4` |
+| 21 | Keyboard drags and native drag images | Ported | `e55f33e4` |
+| 22 | Live locale text epochs | Ported | `dfff369c` |
+| 23 | Active XKB layouts and shortcut samples | Ported | `e55f33e4` |
+| 24 | Right-to-left window painting and input | Ported; paths mirror before tile binning | renderer commit, `52e507e4` |
+| 25 | Hanging spaces in shaped wrapped rows | Ported | `dfff369c` |
+| 26 | Faster first window | Ported: Vulkan prewarm, initial alpha mode, displays named on every surface, pipelines built on up to four threads with `malloc_trim` | `e55f33e4`, renderer commit |
+| 27 | Platform drag at the drag threshold | Ported | `e55f33e4` |
+| 28 | Subpixel text pipeline built on first use | Ported; kept across alpha mode changes, dropped on a format change | renderer commit |
+| 29 | Hanging spaces in estimated wrapping | Ported | `dfff369c` |
+| 30 | SVG parsed with supplied font faces | Ported | `dfff369c` |
+| 31 | Failed presents back off | Ported | `e55f33e4`, `52e507e4` |
+| 32 | Lost GPU device recovery | Ported: frames released after present, lost frames never count as presented | renderer commit |
+| 33 | Direct one-finger Wayland touch | Ported | `e55f33e4` |
+| 34 | Pinned Rust 1.100.0 toolchain | Upstream | none |
+| 35 | Test scheduler lock order | Ported | `52e507e4` |
+| 36 | Self-balancing paged BoundsTree | Upstream | none |
+| 37 | Cached views and AccessKit | Ported | `52e507e4` |
+| 38 | Image input limits | Upstream | none |
+| 39 | Compositor-assigned layer-shell size | Ported with its tests | `e55f33e4` |
+| 40 | Linux headless environment | Upstream for startup; `guess_compositor` reports `Headless` for both aliases again | `52e507e4` |
+| 41 | Linux async runtime dependencies | Ported | slim build commit |
+| 42 | Wayland IME preedit | Ported onto the 0.3.0 UTF-16 conversion | `e55f33e4` |
+| 43 | CI entity leak detection | Build switch upstream; CI export kept | `e55f33e4` |
+| 44 | Backdrop blur input guards | PARKED with row 19 | none |
+| 45 | Slim optional features | Linux part ported; optional `schemars` and `std::io::pipe` not ported | slim build commit |
+| 46 | Draw buffer reuse | Partly upstream: per-frame instance buffer, scene sort, dedicated oversized atlas textures and `TabStopMap` capacity. Not ported: one instance bind group for every primitive kind, a reused staging buffer and pass state caching | none |
+| 47 | Text shaping cache | Ported | `dfff369c` |
+| 48 | `Window::frame_time` | Ported | `52e507e4`, `e55f33e4` |
+| 49 | Scroll event timestamps | Ported | `e55f33e4`, `52e507e4` |
+| 50 | Input drained before draw | Ported | `e55f33e4` |
+| 51 | Idle hover motion coalescing | Ported | `e55f33e4` |
+| 52 | Key repeat cap | Ported | `e55f33e4` |
+| 53 | Pending resize | Ported | `e55f33e4` |
+| 54 | Linux platform without smol | Ported | slim build commit |
+
+The public items of the 0.3.9 fork were compared by name and signature with this
+port. Apart from the parked blur items (`Styled::backdrop_blur`,
+`Window::paint_backdrop_blur`, `BackdropBlur` and its radius clamp), every item
+the fork added is present with the same signature. Upstream 0.3.0 signature
+changes the fork did not make, such as `Keystroke::parse(&'static str)`, the
+async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has them.

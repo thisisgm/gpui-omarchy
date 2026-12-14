@@ -1104,6 +1104,11 @@ pub(crate) struct SpriteAnimation {
 }
 
 impl SpriteAnimation {
+    /// Moves the animation's center with a sprite a mirrored window painted elsewhere.
+    pub(crate) fn shift_center(&mut self, shift: Pixels) {
+        self.center.x += shift;
+    }
+
     pub(crate) fn new(
         transformation: TimedTransformation,
         center: Point<Pixels>,
