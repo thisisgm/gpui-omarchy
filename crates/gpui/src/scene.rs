@@ -100,9 +100,13 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        // Cleared in place, so a steady frame reuses the record's capacity and allocates nothing.
         #[cfg(any(test, feature = "test-support"))]
         {
-            self.logical_quads = LogicalQuads::default();
+            self.logical_quads.quads.clear();
+            self.logical_quads.piece_keys.clear();
+            self.logical_quads.part.clear();
+            self.logical_quads.pushing = 0;
         }
     }
 
