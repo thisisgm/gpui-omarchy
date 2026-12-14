@@ -27,7 +27,7 @@ use calloop::{
     timer::{TimeoutAction, Timer},
 };
 use calloop_wayland_source::WaylandSource;
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use gpui_util::ResultExt as _;
 #[cfg(test)]
 use url::Url;
@@ -120,7 +120,7 @@ use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
     FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke,
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformInput,
     PlatformKeyboardLayout, PlatformWindow, Point, ScrollWheelEvent, Size, TouchPhase, WindowKind,
     WindowParams, point, px, size,
 };
@@ -355,7 +355,8 @@ impl Globals {
                 .bind(&qh, 1..=6, ())
                 .context("Wayland compositor does not provide xdg_wm_base")?,
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
-            presentation: globals.bind(&qh, 1..=2, ()).ok(),
+            // Version 1 guarantees refresh == 0 on variable-refresh outputs.
+            presentation: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
@@ -407,6 +408,19 @@ pub struct Output {
     pub refresh_interval: Option<Duration>,
 }
 
+#[derive(Default)]
+struct HoverMotion(Option<MouseMoveEvent>);
+
+impl HoverMotion {
+    fn push(&mut self, event: MouseMoveEvent) {
+        self.0 = Some(event);
+    }
+
+    fn take(&mut self) -> Option<MouseMoveEvent> {
+        self.0.take()
+    }
+}
+
 pub(crate) struct WaylandClientState {
     serial_tracker: SerialTracker,
     globals: Globals,
@@ -453,6 +467,8 @@ pub(crate) struct WaylandClientState {
     scroll_frame: ScrollFrame,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
+    buttons_down: HashSet<u32>,
+    hover_motion: HoverMotion,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
@@ -608,6 +624,22 @@ impl WaylandClientStatePtr {
         Some((id.clone(), output.clone()))
     }
 
+    pub(super) fn flush_hover_motion(&self) {
+        let Some(client) = self.0.upgrade() else {
+            return;
+        };
+        let pending = {
+            let mut state = client.borrow_mut();
+            state
+                .hover_motion
+                .take()
+                .zip(state.mouse_focused_window.clone())
+        };
+        if let Some((event, window)) = pending {
+            window.handle_input(PlatformInput::MouseMove(event));
+        }
+    }
+
     pub fn dispatch_scheduled_frames(&self) {
         let Some(client) = self.0.upgrade() else {
             return;
@@ -654,7 +686,9 @@ impl WaylandClientStatePtr {
                 };
                 let window = get_window(&mut client.borrow_mut(), &surface_id);
                 if let Some(window) = window {
-                    window.retry_timer_fired(deadline, token);
+                    client.borrow().loop_handle.insert_idle(move |_| {
+                        window.retry_timer_fired(deadline, token);
+                    });
                 }
                 TimeoutAction::Drop
             },
@@ -978,10 +1012,12 @@ impl WaylandClientStatePtr {
                 },
             );
         }
-        if let Some(window) = state.mouse_focused_window.take()
-            && !window.ptr_eq(&closed_window)
-        {
-            state.mouse_focused_window = Some(window);
+        if let Some(window) = state.mouse_focused_window.take() {
+            if window.ptr_eq(&closed_window) {
+                state.hover_motion.take();
+            } else {
+                state.mouse_focused_window = Some(window);
+            }
         }
         if let Some(window) = state.keyboard_focused_window.take()
             && !window.ptr_eq(&closed_window)
@@ -1320,6 +1356,8 @@ impl WaylandConnection {
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
             button_pressed: None,
+            buttons_down: HashSet::default(),
+            hover_motion: HoverMotion::default(),
             mouse_focused_window: None,
             keyboard_focused_window: None,
             loop_handle: handle.clone(),
@@ -1347,7 +1385,12 @@ impl WaylandConnection {
         client.register_source(
             handle.insert_source(frame_ping_source, {
                 let client = pointer.clone();
-                move |_, _, _| client.dispatch_scheduled_frames()
+                let handle = handle.clone();
+                move |_, _, _| {
+                    let client = client.clone();
+                    // Idles run after the Wayland source dispatches this poll's input.
+                    handle.insert_idle(move |_| client.dispatch_scheduled_frames());
+                }
             }),
             "failed to register Wayland frame source",
         )?;
@@ -2058,8 +2101,9 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, FrameFeedbackDat
                 tv_sec_hi,
                 tv_sec_lo,
                 tv_nsec,
+                refresh,
                 ..
-            } => FrameFeedback::presented(tv_sec_hi, tv_sec_lo, tv_nsec),
+            } => FrameFeedback::presented(tv_sec_hi, tv_sec_lo, tv_nsec, refresh),
             wp_presentation_feedback::Event::Discarded => FrameFeedback::Discarded,
             _ => return,
         };
@@ -2092,9 +2136,7 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
         drop(state);
 
         if let wl_callback::Event::Done { callback_data } = event {
-            window.frame_callback_fired(PlatformFrameSignal::capture(|| {
-                frame_callback_signal_at(callback_data)
-            }));
+            window.frame_callback_fired(Some(frame_callback_signal_at(callback_data)));
         }
     }
 }
@@ -2379,6 +2421,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        this.flush_hover_motion();
         if let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(capabilities),
         } = event
@@ -2416,6 +2459,10 @@ fn keyboard_key(
     Some((keymap_state, keycode, keymap_state.key_get_one_sym(keycode)))
 }
 
+fn next_key_repeat(deadline: Instant, now: Instant, interval: Duration) -> Instant {
+    deadline.max(now) + interval
+}
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2425,6 +2472,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        this.flush_hover_motion();
         let client = this.get_client();
         let mut state = client.borrow_mut();
         match event {
@@ -2626,6 +2674,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 });
                                 let this = this.clone();
                                 move |event_timestamp, _metadata, _| {
+                                    this.flush_hover_motion();
                                     let Some(client) = this.0.upgrade() else {
                                         return TimeoutAction::Drop;
                                     };
@@ -2644,8 +2693,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     drop(state);
                                     focused_window.handle_input(input.clone());
 
-                                    // If the new scheduled time is in the past the event will repeat as soon as possible
-                                    TimeoutAction::ToInstant(event_timestamp + repeat_interval)
+                                    TimeoutAction::ToInstant(next_key_repeat(
+                                        event_timestamp,
+                                        Instant::now(),
+                                        repeat_interval,
+                                    ))
                                 }
                             })
                             .unwrap();
@@ -2682,6 +2734,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        this.flush_hover_motion();
         let client = this.get_client();
         let mut state = client.borrow_mut();
         if state.text_input.as_ref() != Some(text_input) {
@@ -2744,6 +2797,13 @@ fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
     })
 }
 
+fn pointer_event_breaks_hover_run(event: &wl_pointer::Event) -> bool {
+    !matches!(
+        event,
+        wl_pointer::Event::Motion { .. } | wl_pointer::Event::Frame
+    )
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2753,6 +2813,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if pointer_event_breaks_hover_run(&event) {
+            this.flush_hover_motion();
+        }
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
@@ -2778,6 +2841,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
                 state.button_pressed = None;
+                state.buttons_down.clear();
                 state.touch_cleared_hover = false;
 
                 if let Some(window) = get_window(&mut state, &surface.id()) {
@@ -2822,6 +2886,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.mouse_focused_window = None;
                     state.mouse_location = None;
                     state.button_pressed = None;
+                    state.buttons_down.clear();
                     state.cursor_hidden_window = None;
 
                     drop(state);
@@ -2873,14 +2938,27 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     {
                         state.enter_token = None;
                     }
-                    let input = PlatformInput::MouseMove(MouseMoveEvent {
+                    let motion = MouseMoveEvent {
                         position: state.mouse_location.unwrap(),
                         pressed_button: state.button_pressed,
                         modifiers: state.modifiers,
-                    });
+                    };
+                    let immediate =
+                        if state.buttons_down.is_empty() && state.external_drag.is_none() {
+                            state.hover_motion.push(motion);
+                            None
+                        } else {
+                            Some(motion)
+                        };
                     drop(state);
                     touch_events::pointer_motion(this, &window);
-                    window.handle_input(input);
+                    if let Some(motion) = immediate {
+                        window.handle_input(PlatformInput::MouseMove(motion));
+                    } else {
+                        // A parked window needs a wakeup to deliver hover. An animated
+                        // window will flush it on its already-armed compositor tick.
+                        window.schedule_frame();
+                    }
                 }
             }
             wl_pointer::Event::Button {
@@ -2891,8 +2969,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             } => {
                 // Record presses only. Requests referencing this serial (popup grabs,
                 // interactive moves) are declined when given a release serial.
-                if button_state == wl_pointer::ButtonState::Pressed {
-                    state.serial_tracker.update(SerialKind::MousePress, serial);
+                match button_state {
+                    wl_pointer::ButtonState::Pressed => {
+                        state.serial_tracker.update(SerialKind::MousePress, serial);
+                        state.buttons_down.insert(button);
+                    }
+                    wl_pointer::ButtonState::Released => {
+                        state.buttons_down.remove(&button);
+                    }
+                    _ => {}
                 }
                 let button = linux_button_to_gpui(button);
                 let Some(button) = button else { return };
@@ -2951,13 +3036,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     let position = state.mouse_location.unwrap();
                     let modifiers = state.modifiers;
                     drop(state);
-                    for (touch_phase, delta) in scrolls {
-                        window.handle_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
-                            position,
-                            delta,
-                            modifiers,
-                            touch_phase,
-                        }));
+                    this.flush_hover_motion();
+                    for (touch_phase, delta, timestamp_ms) in scrolls {
+                        window.handle_input_with_timestamp(
+                            PlatformInput::ScrollWheel(ScrollWheelEvent {
+                                position,
+                                delta,
+                                modifiers,
+                                touch_phase,
+                            }),
+                            timestamp_ms,
+                        );
                     }
                 }
             }
@@ -2975,6 +3064,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        this.flush_hover_motion();
         let client = this.get_client();
         let mut state = client.borrow_mut();
         if state.wl_touch.as_ref() != Some(touch) {
@@ -3041,6 +3131,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        this.flush_hover_motion();
         use gpui::PinchEvent;
 
         let client = this.get_client();
@@ -3154,6 +3245,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        this.flush_hover_motion();
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
@@ -3573,6 +3665,61 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_hover_motion_is_dispatched_before_button_input() {
+        let mut hover = HoverMotion::default();
+        let mut positions = Vec::new();
+        for x in 1..=5 {
+            let position = point(px(x as f32), px(1.0));
+            let wire_motion = wl_pointer::Event::Motion {
+                time: x,
+                surface_x: f64::from(x),
+                surface_y: 1.0,
+            };
+            assert!(!pointer_event_breaks_hover_run(&wire_motion));
+            hover.push(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            assert!(!pointer_event_breaks_hover_run(&wl_pointer::Event::Frame));
+        }
+
+        let wire_button = wl_pointer::Event::Button {
+            serial: 1,
+            time: 6,
+            button: 0x110,
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+        };
+        if pointer_event_breaks_hover_run(&wire_button) {
+            positions.extend(hover.take().map(|event| ("hover", event.position)));
+        }
+        positions.push(("button", point(px(5.0), px(1.0))));
+        assert_eq!(
+            positions,
+            [
+                ("hover", point(px(5.0), px(1.0))),
+                ("button", point(px(5.0), px(1.0))),
+            ],
+        );
+        assert!(hover.take().is_none());
+    }
+
+    #[test]
+    fn key_repeat_drops_ticks_missed_during_a_stall() {
+        let deadline = Instant::now();
+        let stalled_until = deadline + Duration::from_millis(100);
+        let interval = Duration::from_millis(20);
+        assert_eq!(
+            next_key_repeat(deadline, stalled_until, interval),
+            stalled_until + interval,
+        );
+        assert_eq!(
+            next_key_repeat(deadline, deadline, interval),
+            deadline + interval
+        );
+    }
 
     #[test]
     fn rejects_required_globals_below_supported_versions() {

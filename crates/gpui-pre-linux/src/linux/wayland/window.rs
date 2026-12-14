@@ -34,7 +34,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use crate::linux::wayland::{
     display::WaylandDisplay,
     opaque_region,
-    presentation::{FrameFeedback, FrameFeedbackData, WindowFrameCounter},
+    presentation::{FrameFeedback, FrameFeedbackData, WindowFrameCounter, frame_target},
     serial::SerialKind,
 };
 use crate::linux::{Globals, Output, WaylandClientStatePtr, get_window};
@@ -54,7 +54,7 @@ use gpui_wgpu::{CompositorGpuHint, FenceClock, WgpuRenderer, WgpuSurfaceConfig, 
 #[derive(Default)]
 pub(crate) struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
-    input: Option<Box<dyn FnMut(gpui::PlatformInput) -> gpui::DispatchEventResult>>,
+    input: Option<Box<gpui::TimestampedInputCallback>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
     visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
     hover_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -170,11 +170,42 @@ pub struct WaylandWindowState {
     pending_frame_callback: Option<wl_callback::WlCallback>,
     presented_frames: WindowFrameCounter,
     in_progress_configure: Option<InProgressConfigure>,
-    resize_throttle: bool,
+    resize_throttle: ResizeThrottle,
+    frame_time: Option<Instant>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+}
+
+#[derive(Default)]
+struct ResizeThrottle {
+    resizing: bool,
+    pending: Option<Size<Pixels>>,
+}
+
+#[derive(Debug, PartialEq)]
+enum ConfigureResize {
+    Deferred,
+    Apply(Option<Size<Pixels>>),
+}
+
+impl ResizeThrottle {
+    fn configure(&mut self, resizing: bool, size: Option<Size<Pixels>>) -> ConfigureResize {
+        if resizing && self.resizing {
+            self.pending = size.or(self.pending);
+            ConfigureResize::Deferred
+        } else {
+            self.resizing = resizing;
+            let pending = self.pending.take();
+            ConfigureResize::Apply(size.or(pending))
+        }
+    }
+
+    fn begin_frame(&mut self) -> Option<Size<Pixels>> {
+        self.resizing = false;
+        self.pending.take()
+    }
 }
 
 pub enum WaylandSurfaceState {
@@ -678,7 +709,8 @@ impl WaylandWindowState {
             tiling: Tiling::default(),
             window_bounds: bounds,
             in_progress_configure: None,
-            resize_throttle: false,
+            resize_throttle: ResizeThrottle::default(),
+            frame_time: None,
             client,
             appearance,
             handle,
@@ -1464,9 +1496,91 @@ enum FrameLoop {
     RescheduleRequested,
     PresentationFailed,
     AwaitingCallback,
+    NativeScheduled,
     Scheduled,
     RetryScheduled,
     Parked,
+}
+
+impl FrameLoop {
+    fn schedule_native(self) -> Self {
+        match self {
+            Self::Unconfigured | Self::AwaitingCallback => Self::NativeScheduled,
+            state => state,
+        }
+    }
+
+    fn scheduled_source(self) -> Option<FrameRequestSource> {
+        match self {
+            Self::NativeScheduled => Some(FrameRequestSource::NativeCallback),
+            Self::Scheduled => Some(FrameRequestSource::LocalSchedule),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod deferred_frame_tests {
+    use super::*;
+
+    #[test]
+    fn compositor_callback_leaves_one_draw_for_dispatch_after_input() {
+        let state = FrameLoop::AwaitingCallback.schedule_native();
+        assert_eq!(state, FrameLoop::NativeScheduled);
+        assert_eq!(state.schedule_native(), state);
+        assert_eq!(
+            state.scheduled_source(),
+            Some(FrameRequestSource::NativeCallback)
+        );
+
+        // The callback is consumed as the frame starts, and does not wake a waiting or parked window.
+        for state in [
+            FrameLoop::Ticking,
+            FrameLoop::AwaitingCallback,
+            FrameLoop::Parked,
+        ] {
+            assert_eq!(state.scheduled_source(), None);
+        }
+        assert_eq!(
+            FrameLoop::RetryScheduled.schedule_native(),
+            FrameLoop::RetryScheduled
+        );
+    }
+
+    #[test]
+    fn frame_applies_the_last_throttled_resize_once() {
+        let mut throttle = ResizeThrottle::default();
+        let first = size(px(640.0), px(480.0));
+        let second = size(px(700.0), px(500.0));
+        let last = size(px(720.0), px(550.0));
+        assert_eq!(
+            throttle.configure(true, Some(first)),
+            ConfigureResize::Apply(Some(first))
+        );
+        assert_eq!(
+            throttle.configure(true, Some(second)),
+            ConfigureResize::Deferred
+        );
+        assert_eq!(
+            throttle.configure(true, Some(last)),
+            ConfigureResize::Deferred
+        );
+        assert_eq!(throttle.begin_frame(), Some(last));
+        assert_eq!(throttle.begin_frame(), None);
+        assert_eq!(
+            throttle.configure(true, Some(second)),
+            ConfigureResize::Apply(Some(second))
+        );
+        assert_eq!(
+            throttle.configure(true, Some(last)),
+            ConfigureResize::Deferred
+        );
+        assert_eq!(
+            throttle.configure(false, None),
+            ConfigureResize::Apply(Some(last))
+        );
+        assert_eq!(throttle.begin_frame(), None);
+    }
 }
 
 pub(crate) struct WaylandWindow(pub WaylandWindowStatePtr);
@@ -1649,10 +1763,36 @@ impl WaylandWindowStatePtr {
         state.children.values().any(|&blocking| blocking)
     }
 
-    pub fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
+    fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
+        let scheduled = self.frame_loop.get();
+        let client = self.state.borrow().client.clone();
+        client.flush_hover_motion();
+        // A hover listener can close this window or replace a failed present's retry.
+        if self.frame_loop.get() != scheduled {
+            return;
+        }
         self.frame_loop.set(FrameLoop::Ticking);
         let mut state = self.state.borrow_mut();
-        state.resize_throttle = false;
+        let timing = state.presented_frames.frame_timing();
+        let clock_now = timing.map_or(Duration::ZERO, |_| monotonic());
+        let callback_at = match signal_source {
+            FrameRequestSource::NativeCallback => signal_at,
+            FrameRequestSource::LocalSchedule => None,
+        };
+        state.frame_time = Some(frame_target(
+            timing,
+            clock_now,
+            Instant::now(),
+            callback_at,
+            state.frame_time,
+        ));
+        // Resize can notify GPUI and re-enter the platform.
+        if let Some(size) = state.resize_throttle.begin_frame() {
+            drop(state);
+            self.apply_configure_size(size);
+            self.update_window_geometry();
+            state = self.state.borrow_mut();
+        }
         // GPUI may throttle this tick without calling draw, so leave the request
         // latched until a draw actually reaches the renderer.
         let force_render = state.redraw_requested;
@@ -1667,7 +1807,7 @@ impl WaylandWindowStatePtr {
         request_frame_callback(RequestFrameOptions {
             force_render,
             require_presentation,
-            signal_at,
+            signal_at: signal_at.and_then(|at| PlatformFrameSignal::capture(|| at)),
             signal_source,
         });
         self.update_ime_enabled();
@@ -1769,8 +1909,14 @@ impl WaylandWindowStatePtr {
         // timer owned the render-loop wakeup.
         self.state.borrow_mut().pending_frame_callback = None;
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
-            self.frame(signal_at, FrameRequestSource::NativeCallback);
+            self.schedule_native_frame(signal_at);
         }
+    }
+
+    fn schedule_native_frame(&self, signal_at: Option<Instant>) {
+        self.frame_loop.set(self.frame_loop.get().schedule_native());
+        self.scheduled_frame_at.set(signal_at);
+        self.frame_ping.ping();
     }
 
     pub fn frame_feedback(
@@ -1783,11 +1929,9 @@ impl WaylandWindowStatePtr {
             let mut state = self.state.borrow_mut();
             let terminal = state.presented_frames.terminal(data, feedback, clock_id);
             let advanced = terminal.is_some()
-                && state.presented_frames.feedback(
-                    data.frame(),
-                    feedback,
-                    clock_id.unwrap_or(libc::CLOCK_MONOTONIC as u32),
-                );
+                && state
+                    .presented_frames
+                    .feedback(data.frame(), feedback, clock_id);
             (terminal, advanced)
         };
         if let Some(terminal) = terminal {
@@ -1817,11 +1961,8 @@ impl WaylandWindowStatePtr {
 
     pub fn scheduled_frame_fired(&self) {
         self.deliver_gpu_completions();
-        if self.frame_loop.get() == FrameLoop::Scheduled {
-            self.frame(
-                self.scheduled_frame_at.take(),
-                FrameRequestSource::LocalSchedule,
-            );
+        if let Some(source) = self.frame_loop.get().scheduled_source() {
+            self.frame(self.scheduled_frame_at.take(), source);
         }
     }
 
@@ -1910,67 +2051,72 @@ impl WaylandWindowStatePtr {
                     state.tiling = configure.tiling;
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
-                    // Limit interactive resizes to once per vblank
-                    let throttled = configure.resizing && state.resize_throttle;
-                    if throttled {
+                    if !configure.fullscreen && !configure.maximized {
+                        configure.size = if got_unmaximized {
+                            Some(state.window_bounds.size)
+                        } else {
+                            compute_outer_size(state.inset(), configure.size, state.tiling)
+                        };
+                    }
+                    if configure.maximized || configure.fullscreen {
+                        state.resize_throttle.pending = None;
+                    }
+                    // Limit interactive resizes to once per frame and keep the latest size.
+                    let resize = state
+                        .resize_throttle
+                        .configure(configure.resizing, configure.size);
+                    if resize == ConfigureResize::Deferred {
                         state.surface_state.ack_configure(serial);
-                    } else {
-                        if configure.resizing {
-                            state.resize_throttle = true;
-                        }
-                        if !configure.fullscreen && !configure.maximized {
-                            configure.size = if got_unmaximized {
-                                Some(state.window_bounds.size)
-                            } else {
-                                compute_outer_size(state.inset(), configure.size, state.tiling)
-                            };
-                            if let Some(size) = configure.size {
-                                state.window_bounds = Bounds {
-                                    origin: Point::default(),
-                                    size,
-                                };
-                            }
-                        }
                     }
                     drop(state);
                     if visibility_changed {
                         self.report_visibility(configure.visibility);
                     }
-                    if throttled {
-                        return;
-                    }
-                    if let Some(size) = configure.size {
-                        self.resize(size);
+                    match resize {
+                        ConfigureResize::Deferred => {
+                            self.request_redraw();
+                            return;
+                        }
+                        ConfigureResize::Apply(Some(size)) => self.apply_configure_size(size),
+                        ConfigureResize::Apply(None) => {}
                     }
                 }
             }
-            let state = self.state.borrow_mut();
-            state.surface_state.ack_configure(serial);
+            self.state.borrow().surface_state.ack_configure(serial);
+            self.update_window_geometry();
 
-            let window_geometry = inset_by_tiling(
-                state.bounds.map_origin(|_| px(0.0)),
-                state.inset(),
-                state.tiling,
-            )
-            .map(|v| f32::from(v) as i32)
-            .map_size(|v| if v <= 0 { 1 } else { v });
-
-            state.surface_state.set_geometry(
-                window_geometry.origin.x,
-                window_geometry.origin.y,
-                window_geometry.size.width,
-                window_geometry.size.height,
-            );
-
-            let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
-            drop(state);
-            if initial_configure {
-                self.frame(None, FrameRequestSource::NativeCallback);
+            if self.frame_loop.get() == FrameLoop::Unconfigured {
+                self.schedule_native_frame(None);
             } else {
                 self.retry_failed_present_now();
                 self.request_redraw();
             }
         }
+    }
+
+    fn apply_configure_size(&self, size: Size<Pixels>) {
+        let mut state = self.state.borrow_mut();
+        if !state.fullscreen && !state.maximized {
+            state.window_bounds = Bounds {
+                origin: Point::default(),
+                size,
+            };
+        }
+        drop(state);
+        self.resize(size);
+    }
+
+    fn update_window_geometry(&self) {
+        let geometry = self
+            .window_geometry()
+            .map(|v| f32::from(v) as i32)
+            .map_size(|v| if v <= 0 { 1 } else { v });
+        self.state.borrow().surface_state.set_geometry(
+            geometry.origin.x,
+            geometry.origin.y,
+            geometry.size.width,
+            geometry.size.height,
+        );
     }
 
     pub fn handle_toplevel_decoration_event(&self, event: zxdg_toplevel_decoration_v1::Event) {
@@ -2381,13 +2527,17 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
+        self.handle_input_with_timestamp(input, None);
+    }
+
+    pub fn handle_input_with_timestamp(&self, input: PlatformInput, timestamp_ms: Option<u32>) {
         self.restart_failed_present(RetryWake::Demand);
         if self.is_blocked() {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
-            let result = fun(input.clone());
+            let result = fun(input.clone(), timestamp_ms);
             self.callbacks.borrow_mut().input = Some(fun);
             if !result.propagate {
                 return;
@@ -2792,8 +2942,16 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().request_frame = Some(callback);
     }
 
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
+    fn on_input(&self, mut callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
+        self.on_input_with_timestamp(Box::new(move |input, _| callback(input)));
+    }
+
+    fn on_input_with_timestamp(&self, callback: Box<gpui::TimestampedInputCallback>) {
         self.0.callbacks.borrow_mut().input = Some(callback);
+    }
+
+    fn frame_time(&self) -> Option<Instant> {
+        self.borrow().frame_time
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {

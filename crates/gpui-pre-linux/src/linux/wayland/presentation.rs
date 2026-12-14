@@ -1,7 +1,7 @@
 //! Counts a window's frames by `wp_presentation` feedback; only a shown frame advances.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{FrameOutcome, FrameTerminal, PresentationTime, PresentedFrames};
 use wayland_backend::client::ObjectId;
@@ -36,16 +36,21 @@ impl FrameFeedbackData {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrameFeedback {
-    Presented { at: Duration, valid: bool },
+    Presented {
+        at: Duration,
+        valid: bool,
+        refresh_ns: u32,
+    },
     Discarded,
 }
 
 impl FrameFeedback {
     /// Retains legacy snapshot conversion while validating the additive timestamp.
-    pub(crate) fn presented(hi: u32, lo: u32, nanos: u32) -> Self {
+    pub(crate) fn presented(hi: u32, lo: u32, nanos: u32, refresh_ns: u32) -> Self {
         Self::Presented {
             at: presentation_timestamp(hi, lo, nanos),
             valid: nanos < 1_000_000_000,
+            refresh_ns,
         }
     }
 }
@@ -75,6 +80,7 @@ pub(crate) type WindowFrameCounter =
 pub(crate) struct PresentedFrameCounter<F> {
     supported: bool,
     frames: PresentedFrames,
+    refresh_ns: u32,
     // Feedback a failed present left uncommitted, so the next present reuses it.
     uncommitted: Option<F>,
 }
@@ -84,6 +90,7 @@ impl<F: FeedbackObject> PresentedFrameCounter<F> {
         Self {
             supported,
             frames: PresentedFrames::default(),
+            refresh_ns: 0,
             uncommitted: None,
         }
     }
@@ -113,9 +120,16 @@ impl<F: FeedbackObject> PresentedFrameCounter<F> {
     }
 
     /// Applies feedback for `frame`, returning whether the presented frame advanced.
-    pub(crate) fn feedback(&mut self, frame: u64, feedback: FrameFeedback, clock_id: u32) -> bool {
+    pub(crate) fn feedback(
+        &mut self,
+        frame: u64,
+        feedback: FrameFeedback,
+        clock_id: Option<u32>,
+    ) -> bool {
         let FrameFeedback::Presented {
-            at: presented_at, ..
+            at: presented_at,
+            valid,
+            refresh_ns,
         } = feedback
         else {
             return false;
@@ -126,8 +140,18 @@ impl<F: FeedbackObject> PresentedFrameCounter<F> {
         }
         self.frames.presented = frame;
         self.frames.presented_at = Some(presented_at);
-        self.frames.clock_id = clock_id;
+        self.frames.clock_id = clock_id.unwrap_or(libc::CLOCK_MONOTONIC as u32);
+        self.refresh_ns = if valid && clock_id == Some(libc::CLOCK_MONOTONIC as u32) {
+            refresh_ns
+        } else {
+            0
+        };
         true
+    }
+
+    pub(crate) fn frame_timing(&self) -> Option<(Duration, u32)> {
+        let at = self.frames.presented_at?;
+        (self.refresh_ns != 0).then_some((at, self.refresh_ns))
     }
 
     /// Claims each associated terminal once, independently of newest-frame advancement.
@@ -145,10 +169,12 @@ impl<F: FeedbackObject> PresentedFrameCounter<F> {
             return None;
         }
         let outcome = match feedback {
-            FrameFeedback::Presented { at, valid } => FrameOutcome::Presented(PresentationTime {
-                timestamp: valid.then_some(at),
-                clock_id,
-            }),
+            FrameFeedback::Presented { at, valid, .. } => {
+                FrameOutcome::Presented(PresentationTime {
+                    timestamp: valid.then_some(at),
+                    clock_id,
+                })
+            }
             FrameFeedback::Discarded => FrameOutcome::Discarded,
         };
         Some(FrameTerminal {
@@ -160,6 +186,29 @@ impl<F: FeedbackObject> PresentedFrameCounter<F> {
     pub(crate) fn snapshot(&self) -> Option<PresentedFrames> {
         self.supported.then_some(self.frames)
     }
+}
+
+/// Predict the first vblank after now from a recent presentation on the same clock.
+pub(crate) fn frame_target(
+    timing: Option<(Duration, u32)>,
+    clock_now: Duration,
+    now: Instant,
+    signal_at: Option<Instant>,
+    previous: Option<Instant>,
+) -> Instant {
+    let target = timing
+        .and_then(|(presented_at, refresh_ns)| {
+            let elapsed = clock_now.checked_sub(presented_at)?;
+            let refresh = Duration::from_nanos(u64::from(refresh_ns));
+            // Once the last presentation is stale, trust the callback until new feedback arrives.
+            if refresh.is_zero() || elapsed >= refresh * 4 {
+                return None;
+            }
+            let phase_ns = (elapsed.as_nanos() % u128::from(refresh_ns)) as u64;
+            now.checked_add(refresh - Duration::from_nanos(phase_ns))
+        })
+        .unwrap_or_else(|| signal_at.unwrap_or(now));
+    previous.map_or(target, |previous| target.max(previous))
 }
 
 #[cfg(test)]
@@ -181,6 +230,7 @@ mod tests {
         FrameFeedback::Presented {
             at: Duration::from_millis(millis),
             valid: true,
+            refresh_ns: 0,
         }
     }
 
@@ -199,13 +249,79 @@ mod tests {
     }
 
     #[test]
+    fn frame_target_tracks_vblank_despite_draw_start_jitter() {
+        let epoch = Instant::now();
+        let refresh_ns = 4_000_000;
+        let signal = Some(epoch + Duration::from_millis(8));
+        for draw_ms in [9, 10, 11] {
+            let elapsed = Duration::from_millis(draw_ms);
+            assert_eq!(
+                frame_target(
+                    Some((Duration::from_millis(4), refresh_ns)),
+                    elapsed,
+                    epoch + elapsed,
+                    signal,
+                    None,
+                ),
+                epoch + Duration::from_millis(12),
+            );
+        }
+    }
+
+    #[test]
+    fn frame_target_falls_back_for_vrr_and_stale_feedback_and_never_regresses() {
+        let now = Instant::now();
+        let signal = now - Duration::from_millis(3);
+        let previous = now - Duration::from_millis(1);
+        let clock_now = Duration::from_millis(30);
+        for timing in [
+            None,
+            Some((Duration::from_millis(28), 0)),
+            Some((Duration::from_millis(4), 4_000_000)),
+        ] {
+            assert_eq!(
+                frame_target(timing, clock_now, now, Some(signal), None),
+                signal
+            );
+            assert_eq!(
+                frame_target(timing, clock_now, now, Some(signal), Some(previous)),
+                previous,
+            );
+            assert_eq!(frame_target(timing, clock_now, now, None, None), now);
+        }
+    }
+
+    #[test]
+    fn latest_valid_presentation_retains_refresh_and_vrr_clears_it() {
+        let mut counter = PresentedFrameCounter::new(true);
+        let requests = Cell::new(0);
+        let fixed = FrameFeedback::presented(0, 0, 4_000_000, 4_000_000);
+        let first = draw(&mut counter, &requests, true);
+        assert!(counter.feedback(first.frame(), fixed, Some(MONOTONIC)));
+        assert_eq!(
+            counter.frame_timing(),
+            Some((Duration::from_millis(4), 4_000_000))
+        );
+
+        let vrr = FrameFeedback::presented(0, 0, 8_000_000, 0);
+        let next = draw(&mut counter, &requests, true);
+        assert!(counter.feedback(next.frame(), vrr, Some(MONOTONIC)));
+        assert!(!counter.feedback(first.frame(), fixed, Some(MONOTONIC)));
+        assert_eq!(counter.frame_timing(), None);
+
+        let unknown_clock = draw(&mut counter, &requests, true);
+        assert!(counter.feedback(unknown_clock.frame(), fixed, None));
+        assert_eq!(counter.frame_timing(), None);
+    }
+
+    #[test]
     fn presented_feedback_advances_the_counter() {
         let mut counter = PresentedFrameCounter::new(true);
         let requests = Cell::new(0);
         assert_eq!(counter.snapshot(), Some(PresentedFrames::default()));
 
         let first = draw(&mut counter, &requests, true);
-        assert!(counter.feedback(first.frame(), at(16), MONOTONIC));
+        assert!(counter.feedback(first.frame(), at(16), Some(MONOTONIC)));
         assert_eq!(
             counter.snapshot(),
             Some(PresentedFrames {
@@ -222,10 +338,10 @@ mod tests {
         let mut counter = PresentedFrameCounter::new(true);
         let requests = Cell::new(0);
         let first = draw(&mut counter, &requests, true);
-        assert!(counter.feedback(first.frame(), at(16), MONOTONIC));
+        assert!(counter.feedback(first.frame(), at(16), Some(MONOTONIC)));
         let second = draw(&mut counter, &requests, true);
 
-        assert!(!counter.feedback(second.frame(), FrameFeedback::Discarded, MONOTONIC));
+        assert!(!counter.feedback(second.frame(), FrameFeedback::Discarded, Some(MONOTONIC)));
 
         let frames = counter.snapshot().unwrap();
         assert_eq!((frames.committed, frames.presented), (2, 1));
@@ -237,21 +353,21 @@ mod tests {
         let mut counter = PresentedFrameCounter::new(true);
         let requests = Cell::new(0);
         let first = draw(&mut counter, &requests, true);
-        assert!(counter.feedback(first.frame(), at(16), MONOTONIC));
+        assert!(counter.feedback(first.frame(), at(16), Some(MONOTONIC)));
 
         // A failed present numbers no frame; a bare commit then carries its feedback as frame 0.
         let failed = draw(&mut counter, &requests, false);
         counter.surface_committed();
         assert_eq!(failed.frame(), 0);
         assert_eq!(counter.snapshot().unwrap().committed, 1);
-        assert!(!counter.feedback(failed.frame(), at(33), MONOTONIC));
+        assert!(!counter.feedback(failed.frame(), at(33), Some(MONOTONIC)));
         assert_eq!(counter.snapshot().unwrap().presented, 1);
 
         // The retry that succeeds is the next frame, and its own new feedback counts it.
         let retry = draw(&mut counter, &requests, true);
         assert!(!Rc::ptr_eq(&failed, &retry));
         assert_eq!(failed.frame(), 0);
-        assert!(counter.feedback(retry.frame(), at(50), MONOTONIC));
+        assert!(counter.feedback(retry.frame(), at(50), Some(MONOTONIC)));
         let frames = counter.snapshot().unwrap();
         assert_eq!((frames.committed, frames.presented), (2, 2));
         assert_eq!(frames.presented_at, Some(Duration::from_millis(50)));
@@ -273,7 +389,7 @@ mod tests {
         assert!(Rc::ptr_eq(&failed, &presented));
         assert_eq!(requests.get(), 1);
         assert_eq!(presented.frame(), 1);
-        assert!(counter.feedback(presented.frame(), at(16), MONOTONIC));
+        assert!(counter.feedback(presented.frame(), at(16), Some(MONOTONIC)));
         assert_eq!(counter.snapshot().unwrap().presented, 1);
 
         // A presented frame leaves nothing kept, so the next frame requests its own feedback.
@@ -288,11 +404,11 @@ mod tests {
         let requests = Cell::new(0);
         let first = draw(&mut counter, &requests, true);
         let second = draw(&mut counter, &requests, true);
-        assert!(counter.feedback(second.frame(), at(33), MONOTONIC));
+        assert!(counter.feedback(second.frame(), at(33), Some(MONOTONIC)));
 
-        assert!(!counter.feedback(first.frame(), at(16), MONOTONIC));
-        assert!(!counter.feedback(second.frame(), at(50), MONOTONIC));
-        assert!(!counter.feedback(second.frame() + 1, at(66), MONOTONIC));
+        assert!(!counter.feedback(first.frame(), at(16), Some(MONOTONIC)));
+        assert!(!counter.feedback(second.frame(), at(50), Some(MONOTONIC)));
+        assert!(!counter.feedback(second.frame() + 1, at(66), Some(MONOTONIC)));
 
         let frames = counter.snapshot().unwrap();
         assert_eq!(frames.presented, second.frame());
@@ -336,7 +452,7 @@ mod tests {
                 }),
             })
         );
-        assert!(counter.feedback(second.frame(), at(33), MONOTONIC));
+        assert!(counter.feedback(second.frame(), at(33), Some(MONOTONIC)));
         assert_eq!(
             counter
                 .terminal(&first, at(16), Some(MONOTONIC))
@@ -344,7 +460,7 @@ mod tests {
                 .frame_id,
             first.frame()
         );
-        assert!(!counter.feedback(first.frame(), at(16), MONOTONIC));
+        assert!(!counter.feedback(first.frame(), at(16), Some(MONOTONIC)));
         assert_eq!(
             counter.terminal(&discarded, FrameFeedback::Discarded, None),
             Some(FrameTerminal {
@@ -352,7 +468,7 @@ mod tests {
                 outcome: FrameOutcome::Discarded,
             })
         );
-        assert!(!counter.feedback(discarded.frame(), FrameFeedback::Discarded, MONOTONIC));
+        assert!(!counter.feedback(discarded.frame(), FrameFeedback::Discarded, Some(MONOTONIC)));
         for data in [&first, &second, &discarded] {
             assert_eq!(counter.terminal(data, at(99), Some(MONOTONIC)), None);
             assert_eq!(counter.terminal(data, FrameFeedback::Discarded, None), None);
@@ -410,7 +526,7 @@ mod tests {
         for clock_id in [None, Some(0), Some(MONOTONIC)] {
             for nanos in [999_999_999, 1_000_000_000, u32::MAX] {
                 let data = draw(&mut counter, &requests, true);
-                let feedback = FrameFeedback::presented(1, 2, nanos);
+                let feedback = FrameFeedback::presented(1, 2, nanos, 0);
                 let expected = (nanos < 1_000_000_000).then(|| Duration::new((1 << 32) + 2, nanos));
                 assert_eq!(
                     counter.terminal(&data, feedback, clock_id),
@@ -425,9 +541,9 @@ mod tests {
             }
         }
         let data = draw(&mut counter, &requests, true);
-        let malformed = FrameFeedback::presented(u32::MAX, u32::MAX, u32::MAX);
+        let malformed = FrameFeedback::presented(u32::MAX, u32::MAX, u32::MAX, 0);
         // Legacy snapshot conversion remains saturating, while the new payload refuses it.
-        assert!(counter.feedback(data.frame(), malformed, MONOTONIC));
+        assert!(counter.feedback(data.frame(), malformed, Some(MONOTONIC)));
         assert_eq!(
             counter.snapshot().unwrap().presented_at,
             Some(Duration::MAX)

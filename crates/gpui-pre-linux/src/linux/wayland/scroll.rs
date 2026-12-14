@@ -13,6 +13,8 @@ const CONTINUOUS_SCALE: f32 = 3.0;
 #[derive(Default)]
 pub(crate) struct ScrollFrame {
     source: Option<AxisSource>,
+    motion_time: Option<u32>,
+    stop_time: Option<u32>,
     continuous: Option<(f32, f32)>,
     discrete: Option<(f32, f32)>,
     stopped: u8,
@@ -57,12 +59,13 @@ impl ScrollFrame {
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(axis),
                 value,
-                ..
+                time,
             } => {
                 if *value != 0.0 {
                     self.moved |= bit(*axis);
                 }
                 if let Some((axis, modifier)) = oriented(*axis) {
+                    self.motion_time = Some(*time);
                     add(
                         &mut self.continuous,
                         axis,
@@ -93,15 +96,20 @@ impl ScrollFrame {
             }
             wl_pointer::Event::AxisStop {
                 axis: WEnum::Value(axis),
-                ..
-            } => self.stopped |= bit(*axis),
+                time,
+            } => {
+                self.stopped |= bit(*axis);
+                self.stop_time = Some(*time);
+            }
             _ => return false,
         }
         true
     }
 
     /// Ends the frame and returns its scroll events in order; empty when the frame held none.
-    pub(crate) fn frame(&mut self) -> Vec<(TouchPhase, ScrollDelta)> {
+    pub(crate) fn frame(&mut self) -> Vec<(TouchPhase, ScrollDelta, Option<u32>)> {
+        let motion_time = self.motion_time.take();
+        let stop_time = self.stop_time.take();
         let source = self.source.take().unwrap_or(AxisSource::Wheel);
         let continuous = self.continuous.take();
         let discrete = self.discrete.take();
@@ -116,22 +124,26 @@ impl ScrollFrame {
                 let delta = ScrollDelta::Pixels(point(px(x), px(y)));
                 if source == AxisSource::Finger && (self.stroke || (x, y) != (0.0, 0.0)) {
                     if !std::mem::replace(&mut self.stroke, true) {
-                        events.push((TouchPhase::Started, zero));
+                        events.push((TouchPhase::Started, zero, motion_time));
                     }
                 }
-                events.push((TouchPhase::Moved, delta));
+                events.push((TouchPhase::Moved, delta, motion_time));
             }
             None => {}
         }
         if events.is_empty()
             && let Some((x, y)) = discrete
         {
-            events.push((TouchPhase::Moved, ScrollDelta::Lines(point(x, y))));
+            events.push((
+                TouchPhase::Moved,
+                ScrollDelta::Lines(point(x, y)),
+                motion_time,
+            ));
         }
         if source == AxisSource::Finger {
             self.axes = (self.axes | moved) & !stopped;
             if self.axes == 0 && std::mem::take(&mut self.stroke) {
-                events.push((TouchPhase::Ended, zero));
+                events.push((TouchPhase::Ended, zero, stop_time));
             }
         }
         events
@@ -180,7 +192,7 @@ mod tests {
         for event in events {
             assert!(scroll.event(event, false, -1.0, -1.0));
         }
-        let plain = |(phase, delta)| match delta {
+        let plain = |(phase, delta, _)| match delta {
             ScrollDelta::Pixels(at) => (phase, true, f32::from(at.x), f32::from(at.y)),
             ScrollDelta::Lines(at) => (phase, false, at.x, at.y),
         };
@@ -202,6 +214,26 @@ mod tests {
             &[axis(0.0), source(AxisSource::Finger), stop()],
         ));
         frames
+    }
+
+    #[test]
+    fn axis_times_are_scoped_to_the_pointer_frame() {
+        let mut scroll = ScrollFrame::default();
+        for time in [u32::MAX, 0] {
+            let axis = wl_pointer::Event::Axis {
+                time,
+                axis: WEnum::Value(Axis::VerticalScroll),
+                value: UP,
+            };
+            assert!(scroll.event(&axis, false, -1.0, -1.0));
+        }
+        assert_eq!(scroll.frame()[0].2, Some(0));
+        let notch = wl_pointer::Event::AxisValue120 {
+            axis: WEnum::Value(Axis::VerticalScroll),
+            value120: 120,
+        };
+        assert!(scroll.event(&notch, false, -1.0, -1.0));
+        assert_eq!(scroll.frame()[0].2, None);
     }
 
     #[test]

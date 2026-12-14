@@ -115,6 +115,7 @@ impl SeatHost for WaylandClientStatePtr {
             }
             Action::ClearPointer => {
                 state.scroll_frame = ScrollFrame::default();
+                state.buttons_down.clear();
                 state.cursor_hidden_window = None;
                 let position = state
                     .mouse_location

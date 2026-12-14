@@ -1034,6 +1034,9 @@ pub struct A11yCallbacks {
     pub deactivation: Box<dyn Fn() + Send + 'static>,
 }
 
+/// Receives an input event and its optional wrapping device timestamp in milliseconds.
+pub type TimestampedInputCallback = dyn FnMut(PlatformInput, Option<u32>) -> DispatchEventResult;
+
 /// The source of a platform frame request's timestamp.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum FrameRequestSource {
@@ -1354,6 +1357,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
+    /// Registers input together with an optional wrapping device timestamp in milliseconds.
+    fn on_input_with_timestamp(&self, mut callback: Box<TimestampedInputCallback>) {
+        self.on_input(Box::new(move |input| callback(input, None)));
+    }
+    /// Returns the current frame's target time when the platform supplies one.
+    fn frame_time(&self) -> Option<Instant> {
+        None
+    }
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     /// Registers the callback invoked when [`Self::visibility`] changes. Only
     /// transitions are reported; the callback runs on the main thread outside

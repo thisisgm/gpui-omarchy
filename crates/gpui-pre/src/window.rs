@@ -1285,6 +1285,8 @@ pub struct Window {
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
+    frame_time: Instant,
+    scroll_event_timestamp_ms: Option<u32>,
     pub(crate) display_id: Option<DisplayId>,
     pub(crate) display_observers: SubscriberSet<(), AnyObserver>,
     is_resizable: bool,
@@ -2120,11 +2122,13 @@ impl Window {
                     .log_err();
             }
         }));
-        platform_window.on_input({
+        platform_window.on_input_with_timestamp({
             let mut cx = cx.to_async();
-            Box::new(move |event| {
+            Box::new(move |event, timestamp_ms| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        window.dispatch_event_with_timestamp(event, timestamp_ms, cx)
+                    })
                     .log_err()
                     .unwrap_or(DispatchEventResult::default())
             })
@@ -2208,6 +2212,8 @@ impl Window {
             invalidator,
             removed: false,
             platform_window,
+            frame_time: cx.background_executor().now(),
+            scroll_event_timestamp_ms: None,
             display_id,
             display_observers: SubscriberSet::new(),
             is_resizable,
@@ -3872,10 +3878,24 @@ impl Window {
         self.capslock
     }
 
+    /// Returns the platform's target presentation time for this frame.
+    /// Platforms without frame timing use the application clock at draw start.
+    pub fn frame_time(&self) -> Instant {
+        self.platform_window.frame_time().unwrap_or(self.frame_time)
+    }
+
+    /// Returns the current scroll wheel event's device time, in wrapping milliseconds.
+    /// Use wrapping subtraction for successive events from the same device clock.
+    /// Outside wheel event dispatch, or when the platform has no timestamp, returns `None`.
+    pub fn scroll_event_timestamp_ms(&self) -> Option<u32> {
+        self.scroll_event_timestamp_ms
+    }
+
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        self.frame_time = cx.background_executor().now();
         self.next_draw_id = self
             .next_draw_id
             .checked_add(1)
@@ -6338,8 +6358,28 @@ impl Window {
     }
 
     /// Dispatch a mouse, keyboard, or touch event on the window.
-    #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        self.dispatch_event_with_timestamp(event, None, cx)
+    }
+
+    fn dispatch_event_with_timestamp(
+        &mut self,
+        event: PlatformInput,
+        timestamp_ms: Option<u32>,
+        cx: &mut App,
+    ) -> DispatchEventResult {
+        let timestamp_ms = match event {
+            PlatformInput::ScrollWheel(_) => timestamp_ms,
+            _ => None,
+        };
+        let previous = mem::replace(&mut self.scroll_event_timestamp_ms, timestamp_ms);
+        let result = self.dispatch_input(event, cx);
+        self.scroll_event_timestamp_ms = previous;
+        result
+    }
+
+    #[profiling::function]
+    fn dispatch_input(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         // The pointer leave a platform drag causes in its source window is not the drag leaving (FileDropEvent::Exited is).
         if let PlatformInput::MouseExited(exit) = &event
             && cx.platform_drag_restored_in(self.handle.window_id())
