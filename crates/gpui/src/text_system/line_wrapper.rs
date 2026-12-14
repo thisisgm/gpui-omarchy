@@ -1,7 +1,43 @@
 use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
 use gpui_util::collections::FxHashMap;
 use std::{borrow::Cow, iter, ops::Range, sync::Arc};
+use unicode_linebreak::{BreakClass, BreakOpportunity, break_property, linebreaks};
 use unicode_segmentation::UnicodeSegmentation;
+
+pub(super) fn line_breaks(text: &str) -> impl Iterator<Item = (usize, BreakOpportunity)> + '_ {
+    linebreaks(text).filter(|&(index, kind)| {
+        // Use word-based wrapping for Korean, a tailoring described in UAX #14.
+        kind == BreakOpportunity::Mandatory
+            || !text[index..].chars().next().is_some_and(is_hangul)
+            || !text[..index].chars().next_back().is_some_and(is_hangul)
+    })
+}
+
+fn is_hangul(character: char) -> bool {
+    matches!(
+        break_property(character as u32),
+        BreakClass::HangulLvSyllable
+            | BreakClass::HangulLvtSyllable
+            | BreakClass::HangulLJamo
+            | BreakClass::HangulVJamo
+            | BreakClass::HangulTJamo
+    )
+}
+
+pub(super) fn break_at(
+    opportunities: &mut iter::Peekable<impl Iterator<Item = (usize, BreakOpportunity)>>,
+    index: usize,
+) -> Option<BreakOpportunity> {
+    while opportunities
+        .peek()
+        .is_some_and(|&(offset, _)| offset < index)
+    {
+        opportunities.next();
+    }
+    opportunities
+        .next_if(|&(offset, _)| offset == index)
+        .map(|(_, kind)| kind)
+}
 
 /// Determines whether to truncate text from the start or end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,96 +118,97 @@ impl LineWrapper {
     ) -> impl Iterator<Item = Boundary> + 'a {
         let mut width = px(0.);
         let mut first_non_whitespace_ix = None;
+        let mut last_non_whitespace_ix = None;
         let mut base_indent = None;
         let mut last_candidate_ix = 0;
         let mut last_candidate_width = px(0.);
         let mut last_wrap_ix = 0;
-        let mut index = 0;
         let Self {
-            text_buffer: text,
+            text_buffer: break_text,
             char_widths,
             text_system,
             font_id,
             font_size,
         } = self;
-        text.clear();
+        break_text.clear();
         for fragment in fragments {
             match fragment {
-                LineFragment::Text {
-                    text: fragment_text,
-                } => text.push_str(fragment_text),
-                // This placeholder keeps inline elements attached to adjacent words
-                LineFragment::Element { len_utf8, .. } => {
-                    text.extend(iter::repeat_n('a', *len_utf8));
-                }
+                LineFragment::Text { text } => break_text.push_str(text),
+                // Inline elements use the same break behavior as an indivisible word.
+                LineFragment::Element { .. } => break_text.push('a'),
             }
         }
-        let mut break_indices = Self::break_indices(text).peekable();
-        let mut grapheme_indices = text
-            .grapheme_indices(true)
-            .map(|(index, _)| index)
-            .peekable();
+        let break_text: &str = break_text;
         let mut width_for_char = move |character| {
             width_for_char(char_widths, character, text_system, *font_id, *font_size)
         };
-        let mut grapheme_index = 0;
-        let mut width_before_grapheme = px(0.);
+        let mut index = 0;
+        let mut break_index = 0;
+        let mut opportunities = line_breaks(break_text)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .peekable();
+        let mut graphemes = break_text
+            .graphemes(true)
+            .map(|grapheme| (grapheme.len(), grapheme == " ", grapheme == "\n"))
+            .collect::<Vec<_>>()
+            .into_iter();
         let mut candidates = fragments
             .iter()
-            .flat_map(move |fragment| fragment.wrap_boundary_candidates());
+            .flat_map(|fragment| fragment.wrap_boundary_candidates());
         iter::from_fn(move || {
-            for candidate in candidates.by_ref() {
+            for (grapheme_len, is_space, is_newline) in graphemes.by_ref() {
                 let ix = index;
-                index += candidate.len_utf8();
-                while grapheme_indices
-                    .next_if(|position| *position < ix)
-                    .is_some()
-                {}
-                let is_grapheme_boundary = grapheme_indices.next_if_eq(&ix).is_some();
-                if is_grapheme_boundary {
-                    grapheme_index = ix;
-                    width_before_grapheme = width;
+                let opportunity = break_at(&mut opportunities, break_index);
+                let end = break_index + grapheme_len;
+                let mut item_width = Pixels::ZERO;
+                while break_index < end {
+                    let candidate = candidates.next().expect("candidate for grapheme");
+                    index += candidate.len_utf8();
+                    match candidate {
+                        WrapBoundaryCandidate::Char { character } => {
+                            break_index += character.len_utf8();
+                            if character != '\n' {
+                                item_width += width_for_char(character);
+                            }
+                        }
+                        WrapBoundaryCandidate::Element { width, .. } => {
+                            break_index += 1;
+                            item_width += width;
+                        }
+                    }
                 }
-                if break_indices.next_if_eq(&ix).is_some()
-                    && is_grapheme_boundary
-                    && first_non_whitespace_ix.is_some()
+                if is_newline {
+                    continue;
+                }
+                if opportunity.is_some()
+                    && last_non_whitespace_ix.is_some_and(|last| last >= last_wrap_ix)
                 {
                     last_candidate_ix = ix;
                     last_candidate_width = width;
                 }
-                let item_width = match candidate {
-                    WrapBoundaryCandidate::Char { character: c } => {
-                        if c == '\n' {
-                            continue;
-                        }
-
-                        if c != ' ' && first_non_whitespace_ix.is_none() {
-                            first_non_whitespace_ix = Some(ix);
-                        }
-
-                        width_for_char(c)
-                    }
-                    WrapBoundaryCandidate::Element {
-                        width: element_width,
-                        ..
-                    } => {
-                        if first_non_whitespace_ix.is_none() {
-                            first_non_whitespace_ix = Some(ix);
-                        }
-
-                        element_width
-                    }
-                };
-
+                if !is_space {
+                    first_non_whitespace_ix.get_or_insert(ix);
+                    last_non_whitespace_ix = Some(ix);
+                }
+                if opportunity == Some(BreakOpportunity::Mandatory) && ix > last_wrap_ix {
+                    last_wrap_ix = ix;
+                    last_candidate_ix = 0;
+                    width = item_width;
+                    return Some(Boundary::new(ix, 0));
+                }
                 width += item_width;
-                if width > wrap_width && grapheme_index > last_wrap_ix {
+                // Overflowing spaces stay on the row with the preceding word.
+                let hangs =
+                    is_space && last_non_whitespace_ix.is_some_and(|last| last >= last_wrap_ix);
+                if width > wrap_width && ix > last_wrap_ix && !hangs && item_width > Pixels::ZERO {
                     let wrap_at_candidate = last_candidate_ix > last_wrap_ix
                         && width - last_candidate_width <= wrap_width;
 
                     let carried_width = if wrap_at_candidate {
                         width - last_candidate_width
                     } else {
-                        width - width_before_grapheme
+                        item_width
                     };
 
                     // Compute base indentation from the first non-whitespace character on the line
@@ -213,18 +250,13 @@ impl LineWrapper {
                     if wrap_at_candidate {
                         last_wrap_ix = last_candidate_ix;
                         width -= last_candidate_width;
-                        width_before_grapheme -= last_candidate_width;
                     } else {
-                        // An oversized grapheme stays intact, even if it exceeds the line width.
-                        last_wrap_ix = grapheme_index;
-                        width -= width_before_grapheme;
-                        width_before_grapheme = px(0.);
+                        last_wrap_ix = ix;
+                        width = item_width;
                     }
                     last_candidate_ix = 0;
 
-                    let indent_width = width_for_char(' ') * next_indent as f32;
-                    width += indent_width;
-                    width_before_grapheme += indent_width;
+                    width += width_for_char(' ') * next_indent as f32;
 
                     return Some(Boundary::new(last_wrap_ix, next_indent));
                 }
@@ -962,7 +994,7 @@ mod tests {
             ],
         );
 
-        // Test wrapping with a mix of text and element fragments
+        // Test wrapping with a mix of text and element fragments; the space after the second element hangs
         assert_eq!(
             wrapper
                 .wrap_line(
@@ -977,11 +1009,7 @@ mod tests {
                     IndentAdjustment::default()
                 )
                 .collect::<Vec<_>>(),
-            &[
-                Boundary::new(5, 0),
-                Boundary::new(9, 0),
-                Boundary::new(11, 0)
-            ],
+            &[Boundary::new(5, 0), Boundary::new(11, 0)],
         );
 
         // Test with element at the beginning and text afterward
@@ -1004,7 +1032,7 @@ mod tests {
             ],
         );
 
-        // Test with a large element that forces wrapping by itself
+        // Test with a large element that forces wrapping by itself; the space after it hangs on its row
         assert_eq!(
             wrapper
                 .wrap_line(
@@ -1020,7 +1048,7 @@ mod tests {
             &[
                 Boundary::new(6, 0),
                 Boundary::new(11, 0),
-                Boundary::new(12, 0),
+                Boundary::new(13, 0),
                 Boundary::new(18, 0)
             ],
         );
@@ -1034,7 +1062,7 @@ mod tests {
                     IndentAdjustment::default()
                 )
                 .collect::<Vec<_>>(),
-            &[Boundary::new(12, 0),], // special chars above take up 3, 2 and 3 bytes, so boundary ends up at 12
+            &[Boundary::new(13, 0),], // special chars above take up 3, 2 and 3 bytes, so the space is at 12, and it hangs, so the boundary ends up at 13
         );
     }
 
@@ -1943,16 +1971,12 @@ mod tests {
 
         // When base_indent + extra fits within wrap width (6 + 2 + 2 <= 10),
         // the extra indent is applied and not clamped.
-        // Spaces count toward the width, so the separators occupy their own rows
-        // rather than overflowing the preceding row or splitting the following word.
         //
-        // Expected wrapped lines (10 columns):
+        // Expected wrapped lines (10 columns); the space after "cd" and "ef" hangs past the edge:
         //   |      ab  |  (row 0: 6 spaces + "ab ", len 9)
-        //   |        cd|  (row 1: 8 spaces + "cd", len 10)
-        //   |          |  (row 2: 8 spaces + " ", len 9)
-        //   |        ef|  (row 3: 8 spaces + "ef", len 10)
-        //   |          |  (row 4: 8 spaces + " ", len 9)
-        //   |        gh|  (row 5: 8 spaces + "gh", len 10)
+        //   |        cd|  (row 1: 8 spaces + "cd" and a hanging space)
+        //   |        ef|  (row 2: 8 spaces + "ef" and a hanging space)
+        //   |        gh|  (row 3: 8 spaces + "gh", len 10)
         assert_eq!(
             wrapper
                 .wrap_line(
@@ -1963,9 +1987,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             &[
                 Boundary::new(9, 8),
-                Boundary::new(11, 8),
                 Boundary::new(12, 8),
-                Boundary::new(14, 8),
                 Boundary::new(15, 8),
             ]
         );
@@ -2170,6 +2192,169 @@ mod tests {
                 )
                 .collect::<Vec<_>>(),
             &[Boundary::new(4, 0), Boundary::new(8, 0)]
+        );
+    }
+
+    #[test]
+    fn test_wrap_line_fills_the_row_after_a_word_that_overflows_at_its_first_letter() {
+        let mut wrapper = build_wrapper();
+        // The "b" at byte 7 overflows and wraps, and the next "b" must not open a second break inside the word.
+        assert_eq!(
+            wrapper
+                .wrap_line(
+                    &[LineFragment::text("aaaaaa bbbbbbbbbbb")],
+                    px(72.),
+                    IndentAdjustment::default()
+                )
+                .collect::<Vec<_>>(),
+            &[Boundary::new(7, 0), Boundary::new(14, 0)],
+        );
+    }
+
+    #[test]
+    fn test_wrap_line_keeps_space_separated_words_whole() {
+        let mut wrapper = build_wrapper();
+        for text in [
+            "Keyboard shortcuts settings about",
+            "விசைப்பலகை குறுக்குவழிகள் அமைப்புகள் பற்றி",
+            "Συντομεύσεις πληκτρολογίου ρυθμίσεις σχετικά",
+            "קיצורי מקלדת הגדרות אודות התוכנה",
+            "اختصارات لوحة المفاتيح الإعدادات حول",
+            "कुंजीपटल शॉर्टकट सेटिंग्स बारे में",
+        ] {
+            let mut words = Vec::new();
+            let mut word_start = 0;
+            for word in text.split(' ') {
+                let word_width = word
+                    .chars()
+                    .map(|c| f32::from(wrapper.width_for_char(c)))
+                    .sum::<f32>();
+                words.push((word_start..word_start + word.len(), word_width));
+                word_start += word.len() + ' '.len_utf8();
+            }
+            let widest = words
+                .iter()
+                .map(|(_, word_width)| *word_width)
+                .fold(0., f32::max);
+            let space = f32::from(wrapper.width_for_char(' '));
+            // Words stay whole at the widest word's width or more, and one pixel less splits a word wider than the row.
+            for width in [widest + 4., widest + space, widest - 1., space * 10.] {
+                let boundaries = wrapper
+                    .wrap_line(
+                        &[LineFragment::text(text)],
+                        px(width),
+                        IndentAdjustment::default(),
+                    )
+                    .collect::<Vec<_>>();
+                assert!(!boundaries.is_empty(), "{text} wraps at {width}px");
+                assert!(
+                    width >= widest
+                        || boundaries.iter().any(|boundary| {
+                            words.iter().any(|(span, word_width)| {
+                                *word_width > width
+                                    && span.start < boundary.ix
+                                    && boundary.ix < span.end
+                            })
+                        }),
+                    "{text} at {width}px leaves every word wider than the row whole"
+                );
+                let mut start = 0;
+                for boundary in boundaries {
+                    assert!(
+                        !text[start..boundary.ix].trim().is_empty()
+                            && !text[boundary.ix..].starts_with(' '),
+                        "{text} at {width}px wraps a row of spaces or starts one with a space at byte {}",
+                        boundary.ix
+                    );
+                    assert!(
+                        width < widest || text[..boundary.ix].ends_with(' '),
+                        "{text} at {width}px breaks inside a word at byte {}",
+                        boundary.ix
+                    );
+                    start = boundary.ix;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_wrapped_line_counts_mandatory_newlines_with_room_to_spare() {
+        let mut wrapper = build_wrapper();
+        let text = "ab\ncd\nef";
+        let runs = generate_test_runs(&[1, 3, 4]);
+        let width = px(1_000.);
+        let boundaries = wrapper
+            .wrap_line(
+                &[LineFragment::text(text)],
+                width,
+                IndentAdjustment::default(),
+            )
+            .collect::<Vec<_>>();
+        assert_eq!(boundaries, [Boundary::new(3, 0), Boundary::new(6, 0)]);
+
+        let (truncated, clipped_runs) =
+            wrapper.truncate_wrapped_line(text.into(), width, 2, "...", &runs, TruncateFrom::End);
+        assert_eq!(truncated.as_ref(), "ab\ncd...");
+        assert_eq!(
+            clipped_runs.iter().map(|run| run.len).sum::<usize>(),
+            truncated.len()
+        );
+        let (fits, _) =
+            wrapper.truncate_wrapped_line(text.into(), width, 3, "...", &runs, TruncateFrom::End);
+        assert_eq!(fits.as_ref(), text);
+    }
+
+    #[test]
+    fn wraps_at_unicode_word_boundaries() {
+        let mut wrapper = build_wrapper();
+        for (first, separator, second) in super::super::line_layout::tests::WORD_BREAK_CASES {
+            let prefix = format!("{first}{separator}");
+            let text = format!("{prefix}{second}");
+            let mut measure = |text: &str| -> Pixels {
+                text.chars()
+                    .map(|character| wrapper.width_for_char(character))
+                    .sum()
+            };
+            let width = measure(&prefix).max(measure(second)) + px(0.1);
+            assert_eq!(
+                wrapper
+                    .wrap_line(
+                        &[LineFragment::text(&text)],
+                        width,
+                        IndentAdjustment::NoIndent
+                    )
+                    .collect::<Vec<_>>(),
+                [Boundary::new(prefix.len(), 0)],
+                "{text}",
+            );
+
+            let first_character = first.chars().next().unwrap();
+            let narrow_width = wrapper.width_for_char(first_character) + px(0.1);
+            let first_grapheme_len = first.graphemes(true).next().unwrap().len();
+            assert_eq!(
+                wrapper
+                    .wrap_line(
+                        &[LineFragment::text(first)],
+                        narrow_width,
+                        IndentAdjustment::NoIndent
+                    )
+                    .next()
+                    .map(|boundary| boundary.ix),
+                Some(first_grapheme_len),
+                "{first}",
+            );
+        }
+
+        let width = wrapper.width_for_char('你') * 3.0 + px(0.1);
+        assert_eq!(
+            wrapper
+                .wrap_line(
+                    &[LineFragment::text("你好，世界")],
+                    width,
+                    IndentAdjustment::NoIndent
+                )
+                .collect::<Vec<_>>(),
+            [Boundary::new("你好，".len(), 0)],
         );
     }
 }

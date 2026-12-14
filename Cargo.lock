@@ -2084,6 +2084,7 @@ dependencies = [
  "heapless",
  "icu_segmenter",
  "image",
+ "imagesize",
  "inventory",
  "itertools 0.14.0",
  "jiff 0.2.46",
@@ -2122,6 +2123,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tiny-skia-path",
  "ttf-parser",
+ "unicode-bidi",
+ "unicode-linebreak",
  "unicode-segmentation",
  "url",
  "usvg",
@@ -2271,6 +2274,7 @@ dependencies = [
  "unicode-segmentation",
  "web-sys",
  "wgpu",
+ "yeslogic-fontconfig-sys",
  "zed-font-kit",
 ]
 
