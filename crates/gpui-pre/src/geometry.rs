@@ -3004,6 +3004,7 @@ impl From<usize> for Pixels {
 /// affected by the device's scale factor, `DevicePixels` always correspond to real pixels on the
 /// display.
 #[derive(
+    bytemuck::NoUninit,
     Add,
     AddAssign,
     Clone,
@@ -3112,9 +3113,32 @@ impl From<usize> for DevicePixels {
 /// a single logical pixel may correspond to multiple physical pixels. By using `ScaledPixels`,
 /// dimensions and positions can be specified in a way that scales appropriately across different
 /// display resolutions.
-#[derive(Clone, Copy, Default, Add, AddAssign, Sub, SubAssign, Div, DivAssign, PartialEq)]
+#[derive(
+    bytemuck::NoUninit,
+    Clone,
+    Copy,
+    Default,
+    Add,
+    AddAssign,
+    Sub,
+    SubAssign,
+    Div,
+    DivAssign,
+    PartialEq,
+)]
 #[repr(transparent)]
 pub struct ScaledPixels(pub f32);
+
+// SAFETY: Each repr(C) pair or quartet repeats the same padding-free field type.
+unsafe impl<T: bytemuck::NoUninit + Debug + Default + PartialEq> bytemuck::NoUninit for Point<T> {}
+// SAFETY: Both repr(C) fields have the same padding-free type.
+unsafe impl<T: bytemuck::NoUninit + Debug + Default + PartialEq> bytemuck::NoUninit for Size<T> {}
+// SAFETY: The repr(C) point and size fields have identical size and alignment.
+unsafe impl<T: bytemuck::NoUninit + Debug + Default + PartialEq> bytemuck::NoUninit for Bounds<T> {}
+// SAFETY: All four repr(C) fields have the same padding-free type.
+unsafe impl<T: bytemuck::NoUninit + Debug + Default + PartialEq> bytemuck::NoUninit for Edges<T> {}
+// SAFETY: All four repr(C) fields have the same padding-free type.
+unsafe impl<T: bytemuck::NoUninit + Debug + Default + PartialEq> bytemuck::NoUninit for Corners<T> {}
 
 impl ScaledPixels {
     /// Returns the raw `f32` value of this `ScaledPixels`.

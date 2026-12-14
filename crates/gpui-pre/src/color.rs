@@ -332,7 +332,7 @@ impl TryFrom<&'_ str> for Rgba {
 }
 
 /// An HSLA color
-#[derive(Default, Copy, Clone, Debug)]
+#[derive(bytemuck::Pod, bytemuck::Zeroable, Default, Copy, Clone, Debug)]
 #[repr(C)]
 pub struct Hsla {
     /// Hue, in a range from 0 to 1
@@ -744,7 +744,7 @@ impl<'de> Deserialize<'de> for Hsla {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(bytemuck::NoUninit, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[repr(C)]
 pub(crate) enum BackgroundTag {
@@ -759,7 +759,7 @@ pub(crate) enum BackgroundTag {
 /// References:
 /// - <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>
 /// - <https://www.w3.org/TR/css-color-4/#typedef-color-space>
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(bytemuck::NoUninit, Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[repr(C)]
 pub enum ColorSpace {
@@ -780,7 +780,7 @@ impl Display for ColorSpace {
 }
 
 /// A background color, which can be either a solid color or a linear gradient.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(bytemuck::NoUninit, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[repr(C)]
 pub struct Background {
@@ -885,7 +885,17 @@ pub fn linear_gradient(
 /// A color stop in a linear gradient.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Serialize,
+    Deserialize,
+)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[repr(C)]
 pub struct LinearColorStop {

@@ -40,7 +40,8 @@ bench-support = [
     "gpui/bench-support",
     "dep:image",
 ]
-default = []
+default = ["extra-image-formats"]
+extra-image-formats = ["image/dds", "image/exr", "image/ff", "image/hdr", "image/qoi", "image/tga"]
 font-kit = ["dep:font-kit"]
 test-support = [
     "gpui/test-support",

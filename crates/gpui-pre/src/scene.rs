@@ -23,6 +23,8 @@ pub type PathVertex_ScaledPixels = PathVertex<ScaledPixels>;
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
 
+const INLINE_SORT_CAP: usize = 128;
+
 fn sort_by_key_if_unsorted<T, K: Ord>(
     slice: &mut [T],
     mut key_fn: impl FnMut(&T) -> K,
@@ -31,8 +33,9 @@ fn sort_by_key_if_unsorted<T, K: Ord>(
     if slice.len() <= 1 || slice.is_sorted_by(|a, b| key_fn(a) <= key_fn(b)) {
         return;
     }
-    if slice.len() <= 128 {
-        let mut stack = [0usize; 128];
+    // Use the original index to keep equal keys in input order on both sort paths.
+    if slice.len() <= INLINE_SORT_CAP {
+        let mut stack = [0usize; INLINE_SORT_CAP];
         let indices = &mut stack[..slice.len()];
         for (i, slot) in indices.iter_mut().enumerate() {
             *slot = i;
@@ -47,6 +50,7 @@ fn sort_by_key_if_unsorted<T, K: Ord>(
     apply_permutation(slice, order);
 }
 
+// Each order[i] is the source for slot i and is overwritten with usize::MAX when visited.
 fn apply_permutation<T>(slice: &mut [T], order: &mut [usize]) {
     for i in 0..slice.len() {
         let mut cur = i;
@@ -70,7 +74,7 @@ fn apply_permutation<T>(slice: &mut [T], order: &mut [usize]) {
 /// compiler-inserted padding bytes, which would be undefined behavior to
 /// reinterpret as `&[u8]` when writing instance buffers. Guaranteed to be
 /// `0` or `1` by construction; shaders read it as a `u32`/`uint`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(bytemuck::NoUninit, Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct PaddedBool32(u32);
 
@@ -428,6 +432,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::BackdropBlur,
             ),
         ];
+        // The runner-up key bounds how far the first kind can draw without changing order.
         let mut first = (u32::MAX, PrimitiveKind::BackdropBlur);
         let mut second = (u32::MAX, PrimitiveKind::BackdropBlur);
         let mut has_any = false;
@@ -663,7 +668,7 @@ impl PrimitiveBatch {
     }
 }
 
-#[derive(Default, Debug, Copy, Clone)]
+#[derive(bytemuck::NoUninit, Default, Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Quad {
@@ -683,7 +688,7 @@ impl From<Quad> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(bytemuck::NoUninit, Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Underline {
@@ -702,7 +707,7 @@ impl From<Underline> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(bytemuck::NoUninit, Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Shadow {
@@ -771,7 +776,9 @@ impl From<BackdropBlur> for Primitive {
 }
 
 /// The style of a border.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    bytemuck::NoUninit, Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize,
+)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[repr(C)]
 pub enum BorderStyle {
@@ -783,7 +790,7 @@ pub enum BorderStyle {
 }
 
 /// A data type representing a 2 dimensional transformation that can be applied to an element.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(bytemuck::NoUninit, Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct TransformationMatrix {
     /// 2x2 matrix containing rotation and scale,
@@ -885,7 +892,7 @@ impl Default for TransformationMatrix {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(bytemuck::NoUninit, Copy, Clone, Debug)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct MonochromeSprite {
@@ -904,7 +911,7 @@ impl From<MonochromeSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(bytemuck::NoUninit, Copy, Clone, Debug)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct SubpixelSprite {
@@ -923,7 +930,7 @@ impl From<SubpixelSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(bytemuck::NoUninit, Copy, Clone, Debug)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
@@ -1161,6 +1168,67 @@ mod tests {
 
     fn kinds(scene: &Scene) -> Vec<String> {
         scene.batches().map(|batch| batch.label()).collect()
+    }
+
+    #[test]
+    fn stable_scene_sort_uses_inline_and_heap_paths() {
+        let mut scratch = Vec::new();
+        for len in [INLINE_SORT_CAP, INLINE_SORT_CAP + 1] {
+            let mut actual: Vec<_> = (0..len).map(|i| ((len - i) % 5, i)).collect();
+            let mut expected = actual.clone();
+            expected.sort_by_key(|&(key, _)| key);
+
+            sort_by_key_if_unsorted(&mut actual, |&(key, _)| key, &mut scratch);
+
+            assert_eq!(actual, expected);
+            assert_eq!(scratch.len(), if len > INLINE_SORT_CAP { len } else { 0 });
+        }
+
+        scratch.clear();
+        let mut sorted = [(1, 'a'), (1, 'b'), (2, 'c')];
+        sort_by_key_if_unsorted(&mut sorted, |&(key, _)| key, &mut scratch);
+        assert!(scratch.is_empty());
+        assert_eq!(sorted, [(1, 'a'), (1, 'b'), (2, 'c')]);
+    }
+
+    #[test]
+    fn apply_permutation_consumes_disjoint_cycles_and_fixed_points() {
+        let mut values = ['a', 'b', 'c', 'd', 'e', 'f'];
+        let mut order = [2, 0, 1, 4, 3, 5];
+        apply_permutation(&mut values, &mut order);
+        assert_eq!(values, ['c', 'a', 'b', 'e', 'd', 'f']);
+        assert_eq!(order, [usize::MAX; 6]);
+    }
+
+    #[test]
+    fn batches_stop_at_runner_up_and_break_order_ties_by_kind() {
+        let mut scene = Scene::default();
+        scene.quads.extend([1, 2, 4, 4, 7].map(|order| Quad {
+            order,
+            ..Default::default()
+        }));
+        scene.paths.extend([2, 3, 4, 6].map(|order| {
+            let mut path = Path::new(point(Pixels::default(), Pixels::default())).scale(1.);
+            path.order = order;
+            path
+        }));
+        scene.backdrop_blurs.push(BackdropBlur {
+            order: 4,
+            ..blur(bounds(0., 0., 1., 1.))
+        });
+
+        let mut batches = scene.batches();
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Quads(r)) if r == (0..2)));
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Paths(r)) if r == (0..2)));
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Quads(r)) if r == (2..4)));
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Paths(r)) if r == (2..3)));
+        assert!(matches!(
+            batches.next(),
+            Some(PrimitiveBatch::BackdropBlur(0))
+        ));
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Paths(r)) if r == (3..4)));
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Quads(r)) if r == (4..5)));
+        assert!(batches.next().is_none());
     }
 
     #[test]

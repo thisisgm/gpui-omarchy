@@ -1,6 +1,6 @@
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
-use bytemuck::{Pod, Zeroable};
+use bytemuck::{NoUninit, Pod, Zeroable};
 use collections::FxHashMap;
 use gpui::{
     AtlasTextureId, BackdropBlur, Background, Bounds, DevicePixels, GpuSpecs, Path, Point,
@@ -201,19 +201,76 @@ struct GammaParams {
     _pad: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, NoUninit)]
 #[repr(C)]
 struct PathSprite {
     bounds: Bounds<ScaledPixels>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, NoUninit)]
 #[repr(C)]
 struct PathRasterizationVertex {
     xy_position: Point<ScaledPixels>,
     st_position: Point<f32>,
     color: Background,
     bounds: Bounds<ScaledPixels>,
+}
+
+fn instance_byte_range<T>(cursor: u64, count: usize, alignment: u64) -> (u64, u64) {
+    if count == 0 {
+        return (cursor, cursor);
+    }
+    let stride = std::mem::size_of::<T>() as u64;
+    let offset = cursor.next_multiple_of(least_common_multiple(alignment, stride.max(1)));
+    let size = (count as u64 * stride).next_multiple_of(alignment);
+    (offset, offset + size)
+}
+
+fn ensure_instance_capacity(required: u64, capacity: u64) -> Result<()> {
+    anyhow::ensure!(
+        required <= capacity,
+        "instance buffer capacity underestimated: {required} bytes required, {capacity} allocated"
+    );
+    Ok(())
+}
+
+fn paths_share_order(paths: &[Path<ScaledPixels>]) -> bool {
+    paths.first().map(|path| path.order) == paths.last().map(|path| path.order)
+}
+
+fn frame_instance_bytes(scene: &Scene, alignment: u64) -> u64 {
+    let mut cursor = 0;
+    macro_rules! reserve {
+        ($ty:ty, $count:expr) => {
+            cursor = instance_byte_range::<$ty>(cursor, $count, alignment).1
+        };
+    }
+    reserve!(gpui::Quad, scene.quads.len());
+    reserve!(gpui::Shadow, scene.shadows.len());
+    reserve!(gpui::Underline, scene.underlines.len());
+    reserve!(gpui::MonochromeSprite, scene.monochrome_sprites.len());
+    reserve!(gpui::SubpixelSprite, scene.subpixel_sprites.len());
+    reserve!(gpui::PolychromeSprite, scene.polychrome_sprites.len());
+    if !scene.paths.is_empty() {
+        for batch in scene.batches() {
+            if let PrimitiveBatch::Paths(range) = batch {
+                let paths = &scene.paths[range];
+                let vertex_count = paths.iter().map(|path| path.vertices.len()).sum();
+                if vertex_count > 0 {
+                    reserve!(PathRasterizationVertex, vertex_count);
+                    reserve!(
+                        PathSprite,
+                        if paths_share_order(paths) {
+                            paths.len()
+                        } else {
+                            1
+                        }
+                    );
+                }
+            }
+        }
+    }
+    cursor
 }
 
 pub struct WgpuSurfaceConfig {
@@ -398,7 +455,6 @@ struct WgpuRendererCore {
     gamma_offset: u64,
     instance_data_capacity: u64,
     max_instance_data_size: u64,
-    instance_data_alignment: u64,
     uses_webgl_instance_data: bool,
     rendering_params: RenderingParameters,
     is_bgr: bool,
@@ -1678,45 +1734,35 @@ impl WgpuRendererCore {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (
-            instance_data,
-            instance_data_capacity,
-            max_instance_data_size,
-            instance_data_alignment,
-        ) = if uses_webgl_instance_data {
-            let max_texture_dimension = device.limits().max_texture_dimension_2d;
-            let max_instance_data_size = (u64::from(max_texture_dimension).pow(2)
-                * INSTANCE_TEXTURE_TEXEL_SIZE)
-                .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_instance_data_size);
-            let (instance_data, capacity) =
-                Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
-            (
-                instance_data,
-                capacity,
-                max_instance_data_size,
-                INSTANCE_TEXTURE_TEXEL_SIZE,
-            )
-        } else {
-            let max_buffer_size = device
-                .limits()
-                .max_buffer_size
-                .min(device.limits().max_storage_buffer_binding_size)
-                .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_buffer_size);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instance_buffer"),
-                size: initial_capacity,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            (
-                InstanceData::Storage(buffer),
-                initial_capacity,
-                max_buffer_size,
-                device.limits().min_storage_buffer_offset_alignment as u64,
-            )
-        };
+        let (instance_data, instance_data_capacity, max_instance_data_size) =
+            if uses_webgl_instance_data {
+                let max_texture_dimension = device.limits().max_texture_dimension_2d;
+                let max_instance_data_size = (u64::from(max_texture_dimension).pow(2)
+                    * INSTANCE_TEXTURE_TEXEL_SIZE)
+                    .min(MAX_INSTANCE_BUFFER_SIZE);
+                let initial_capacity = (2 * 1024 * 1024).min(max_instance_data_size);
+                let (instance_data, capacity) =
+                    Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
+                (instance_data, capacity, max_instance_data_size)
+            } else {
+                let max_buffer_size = device
+                    .limits()
+                    .max_buffer_size
+                    .min(device.limits().max_storage_buffer_binding_size)
+                    .min(MAX_INSTANCE_BUFFER_SIZE);
+                let initial_capacity = (2 * 1024 * 1024).min(max_buffer_size);
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("instance_buffer"),
+                    size: initial_capacity,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                (
+                    InstanceData::Storage(buffer),
+                    initial_capacity,
+                    max_buffer_size,
+                )
+            };
         let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals_bind_group"),
             layout: &bind_group_layouts.globals,
@@ -1793,7 +1839,6 @@ impl WgpuRendererCore {
             gamma_offset,
             instance_data_capacity,
             max_instance_data_size,
-            instance_data_alignment,
             uses_webgl_instance_data,
             rendering_params,
             is_bgr: false,
@@ -2202,106 +2247,38 @@ impl WgpuRendererCore {
         })
     }
 
-    fn slice_alignment<T>(&self) -> u64 {
-        let stride = (std::mem::size_of::<T>() as u64).max(1);
-        if self.uses_webgl_instance_data {
-            least_common_multiple(self.instance_data_alignment, stride)
-        } else {
-            least_common_multiple(wgpu::COPY_BUFFER_ALIGNMENT, stride)
-        }
-    }
-
-    fn slice_alloc_size<T>(&self, count: usize) -> u64 {
-        let raw = (count as u64) * (std::mem::size_of::<T>() as u64);
-        if raw == 0 {
-            return 0;
-        }
-        if self.uses_webgl_instance_data {
-            raw.next_multiple_of(INSTANCE_TEXTURE_TEXEL_SIZE)
-        } else {
-            raw.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
-        }
-    }
-
     fn ensure_frame_instance_capacity(&mut self, scene: &Scene) -> Result<()> {
-        let mut cursor = 0u64;
-        let advance = |cursor: &mut u64, align: u64, alloc: u64| {
-            if alloc > 0 {
-                *cursor = (*cursor).next_multiple_of(align) + alloc;
-            }
-        };
-        advance(
-            &mut cursor,
-            self.slice_alignment::<gpui::Quad>(),
-            self.slice_alloc_size::<gpui::Quad>(scene.quads.len()),
-        );
-        advance(
-            &mut cursor,
-            self.slice_alignment::<gpui::Shadow>(),
-            self.slice_alloc_size::<gpui::Shadow>(scene.shadows.len()),
-        );
-        advance(
-            &mut cursor,
-            self.slice_alignment::<gpui::Underline>(),
-            self.slice_alloc_size::<gpui::Underline>(scene.underlines.len()),
-        );
-        advance(
-            &mut cursor,
-            self.slice_alignment::<gpui::MonochromeSprite>(),
-            self.slice_alloc_size::<gpui::MonochromeSprite>(scene.monochrome_sprites.len()),
-        );
-        advance(
-            &mut cursor,
-            self.slice_alignment::<gpui::SubpixelSprite>(),
-            self.slice_alloc_size::<gpui::SubpixelSprite>(scene.subpixel_sprites.len()),
-        );
-        advance(
-            &mut cursor,
-            self.slice_alignment::<gpui::PolychromeSprite>(),
-            self.slice_alloc_size::<gpui::PolychromeSprite>(scene.polychrome_sprites.len()),
-        );
-        if !scene.paths.is_empty() {
-            let vert_align = self.slice_alignment::<PathRasterizationVertex>();
-            let sprite_align = self.slice_alignment::<PathSprite>();
-            for path in &scene.paths {
-                advance(
-                    &mut cursor,
-                    vert_align,
-                    self.slice_alloc_size::<PathRasterizationVertex>(path.vertices.len()),
-                );
-                advance(
-                    &mut cursor,
-                    sprite_align,
-                    self.slice_alloc_size::<PathSprite>(1),
-                );
-            }
-        }
-        if cursor > self.instance_data_capacity {
-            self.grow_instance_data(cursor)?;
+        let required = frame_instance_bytes(scene, self.instance_byte_alignment());
+        if required > self.instance_data_capacity {
+            self.grow_instance_data(required)?;
         }
         Ok(())
     }
 
-    fn stage_instances<T>(staging: &mut Vec<u8>, instances: &[T]) -> Result<InstanceBinding> {
+    fn instance_byte_alignment(&self) -> u64 {
+        if self.uses_webgl_instance_data {
+            INSTANCE_TEXTURE_TEXEL_SIZE
+        } else {
+            wgpu::COPY_BUFFER_ALIGNMENT
+        }
+    }
+
+    fn stage_instances<T: NoUninit>(
+        staging: &mut Vec<u8>,
+        instances: &[T],
+    ) -> Result<InstanceBinding> {
         if instances.is_empty() {
             return Ok(InstanceBinding { first_instance: 0 });
         }
         let stride = (std::mem::size_of::<T>() as u64).max(1);
-        let align = least_common_multiple(wgpu::COPY_BUFFER_ALIGNMENT, stride);
-        let offset = (staging.len() as u64).next_multiple_of(align);
-        let pad = (offset as usize) - staging.len();
-        if pad > 0 {
-            staging.resize(offset as usize, 0);
-        }
-        let data = unsafe { Self::instance_bytes(instances) };
-        staging.extend_from_slice(data);
-        let rem = staging.len() % (wgpu::COPY_BUFFER_ALIGNMENT as usize);
-        if rem != 0 {
-            staging.resize(
-                staging.len() + (wgpu::COPY_BUFFER_ALIGNMENT as usize - rem),
-                0,
-            );
-        }
+        let (offset, end) = instance_byte_range::<T>(
+            staging.len() as u64,
+            instances.len(),
+            wgpu::COPY_BUFFER_ALIGNMENT,
+        );
+        staging.resize(offset as usize, 0);
+        staging.extend_from_slice(bytemuck::cast_slice(instances));
+        staging.resize(end as usize, 0);
         let first_instance =
             u32::try_from(offset / stride).context("instance index exceeds u32 range")?;
         Ok(InstanceBinding { first_instance })
@@ -2331,6 +2308,10 @@ impl WgpuRendererCore {
                     &scene.polychrome_sprites,
                 )?,
             };
+            ensure_instance_capacity(
+                self.instance_staging.len() as u64,
+                self.instance_data_capacity,
+            )?;
             if !self.instance_staging.is_empty() {
                 if let InstanceData::Storage(buffer) = &self.resources.instance_data {
                     self.resources
@@ -2475,15 +2456,6 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
-        unsafe {
-            std::slice::from_raw_parts(
-                instances.as_ptr() as *const u8,
-                std::mem::size_of_val(instances),
-            )
-        }
-    }
-
     fn draw_paths_from_intermediate(
         &mut self,
         paths: &[Path<ScaledPixels>],
@@ -2493,7 +2465,7 @@ impl WgpuRendererCore {
     ) -> Result<()> {
         self.path_sprites_scratch.clear();
         let first_path = &paths[0];
-        if paths.last().map(|p| &p.order) == Some(&first_path.order) {
+        if paths_share_order(paths) {
             self.path_sprites_scratch
                 .extend(paths.iter().map(|p| PathSprite {
                     bounds: p.clipped_bounds(),
@@ -2838,7 +2810,7 @@ impl WgpuRendererCore {
         Ok(true)
     }
 
-    fn write_instance_binding<T>(
+    fn write_instance_binding<T: NoUninit>(
         &mut self,
         instance_offset: &mut u64,
         instances: &[T],
@@ -2846,16 +2818,15 @@ impl WgpuRendererCore {
         if instances.is_empty() {
             return Ok(InstanceBinding { first_instance: 0 });
         }
-        let data = unsafe { Self::instance_bytes(instances) };
+        let data = bytemuck::cast_slice(instances);
         let stride = (std::mem::size_of::<T>() as u64).max(1);
-        let alignment = self.slice_alignment::<T>();
-        let allocation_size = self.slice_alloc_size::<T>(instances.len());
-        let mut offset = (*instance_offset).next_multiple_of(alignment);
-        if offset + allocation_size > self.instance_data_capacity {
-            self.grow_instance_data(offset + allocation_size)?;
-            offset = 0;
-        }
-        *instance_offset = offset + allocation_size;
+        let (offset, end) = instance_byte_range::<T>(
+            *instance_offset,
+            instances.len(),
+            self.instance_byte_alignment(),
+        );
+        ensure_instance_capacity(end, self.instance_data_capacity)?;
+        *instance_offset = end;
 
         let first_instance =
             u32::try_from(offset / stride).context("instance index exceeds u32 range")?;
@@ -2971,9 +2942,7 @@ impl WgpuRendererCore {
             "instance data grown from {} to {capacity}",
             self.instance_data_capacity
         );
-        // Bind groups created earlier in the frame keep the previous buffer or
-        // texture alive, so allocations written before the grow remain valid;
-        // only subsequent writes land in the new allocation.
+        // Grow before staging any frame data so every draw uses the same backing allocation.
         let uses_webgl_instance_data = self.uses_webgl_instance_data;
         let resources = self.resources_mut();
         if uses_webgl_instance_data {
@@ -3567,6 +3536,85 @@ mod tests {
     };
     #[cfg(target_os = "linux")]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn frame_instance_capacity_includes_empty_paths_before_vertices() -> Result<()> {
+        let origin = gpui::point(gpui::px(0.), gpui::px(0.));
+        let empty = Path::new(origin).scale(1.);
+        let mut triangle = Path::new(origin);
+        triangle.push_triangle(
+            (
+                origin,
+                gpui::point(gpui::px(1.), gpui::px(0.)),
+                gpui::point(gpui::px(0.), gpui::px(1.)),
+            ),
+            (
+                gpui::point(0., 0.),
+                gpui::point(1., 0.),
+                gpui::point(0., 1.),
+            ),
+        );
+        let mut scene = Scene::default();
+        scene.quads.push(Quad::default());
+        scene
+            .paths
+            .extend([empty.clone(), empty, triangle.scale(1.)]);
+        assert!(
+            matches!(scene.batches().nth(1), Some(PrimitiveBatch::Paths(range)) if range == (0..3))
+        );
+
+        let path = &scene.paths[2];
+        let vertices: Vec<_> = path
+            .vertices
+            .iter()
+            .map(|vertex| PathRasterizationVertex {
+                xy_position: vertex.xy_position,
+                st_position: vertex.st_position,
+                color: path.color,
+                bounds: path.clipped_bounds(),
+            })
+            .collect();
+        let sprites: Vec<_> = scene
+            .paths
+            .iter()
+            .map(|path| PathSprite {
+                bounds: path.clipped_bounds(),
+            })
+            .collect();
+
+        let mut storage = Vec::new();
+        WgpuRendererCore::stage_instances(&mut storage, &scene.quads)?;
+        WgpuRendererCore::stage_instances(&mut storage, &vertices)?;
+        WgpuRendererCore::stage_instances(&mut storage, &sprites)?;
+        let storage_capacity = frame_instance_bytes(&scene, wgpu::COPY_BUFFER_ALIGNMENT);
+        assert_eq!(storage_capacity, storage.len() as u64);
+
+        let webgl_alignment = INSTANCE_TEXTURE_TEXEL_SIZE;
+        let mut webgl_cursor = 0;
+        for (stride, len) in [
+            (
+                std::mem::size_of::<Quad>(),
+                bytemuck::cast_slice::<_, u8>(&scene.quads).len(),
+            ),
+            (
+                std::mem::size_of::<PathRasterizationVertex>(),
+                bytemuck::cast_slice::<_, u8>(&vertices).len(),
+            ),
+            (
+                std::mem::size_of::<PathSprite>(),
+                bytemuck::cast_slice::<_, u8>(&sprites).len(),
+            ),
+        ] {
+            webgl_cursor = (webgl_cursor..)
+                .find(|offset| offset % webgl_alignment == 0 && offset % stride as u64 == 0)
+                .context("aligned WebGL offset")?
+                + (len as u64).next_multiple_of(webgl_alignment);
+        }
+        let webgl_capacity = frame_instance_bytes(&scene, webgl_alignment);
+        assert_eq!(webgl_capacity, webgl_cursor);
+        assert!(ensure_instance_capacity(webgl_cursor, webgl_capacity - 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_swapchain_that_stays_suboptimal_is_rebuilt_once() {
@@ -4212,8 +4260,7 @@ mod tests {
             },
         };
 
-        let bytes = unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(&quad)) };
-        let words: &[u32] = bytemuck::cast_slice(bytes);
+        let words = bytemuck::cast_slice::<_, u32>(std::slice::from_ref(&quad));
         assert_eq!(
             words,
             &[

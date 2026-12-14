@@ -48,6 +48,7 @@ zed-version = "0.2.2"
 zed-rev = "93d745668805029476e6d7fbb19652116fed51de"
 
 [features]
+extra-image-formats = ["image/dds", "image/exr", "image/ff", "image/hdr", "image/qoi", "image/tga"]
 # The imported examples lack their upstream development dependencies.
 imported-examples = []
 # Named CI exclusions for imported test blockers; see ci/UPSTREAM-EXCLUSIONS.md.
@@ -61,6 +62,7 @@ bench-support = [
     "dep:bench_metrics",
 ]
 default = [
+    "extra-image-formats",
     "font-kit",
     "schema",
     "wayland",
@@ -420,6 +422,10 @@ version = "0.9.2"
 path = "../gpui-pre-http-client"
 version = "=0.3.9"
 package = "gpui-pre-http-client"
+
+[dependencies.bytemuck]
+version = "1"
+features = ["derive"]
 
 [dependencies.image]
 version = "0.25.1"

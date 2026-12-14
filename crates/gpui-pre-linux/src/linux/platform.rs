@@ -861,7 +861,10 @@ impl Platform for LinuxPlatform {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11"))))]
-        let _ = (done_tx.send(Ok(None)), options);
+        let _ = (
+            done_tx.send(Err(anyhow::anyhow!("xdg-portal feature is disabled"))),
+            options,
+        );
 
         #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
         let identifier = self.connection.borrow().window_identifier();
@@ -922,7 +925,11 @@ impl Platform for LinuxPlatform {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11"))))]
-        let _ = (done_tx.send(Ok(None)), directory, suggested_name);
+        let _ = (
+            done_tx.send(Err(anyhow::anyhow!("xdg-portal feature is disabled"))),
+            directory,
+            suggested_name,
+        );
 
         #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
         let identifier = self.connection.borrow().window_identifier();
@@ -1367,6 +1374,9 @@ pub(super) fn reveal_path_internal(
             } else {
                 path.parent().unwrap_or(Path::new(""))
             };
+            if directory.as_os_str().is_empty() {
+                return;
+            }
             run_open_commands(
                 directory.as_os_str(),
                 activation_token.as_deref(),

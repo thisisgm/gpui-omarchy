@@ -37,7 +37,8 @@ bench-support = [
     "gpui_wgpu/bench-support",
 ]
 credentials = ["gpui_linux/credentials"]
-default = ["multithreaded"]
+default = ["credentials", "extra-image-formats", "font-kit", "multithreaded", "notifications", "xdg-portal"]
+extra-image-formats = ["gpui/extra-image-formats", "gpui_linux/extra-image-formats", "gpui_wgpu?/extra-image-formats"]
 font-kit = [
     "gpui/font-kit",
     "gpui_linux/font-kit",
@@ -95,6 +96,7 @@ package = "gpui-pre-linux"
 path = "../gpui-pre-wgpu"
 version = "=0.3.9"
 optional = true
+default-features = false
 package = "gpui-pre-wgpu"
 
 

@@ -89,6 +89,8 @@ impl SystemNotificationState {
 
     #[cfg(not(feature = "notifications"))]
     pub(crate) fn show(&self, _app_name: Option<&str>, _notification: SystemNotification) {
+        static LOG_DISABLED: std::sync::Once = std::sync::Once::new();
+        LOG_DISABLED.call_once(|| log::debug!("notifications feature is disabled"));
         let _ = &self.response_sender;
     }
 
