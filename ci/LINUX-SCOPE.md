@@ -5,13 +5,11 @@ Windows or Web backend dependencies. Compatibility feature names remain
 available where their removed backend reference was their only effect.
 The Linux/FreeBSD and optional Linux WGPU dependency tables are unchanged.
 
-All GPUI workspace dependencies use sibling paths. The optional benchmark
-metrics crate is the exact published Apache-2.0 `gpui-pre-bench-metrics`
-0.3.9 source at Zed revision `93d745668805029476e6d7fbb19652116fed51de`.
-It keeps the existing benchmark contexts and platform benchmarks usable
-without resolving a second GPUI source. Its license accompanies the source.
-Tracing diagnostics use the crate's existing `tracing` dependency instead
-of the optional registry `gpui-pre-zlog` dependency.
+All GPUI workspace dependencies use sibling paths. The `zed-industries/gpui`
+v0.3.0 import keeps only the Linux scope crates listed in
+[Upstream](../UPSTREAM.md); the macOS, iOS, Windows, Web and D3D11 crates and
+their references are removed. The benchmark metrics crate is the v0.3.0
+`bench_metrics` workspace crate.
 
 Validate source scope with:
 

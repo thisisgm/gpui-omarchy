@@ -59,6 +59,17 @@ Historical measurements refer to the revisions and conditions described in the e
 
 - Backdrop blur input guards and wrapped text checks | `072ed3c349c46ffa520fb25c60cba13a275e6276`, `f8f35838d18b6ff1d58bd8eb393f7441cf2f12bd`, `ebf87509e3fccd839b000dbe49c223f422230ac2` | No timing claim; rejects non-finite and non-positive device radii and caps finite radii at 256 device pixels before scene ordering and GPU sampling | Evidence: `scene.rs`, `window/mirror_tests.rs`, and `wgpu_renderer.rs` cover radius handling and fractional mask edges; `cosmic_text_system.rs`, `line.rs`, `line_layout.rs`, and `line_wrapper.rs` cover bidi shaping and decorations, row-edge hit testing, and LF line clamping | Fork only; submission unrecorded.
 
+- Linux platform without smol | `3aa19f403156393507e0fbcf103a461b2e433cc9` | No timing claim; the logind listener runs on the GPUI executor and is cancelled on drop, with async-process 2.5 and futures in place of smol | Evidence: the Linux crate manifest and `Cargo.lock` | Adaptation of zed-industries/gpui#297 (bb6cb571ca).
+- Slim optional features | `10ae9c105de6c985805845f0f33266479806972e` (PR #14) | No timing claim; schemars, oo7, notify-rust, ashpd and font-kit sit behind optional features, `filedescriptor::Pipe` becomes `std::io::pipe`, and unused image codecs and wgpu backends are off. Default features keep every service | Evidence: the four platform crate manifests and `Cargo.lock` at that commit | Fork only; submission unrecorded.
+- Reused wgpu draw buffers | `10ae9c105de6c985805845f0f33266479806972e` (PR #14) | No timing range retained; one instance bind group, staging buffer and pass state are reused across frames, sprites sort with zero-alloc scratch, and TabStopMap keeps its capacity | Evidence: allocation and scene batch order regressions in `wgpu_renderer.rs` and `scene.rs` at that commit | Fork only; submission unrecorded.
+- Cached text shaping | `10ae9c105de6c985805845f0f33266479806972e` (PR #14) | No timing range retained; font lookups cache `Option<FontId>` and face metadata, shaping buffers are reused, and safe ASCII runs use a verified uniform-advance shaper | Evidence: shaping regressions in `cosmic_text_system.rs` at that commit | Fork only; submission unrecorded.
+- Predicted frame time | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; `Window::frame_time` returns the predicted target of the next compositor frame | Evidence: presentation tests at that commit | Fork only; submission unrecorded.
+- Wheel event timestamps | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; scroll events keep their compositor sample time through `scroll_event_timestamp_ms` and `on_input_with_timestamp` | Evidence: Wayland scroll tests at that commit | Fork only; submission unrecorded.
+- Input drained before draw | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; queued Wayland input is dispatched before the frame callback draws | Evidence: input ordering tests at that commit | Fork only; submission unrecorded.
+- Idle hover coalescing | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; idle pointer motion is coalesced and wakes a backed-off present | Evidence: queued hover wake test at that commit | Fork only; submission unrecorded.
+- Key repeat cap | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; missed key repeats are skipped and the repeat cadence is kept | Evidence: key repeat tests at that commit | Fork only; submission unrecorded.
+- Deferred resize | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; the last throttled configure is applied once | Evidence: deferred frame dispatch tests at that commit | Fork only; submission unrecorded.
+
 The integration commits `c0fa7f9688b58b49ef9cc784d067b5d7018fcb2d` and
 `ac631dc8b9ef612b875edcc5dd9cfa5870dc77cc` retain both reviewed stacks. The final
 combining delta passed independent review in round 1. All nine phases of the
@@ -91,3 +102,14 @@ benchmark suite have been rerun against the previous pin on the same hardware,
 toolchain, features, and scene. Recheck cold and warm startup, frame CPU time,
 memory, font loading, path texture allocation, and list layout. Preserve raw
 evidence and record ranges, including regressions, before advancing any pin.
+
+## 0.3.0 import
+
+The branch `feature/gpui-030-rebase` imports `zed-industries/gpui` tag `v0.3.0`
+(`531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`) as a new pristine snapshot, as
+described in [Upstream](UPSTREAM.md). The entries above describe the previous
+`gpui-pre` 0.3.9 base. On this branch each entry is pending until its change is
+ported onto the 0.3.0 crates and its SHA here is replaced. Changes that 0.3.0
+already contains (the pinned toolchain, the paged BoundsTree, image input limits,
+the `GPUI_HEADLESS` alias and the leak detection build switch) are dropped rather
+than ported. Lazy path textures are superseded by the 0.3.0 path tile pipeline.
