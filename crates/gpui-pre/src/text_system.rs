@@ -450,7 +450,7 @@ pub struct TextSystem {
     epoch_queue: Arc<Mutex<EpochQueue>>,
     epoch_fonts: Arc<AtomicUsize>,
     platform_text_system: Arc<EpochPlatformTextSystem>,
-    font_ids_by_font: RwLock<FxHashMap<Font, Result<FontId>>>,
+    font_ids_by_font: RwLock<FxHashMap<Font, Option<FontId>>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<LineWrapper>>>,
@@ -728,31 +728,19 @@ impl TextSystem {
         self.missing_glyph_reporter.report(missing_glyphs);
     }
 
-    /// Get the FontId for the configure font family and style.
-    fn font_id(&self, font: &Font) -> Result<FontId> {
-        fn clone_font_id_result(font_id: &Result<FontId>) -> Result<FontId> {
-            match font_id {
-                Ok(font_id) => Ok(*font_id),
-                Err(err) => Err(anyhow!("{err}")),
-            }
-        }
-
+    /// Get the FontId for the configured font family and style.
+    fn font_id(&self, font: &Font) -> Option<FontId> {
         loop {
             let generation = self.text_epoch();
-            let font_id = self
-                .font_ids_by_font
-                .read()
-                .get(font)
-                .map(clone_font_id_result);
-            if let Some(font_id) = font_id {
+            if let Some(&font_id) = self.font_ids_by_font.read().get(font) {
                 return font_id;
             }
-            let font_id = self.platform_text_system.font_id(font);
+            let font_id = self.platform_text_system.font_id(font).ok();
             let mut cache = self.font_ids_by_font.write();
             if generation != self.text_epoch() {
                 continue;
             }
-            cache.insert(font.clone(), clone_font_id_result(&font_id));
+            cache.insert(font.clone(), font_id);
             return font_id;
         }
     }
@@ -767,7 +755,7 @@ impl TextSystem {
         let lock = self.font_ids_by_font.read();
         lock.iter()
             .filter_map(|(font, result)| match result {
-                Ok(font_id) if *font_id == id => Some(font.clone()),
+                Some(font_id) if *font_id == id => Some(font.clone()),
                 _ => None,
             })
             .next()
@@ -780,11 +768,11 @@ impl TextSystem {
     ///
     /// Panics if the font and none of the fallbacks can be resolved.
     pub fn resolve_font(&self, font: &Font) -> FontId {
-        if let Ok(font_id) = self.font_id(font) {
+        if let Some(font_id) = self.font_id(font) {
             return font_id;
         }
         for fallback in &self.fallback_font_stack {
-            if let Ok(font_id) = self.font_id(fallback) {
+            if let Some(font_id) = self.font_id(fallback) {
                 return font_id;
             }
         }
