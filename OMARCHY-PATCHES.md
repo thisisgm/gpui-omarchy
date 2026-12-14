@@ -183,7 +183,7 @@ is built and tested; the earlier three do not build on their own.
 | 32 | Lost GPU device recovery | Ported: frames released after present, lost frames never count as presented | renderer commit |
 | 33 | Direct one-finger Wayland touch | Ported | `e55f33e4` |
 | 34 | Pinned Rust 1.100.0 toolchain | Upstream | none |
-| 35 | Test scheduler lock order | Ported | `52e507e4` |
+| 35 | Test scheduler lock order | Ported; `gpui/test-support` enables `gpui_scheduler/test-support` | `52e507e4`, follow-up commit |
 | 36 | Self-balancing paged BoundsTree | Upstream | none |
 | 37 | Cached views and AccessKit | Ported | `52e507e4` |
 | 38 | Image input limits | Upstream | none |
@@ -203,6 +203,22 @@ is built and tested; the earlier three do not build on their own.
 | 52 | Key repeat cap | Ported | `e55f33e4` |
 | 53 | Pending resize | Ported | `e55f33e4` |
 | 54 | Linux platform without smol | Ported | slim build commit |
+
+Follow-up commit, from running the Flea test suite on the port:
+
+- `Window::drop_image` removes every frame of the image from the atlas at once,
+  as the 0.3.9 fork did, even a frame the last frame painted. 0.3.0 kept such
+  tiles until a later frame left them unpainted, so a hidden picture stayed in
+  GPU memory. Painting the image again uploads it again. Pictures that are only
+  no longer painted keep the 0.3.0 inactive budget.
+- `Window::painted_quads` returns each quad as `paint_quad` received it, at the
+  draw order of its first kept piece, instead of the interior and border strips
+  the 0.3.0 scene draws. The record exists only under `test` and `test-support`
+  and survives cached view replay; rendering is unchanged.
+- `gpui/test-support` enables `gpui_scheduler/test-support` (row 35).
+- `deny.toml` allows `Unicode-3.0`, the license of the `icu_*`, `tinystr`,
+  `yoke` and `zerovec` crates 0.3.0 depends on, in place of exact-version
+  exceptions.
 
 The public items of the 0.3.9 fork were compared by name and signature with this
 port. Apart from the parked blur items (`Styled::backdrop_blur`,

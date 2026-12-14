@@ -21,6 +21,7 @@ default = ["extra-image-formats", "font-kit", "wayland", "x11", "windows-manifes
 extra-image-formats = ["image/dds", "image/exr", "image/ff", "image/hdr", "image/qoi", "image/rayon", "image/tga"]
 test-support = [
     "bench_metrics?/test-support",
+    "gpui_scheduler/test-support",
     "http_client/test-support",
     "wayland",
     "x11",

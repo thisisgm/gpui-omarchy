@@ -1354,26 +1354,14 @@ impl WindowImageAtlasCache {
         );
     }
 
-    fn request_drop(
-        &mut self,
-        data: &RenderImage,
-        sprite_atlas: &dyn PlatformAtlas,
-        rendered_painted: &[RenderImageParams],
-        next_painted: &[RenderImageParams],
-    ) {
+    fn drop_now(&mut self, data: &RenderImage, sprite_atlas: &dyn PlatformAtlas) {
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
                 frame_index,
             };
-            if rendered_painted.contains(&params) || next_painted.contains(&params) {
-                if let Some(tile) = self.resident_tiles.get_mut(&params) {
-                    tile.evict_when_inactive = true;
-                }
-            } else {
-                self.resident_tiles.remove(&params);
-                sprite_atlas.remove(&AtlasKey::from(params));
-            }
+            self.resident_tiles.remove(&params);
+            sprite_atlas.remove(&AtlasKey::from(params));
         }
         self.prune_dead_live_images();
     }
@@ -3759,9 +3747,10 @@ impl Window {
     /// painted output without rasterizing the frame. Quad bounds are in scaled pixels and are
     /// not clipped; each quad carries the content mask it will be clipped to when drawn. Quads
     /// whose bounds don't intersect their content mask are culled at paint time and won't appear.
+    /// Each quad is returned as painted, before the scene's border split, at its first piece's order.
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_quads(&self) -> Vec<Quad> {
-        self.rendered_frame.scene.quads.clone()
+        self.rendered_frame.scene.logical_quads()
     }
 
     /// Returns the underlines in the most recently rendered frame's scene.
@@ -6066,6 +6055,14 @@ impl Window {
     }
 
     fn insert_quad(&mut self, quad: Quad) {
+        #[cfg(any(test, feature = "test-support"))]
+        let start = self.next_frame.scene.len();
+        self.insert_quad_pieces(quad);
+        #[cfg(any(test, feature = "test-support"))]
+        self.next_frame.scene.record_logical_quad(quad, start);
+    }
+
+    fn insert_quad_pieces(&mut self, quad: Quad) {
         let has_background = !quad.background.is_transparent();
         let has_border =
             quad.border_widths != Edges::default() && !quad.border_color.is_transparent();
@@ -6806,14 +6803,11 @@ impl Window {
         });
     }
 
-    /// Removes an image from the sprite atlas.
+    /// Removes every frame of an image from the sprite atlas at once, even one the last
+    /// frame painted; painting the image again uploads it again.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
-        self.image_atlas_cache.request_drop(
-            &data,
-            self.sprite_atlas.as_ref(),
-            &self.rendered_frame.painted_images,
-            &self.next_frame.painted_images,
-        );
+        self.image_atlas_cache
+            .drop_now(&data, self.sprite_atlas.as_ref());
 
         Ok(())
     }
@@ -14342,7 +14336,36 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_app_drop_image_with_none_reaches_current_window_and_respects_cached_paint(
+    fn test_drop_image_evicts_a_painted_image_at_once(cx: &mut TestAppContext) {
+        let image = make_test_render_image(2, 8, 8);
+        let frame_index = Rc::new(Cell::new(0usize));
+
+        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(image.clone()),
+            frame_index: frame_index.clone(),
+            cached_child: None,
+        });
+
+        frame_index.set(1);
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        frame_index.set(0);
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
+
+        cx.update(|window, _| window.drop_image(image.clone()).unwrap());
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 1)));
+
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)));
+    }
+
+    #[gpui::test]
+    fn test_app_drop_image_with_none_reaches_current_window_and_evicts_cached_paint(
         cx: &mut TestAppContext,
     ) {
         let image = make_test_render_image(1, 8, 8);
@@ -14367,12 +14390,12 @@ mod tests {
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         cx.update(|_, cx| cx.drop_image(image.clone(), None));
-        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |_, cx| cx.notify());
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(child_render_count.get(), 1);
-        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |view, cx| {
             view.cached_child = None;
@@ -14617,6 +14640,111 @@ mod tests {
                     .size(px(32.)),
                 )
             })
+        }
+    }
+
+    #[gpui::test]
+    fn test_painted_quads_are_the_quads_painted_before_the_border_split(cx: &mut TestAppContext) {
+        let child_renders = Rc::new(Cell::new(0usize));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let child = cx.new(|_| FramedChild {
+                renders: child_renders.clone(),
+            });
+            FramedQuadsView { child }
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let check = |window: &Window| {
+            let painted = window.painted_quads();
+            assert_eq!(
+                painted.len(),
+                3,
+                "one quad per paint_quad call: {painted:?}"
+            );
+            let framed = painted
+                .iter()
+                .filter(|quad| quad.border_widths.top > ScaledPixels(0.))
+                .count();
+            assert_eq!(framed, 2, "both bordered quads keep their borders");
+            assert!(
+                painted
+                    .windows(2)
+                    .all(|pair| pair[0].order <= pair[1].order),
+                "quads come in drawing order"
+            );
+            assert!(
+                window.rendered_frame.scene.quads.len() > painted.len(),
+                "the scene still draws the split pieces"
+            );
+        };
+        cx.update(|window, _| check(window));
+
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(child_renders.get(), 1, "the child paint was replayed");
+        cx.update(|window, _| check(window));
+    }
+
+    struct FramedQuadsView {
+        child: Entity<FramedChild>,
+    }
+
+    impl Render for FramedQuadsView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size(px(100.))
+                .child(
+                    crate::canvas(
+                        |_, _, _| {},
+                        |bounds, _, window, _| {
+                            let origin = bounds.origin;
+                            window.paint_quad(crate::fill(
+                                Bounds::new(origin, size(px(10.), px(10.))),
+                                hsla(0., 1., 0.5, 1.),
+                            ));
+                            window.paint_quad(crate::quad(
+                                Bounds::new(
+                                    origin + point(px(20.), px(0.)),
+                                    size(px(20.), px(20.)),
+                                ),
+                                Corners::default(),
+                                hsla(0.3, 1., 0.5, 1.),
+                                2.,
+                                hsla(0.6, 1., 0.5, 1.),
+                                crate::BorderStyle::Solid,
+                            ));
+                        },
+                    )
+                    .size(px(50.)),
+                )
+                .child(
+                    self.child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(40.))),
+                )
+        }
+    }
+
+    struct FramedChild {
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for FramedChild {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size(px(40.)).child(
+                crate::canvas(
+                    |_, _, _| {},
+                    |bounds, _, window, _| {
+                        window.paint_quad(crate::outline(
+                            Bounds::new(bounds.origin, size(px(30.), px(30.))),
+                            hsla(0.1, 1., 0.5, 1.),
+                            crate::BorderStyle::Solid,
+                        ));
+                    },
+                )
+                .size(px(40.)),
+            )
         }
     }
 

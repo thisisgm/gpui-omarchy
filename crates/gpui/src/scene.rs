@@ -65,6 +65,22 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    #[cfg(any(test, feature = "test-support"))]
+    logical_quads: LogicalQuads,
+}
+
+/// Each quad as painted, before the window cut it into pieces, for test readers.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct LogicalQuads {
+    /// A painted quad and the paint operations its kept pieces took.
+    quads: Vec<(Quad, Range<usize>)>,
+    /// The draw order and quad index each piece got, by its paint operation.
+    piece_keys: std::collections::HashMap<usize, (DrawOrder, usize)>,
+    /// The paint operation of the primitive being pushed.
+    pushing: usize,
+    /// The paint operations of the next layer part, in its primitive order.
+    part: Vec<usize>,
 }
 
 #[expect(missing_docs)]
@@ -84,6 +100,10 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.logical_quads = LogicalQuads::default();
+        }
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -168,6 +188,10 @@ impl Scene {
         for index in layer.primitives.into_iter().flatten() {
             if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
                 let primitive = primitive.clone();
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    self.logical_quads.pushing = index;
+                }
                 self.push_primitive(primitive, order);
             }
         }
@@ -181,22 +205,40 @@ impl Scene {
     /// what was painted before each view, the view, and what was painted after.
     fn insert_layer_around_native_views(&mut self, layer: Layer) {
         let mut part = Vec::new();
+        #[cfg(any(test, feature = "test-support"))]
+        let mut part_operations = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
             let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
                 continue;
             };
             let primitive = primitive.clone();
             if primitive.kind() == PrimitiveKind::NativeView {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    self.logical_quads.part = std::mem::take(&mut part_operations);
+                }
                 self.insert_layer_part(std::mem::take(&mut part));
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    self.logical_quads.part = vec![index];
+                }
                 self.insert_layer_part(vec![primitive]);
             } else {
+                #[cfg(any(test, feature = "test-support"))]
+                part_operations.push(index);
                 part.push(primitive);
             }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.logical_quads.part = part_operations;
         }
         self.insert_layer_part(part);
     }
 
     fn insert_layer_part(&mut self, primitives: Vec<Primitive>) {
+        #[cfg(any(test, feature = "test-support"))]
+        let mut operations = std::mem::take(&mut self.logical_quads.part).into_iter();
         let Some(first) = primitives.first() else {
             return;
         };
@@ -213,6 +255,10 @@ impl Scene {
             .primitive_bounds
             .insert(bounds, max_kind, max_shared_kind);
         for primitive in primitives {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(index) = operations.next() {
+                self.logical_quads.pushing = index;
+            }
             self.push_primitive(primitive, order);
         }
     }
@@ -245,6 +291,10 @@ impl Scene {
             let order = self
                 .primitive_bounds
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                self.logical_quads.pushing = self.paint_operations.len();
+            }
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
@@ -255,7 +305,13 @@ impl Scene {
     fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
-            Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
+            Primitive::Quad(quad) => {
+                #[cfg(any(test, feature = "test-support"))]
+                self.logical_quads
+                    .piece_keys
+                    .insert(self.logical_quads.pushing, (order, self.quads.len()));
+                self.quads.push(Quad { order, ..quad });
+            }
             Primitive::Path(mut path) => {
                 path.order = order;
                 self.paths.push(path);
@@ -284,6 +340,9 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        // A replayed operation keeps its place relative to the range start.
+        #[cfg(any(test, feature = "test-support"))]
+        self.replay_logical_quads(&range, prev_scene);
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => {
@@ -301,6 +360,52 @@ impl Scene {
                 PaintOperation::EndLayer => self.pop_layer(),
             }
         }
+    }
+
+    /// Records a quad the window painted as the operations from `start` on, if any piece was kept.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn record_logical_quad(&mut self, quad: Quad, start: usize) {
+        let end = self.paint_operations.len();
+        if end > start {
+            self.logical_quads.quads.push((quad, start..end));
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn replay_logical_quads(&mut self, range: &Range<usize>, prev_scene: &Scene) {
+        let offset = self.paint_operations.len();
+        for (quad, operations) in &prev_scene.logical_quads.quads {
+            if range.start <= operations.start && operations.end <= range.end {
+                let start = operations.start - range.start + offset;
+                let end = operations.end - range.start + offset;
+                self.logical_quads.quads.push((*quad, start..end));
+            }
+        }
+    }
+
+    /// Returns each painted quad before it was cut into pieces, placed by its first kept piece.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn logical_quads(&self) -> Vec<Quad> {
+        let mut keyed: Vec<((DrawOrder, usize), Quad)> = self
+            .logical_quads
+            .quads
+            .iter()
+            .filter_map(|(quad, operations)| {
+                let key = operations
+                    .clone()
+                    .filter_map(|index| self.logical_quads.piece_keys.get(&index))
+                    .min()?;
+                Some((
+                    *key,
+                    Quad {
+                        order: key.0,
+                        ..*quad
+                    },
+                ))
+            })
+            .collect();
+        keyed.sort_by_key(|(key, _)| *key);
+        keyed.into_iter().map(|(_, quad)| quad).collect()
     }
 
     pub fn finish(&mut self) {
