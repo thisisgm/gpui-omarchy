@@ -220,6 +220,18 @@ Follow-up commit, from running the Flea test suite on the port:
   `yoke` and `zerovec` crates 0.3.0 depends on, in place of exact-version
   exceptions.
 
+Dependency trims, from the release binary weight audit:
+
+- `is_emoji_presentation` in the SVG renderer reads a sorted range table of
+  Unicode 16.0 `Emoji_Presentation`, the table `regex-syntax` 0.8 matches, so
+  `regex` is a development dependency of `gpui` only. A test walks every `char`
+  and compares the table with the `\p{Emoji_Presentation}` regex.
+- The accessibility debug capture stamps frames in UTC from `SystemTime`
+  (`YYYY-MM-DDTHH:MM:SS.mmmZ`) instead of local time through `jiff`.
+- Multiline truncation takes line break offsets from `unicode-linebreak`, with
+  the Korean word tailoring `wrap_line` already uses, instead of
+  `icu_segmenter`, so truncated and wrapped lines break at the same offsets.
+
 The public items of the 0.3.9 fork were compared by name and signature with this
 port. Apart from the parked blur items (`Styled::backdrop_blur`,
 `Window::paint_backdrop_blur`, `BackdropBlur` and its radius clamp), every item

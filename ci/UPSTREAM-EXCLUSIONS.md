@@ -42,9 +42,11 @@ import brings in through `icu_segmenter`: `icu_collections`, `icu_locale_core`,
 `icu_locale_fallback`, `icu_locale_fallback_data`, `icu_normalizer`,
 `icu_normalizer_data`, `icu_properties`, `icu_properties_data`, `icu_provider`,
 `icu_segmenter`, `icu_segmenter_data`, `tinystr`, `yoke`, `zerovec` and
-`zerovec-derive`. No fork change adds them. `deny.toml` and
-[the license baseline](LICENSE-BASELINE.md) still describe the previous base and
-are reviewed separately.
+`zerovec-derive`. No fork change adds them. Since `gpui` stopped depending on
+`icu_segmenter`, the `icu_locale_fallback`, `icu_locale_fallback_data`,
+`icu_segmenter` and `icu_segmenter_data` crates have left the graph; the rest
+remain through `url`. `deny.toml` allows `Unicode-3.0` globally, as
+[the license baseline](LICENSE-BASELINE.md) records.
 
 ## Removal policy
 

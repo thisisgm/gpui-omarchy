@@ -544,9 +544,9 @@ impl LineWrapper {
     }
 
     /// The byte offsets in `text` at which a line break is allowed.
-    pub(crate) fn break_indices(text: &str) -> impl Iterator<Item = usize> {
-        icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
-            .segment_str(text)
+    pub(crate) fn break_indices(text: &str) -> impl Iterator<Item = usize> + '_ {
+        // The same UAX 14 opportunities wrap_line takes, so truncation and wrapping agree.
+        line_breaks(text).map(|(index, _)| index)
     }
 
     #[inline(always)]
