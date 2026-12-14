@@ -1522,6 +1522,7 @@ impl FrameLoop {
 #[cfg(test)]
 mod deferred_frame_tests {
     use super::*;
+    use crate::linux::wayland::client::dispatch_pointer_motion;
 
     fn frame_test_window(
         cx: &mut gpui::TestAppContext,
@@ -1654,7 +1655,6 @@ mod deferred_frame_tests {
 
         input_dispatched.set(true);
         event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
-        window.scheduled_frame_fired();
         assert_eq!(draws.get(), 1);
         assert_eq!(window.scheduled_frame_at.get(), None);
         assert_eq!(window.frame_loop.get(), FrameLoop::Parked);
@@ -1675,7 +1675,7 @@ mod deferred_frame_tests {
 
         window.frame_callback_fired(None);
         assert_eq!(window.frame_loop.get(), FrameLoop::RetryScheduled);
-        window.schedule_frame_for_demand();
+        dispatch_pointer_motion(&window, None);
 
         assert_eq!(window.frame_loop.get(), FrameLoop::Scheduled);
         assert_eq!(window.state.borrow().present_failures, failures);

@@ -2817,6 +2817,18 @@ fn dispatch_pointer_event(
     dispatch(event);
 }
 
+pub(super) fn dispatch_pointer_motion(
+    window: &WaylandWindowStatePtr,
+    immediate_motion: Option<MouseMoveEvent>,
+) {
+    if let Some(motion) = immediate_motion {
+        window.handle_input(PlatformInput::MouseMove(motion));
+    } else {
+        // Queued hover still wakes parked windows and backed-off presents.
+        window.schedule_frame_for_demand();
+    }
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2972,12 +2984,7 @@ impl WaylandClientStatePtr {
                         };
                     drop(state);
                     touch_events::pointer_motion(self, &window);
-                    if let Some(motion) = immediate {
-                        window.handle_input(PlatformInput::MouseMove(motion));
-                    } else {
-                        // Queued hover still wakes parked windows and backed-off presents.
-                        window.schedule_frame_for_demand();
-                    }
+                    dispatch_pointer_motion(&window, immediate);
                 }
             }
             wl_pointer::Event::Button {
