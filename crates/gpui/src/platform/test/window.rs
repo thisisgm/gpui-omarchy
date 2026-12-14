@@ -1,10 +1,11 @@
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
-    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
+    FrameOutcome, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas, KeyDownEvent,
+    NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PresentedFrames, PromptButton,
+    RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform, TextInputConfiguration,
+    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
 };
 use gpui_util::ResultExt as _;
 #[cfg(any(test, feature = "test-support"))]
@@ -12,7 +13,7 @@ use image::RgbaImage;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     rc::{Rc, Weak},
     sync::{self, Arc},
@@ -58,6 +59,13 @@ pub(crate) struct TestWindowState {
     frame_wake_count: Rc<Cell<usize>>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
+    feedback_frames: Option<PresentedFrames>,
+    frame_terminal_callback: Option<Box<dyn FnMut(FrameTerminal)>>,
+    frame_presented_callback: Option<Box<dyn FnMut()>>,
+    gpu_completion_callback: Option<Rc<RefCell<Box<dyn FnMut(GpuCompletion)>>>>,
+    gpu_completion_enabled: bool,
+    feedback_pending: Vec<u64>,
+    skip_next_present: bool,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
@@ -66,6 +74,12 @@ pub(crate) struct TestWindowState {
     appearance: WindowAppearance,
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
+    external_drag_payloads: Vec<crate::ExternalDragPayload>,
+    keyboard_drag_payloads: Vec<crate::ExternalDragPayload>,
+    cancelled_drags: usize,
+    native_drag_live: bool,
+    cancel_external_drag_handler: Option<Box<dyn FnMut(&TestWindow) -> bool>>,
+    external_drag_ready_handler: Option<Rc<dyn Fn() -> bool>>,
     start_external_drag_result: bool,
 }
 
@@ -158,6 +172,13 @@ impl TestWindow {
             frame_wake_count: Rc::new(Cell::new(0)),
             frame_scheduled: false,
             frame_callback_pending: false,
+            feedback_frames: None,
+            frame_terminal_callback: None,
+            frame_presented_callback: None,
+            gpu_completion_callback: None,
+            gpu_completion_enabled: false,
+            feedback_pending: Vec::new(),
+            skip_next_present: false,
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
@@ -167,6 +188,12 @@ impl TestWindow {
             appearance: WindowAppearance::Light,
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
+            external_drag_payloads: Vec::new(),
+            keyboard_drag_payloads: Vec::new(),
+            cancelled_drags: 0,
+            native_drag_live: false,
+            cancel_external_drag_handler: None,
+            external_drag_ready_handler: None,
             start_external_drag_result: false,
         })))
     }
@@ -175,6 +202,79 @@ impl TestWindow {
         if let Some(callback) = callback {
             callback();
         }
+    }
+
+    /// Opts this test window into exact submit/terminal feedback. Default is unsupported.
+    pub fn enable_frame_feedback(&self) {
+        self.0
+            .lock()
+            .feedback_frames
+            .get_or_insert_with(PresentedFrames::default);
+    }
+
+    /// Skips the next native submission, for failed-present/recovery path tests.
+    pub fn skip_next_present(&self) {
+        self.0.lock().skip_next_present = true;
+    }
+
+    /// Delivers a terminal event for a real successful test-window submission. Unknown, duplicate and unsubmitted IDs have no effect.
+    pub fn simulate_frame_terminal(&self, terminal: FrameTerminal) {
+        let (callback, advanced) = {
+            let mut state = self.0.lock();
+            let Some(index) = state
+                .feedback_pending
+                .iter()
+                .position(|id| *id == terminal.frame_id)
+            else {
+                return;
+            };
+            state.feedback_pending.remove(index);
+            let frames = state.feedback_frames.as_mut().unwrap();
+            let mut advanced = false;
+            if let FrameOutcome::Presented(time) = terminal.outcome {
+                if terminal.frame_id > frames.presented {
+                    frames.presented = terminal.frame_id;
+                    frames.presented_at = time.timestamp;
+                    frames.clock_id = time.clock_id.unwrap_or(1);
+                    advanced = true;
+                }
+            }
+            (state.frame_terminal_callback.take(), advanced)
+        };
+        if let Some(mut callback) = callback {
+            callback(terminal);
+            let mut state = self.0.lock();
+            if state.frame_terminal_callback.is_none() {
+                state.frame_terminal_callback = Some(callback);
+            }
+        }
+        if advanced {
+            let callback = self.0.lock().frame_presented_callback.take();
+            if let Some(mut callback) = callback {
+                callback();
+                let mut state = self.0.lock();
+                if state.frame_presented_callback.is_none() {
+                    state.frame_presented_callback = Some(callback);
+                }
+            }
+        }
+    }
+
+    /// Delivers one GPU completion as a fence watcher would, outside the state lock.
+    pub fn simulate_gpu_completion(&self, completion: GpuCompletion) {
+        let callback = self.0.lock().gpu_completion_callback.clone();
+        if let Some(callback) = callback {
+            callback.borrow_mut()(completion);
+        }
+    }
+
+    /// Reports GPU completion alongside frame feedback, as a backend with a fence watcher does.
+    pub fn enable_gpu_completion(&self) {
+        self.0.lock().gpu_completion_enabled = true;
+    }
+
+    pub fn gpu_completion_hooked(&self) -> bool {
+        self.0.lock().gpu_completion_callback.is_some()
     }
 
     pub fn simulate_scheduled_frame(&self) -> bool {
@@ -390,12 +490,38 @@ impl TestWindow {
         !result.propagate
     }
 
+    /// Immutable payloads handed to the simulated native drag source.
+    pub fn external_drag_payloads(&self) -> Vec<crate::ExternalDragPayload> {
+        self.0.lock().external_drag_payloads.clone()
+    }
+
     pub fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {
         self.0.lock().external_drag_files.clone()
     }
 
+    pub fn cancelled_drags(&self) -> usize {
+        self.0.lock().cancelled_drags
+    }
+
+    pub fn keyboard_drag_payloads(&self) -> Vec<crate::ExternalDragPayload> {
+        self.0.lock().keyboard_drag_payloads.clone()
+    }
+
     pub fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
+    }
+
+    /// Installs platform-specific cancellation delivery for native drag regression tests.
+    pub fn set_cancel_external_drag_handler(
+        &self,
+        handler: impl FnMut(&TestWindow) -> bool + 'static,
+    ) {
+        self.0.lock().cancel_external_drag_handler = Some(Box::new(handler));
+    }
+
+    /// Simulates a platform waiting for an earlier drag's completion dispatch.
+    pub fn set_external_drag_ready_handler(&self, handler: impl Fn() -> bool + 'static) {
+        self.0.lock().external_drag_ready_handler = Some(Rc::new(handler));
     }
 }
 
@@ -709,14 +835,52 @@ impl PlatformWindow for TestWindow {
     }
 
     fn draw(&self, scene: &Scene) {
+        let _ = self.draw_with_feedback(scene);
+    }
+
+    fn draw_with_feedback(&self, scene: &Scene) -> Option<u64> {
+        if std::mem::take(&mut self.0.lock().skip_next_present) {
+            return None;
+        }
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
-            renderer.render_scene(scene, device_size).warn_on_err();
+            renderer.render_scene(scene, device_size).warn_on_err()?;
         }
+        let frames = state.feedback_frames.as_mut()?;
+        frames.committed += 1;
+        let id = frames.committed;
+        state.feedback_pending.push(id);
+        Some(id)
+    }
+
+    fn frame_feedback_supported(&self) -> bool {
+        self.0.lock().feedback_frames.is_some()
+    }
+
+    fn on_frame_terminal(&self, callback: Box<dyn FnMut(FrameTerminal)>) {
+        self.0.lock().frame_terminal_callback = Some(callback);
+    }
+
+    fn gpu_completion_supported(&self) -> bool {
+        let state = self.0.lock();
+        state.feedback_frames.is_some() && state.gpu_completion_enabled
+    }
+
+    fn on_gpu_completion(&self, callback: Option<Box<dyn FnMut(GpuCompletion)>>) {
+        self.0.lock().gpu_completion_callback =
+            callback.map(|callback| Rc::new(RefCell::new(callback)));
+    }
+
+    fn presented_frames(&self) -> Option<PresentedFrames> {
+        self.0.lock().feedback_frames
+    }
+
+    fn on_frame_presented(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().frame_presented_callback = Some(callback);
     }
 
     fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {
@@ -754,17 +918,50 @@ impl PlatformWindow for TestWindow {
     }
 
     fn can_start_external_drag(&self) -> bool {
-        true
+        let handler = self.0.lock().external_drag_ready_handler.clone();
+        handler.is_none_or(|handler| handler())
     }
 
     fn start_external_drag(&self, payload: &crate::ExternalDragPayload) -> bool {
         let mut state = self.0.lock();
+        // Capture the immutable image with its payload, including refused promotion attempts.
+        state.external_drag_payloads.push(payload.clone());
         match payload {
+            crate::ExternalDragPayload::Mime(_) => (),
             crate::ExternalDragPayload::Files(paths) => {
                 state.external_drag_files.extend_from_slice(paths.entries());
             }
         }
-        state.start_external_drag_result
+        let result = state.start_external_drag_result;
+        drop(state);
+        let started = result && self.can_start_external_drag();
+        self.0.lock().native_drag_live |= started;
+        started
+    }
+
+    fn start_keyboard_external_drag(&self, payload: &crate::ExternalDragPayload) -> bool {
+        let mut state = self.0.lock();
+        state.keyboard_drag_payloads.push(payload.clone());
+        let result = state.start_external_drag_result;
+        drop(state);
+        let started = result && self.can_start_external_drag();
+        self.0.lock().native_drag_live |= started;
+        started
+    }
+
+    fn cancel_external_drag(&self) -> bool {
+        let mut state = self.0.lock();
+        state.cancelled_drags += 1;
+        let result = std::mem::take(&mut state.native_drag_live);
+        let handler = state.cancel_external_drag_handler.take();
+        drop(state);
+        if let Some(mut handler) = handler {
+            let result = handler(self);
+            self.0.lock().cancel_external_drag_handler = Some(handler);
+            result
+        } else {
+            result
+        }
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}

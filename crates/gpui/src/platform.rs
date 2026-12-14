@@ -211,6 +211,9 @@ impl ActivityGuard {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[inline]
 pub fn guess_compositor() -> &'static str {
+    if std::env::var_os("GPUI_HEADLESS").is_some() || std::env::var_os("ZED_HEADLESS").is_some() {
+        return "Headless";
+    }
     GraphicalEnvironment::detect().guess_compositor()
 }
 
@@ -631,7 +634,29 @@ pub trait Platform: 'static {
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
 
+    /// Clears CLIPBOARD only while this application is its native owner.
+    fn clear_clipboard_if_owned(&self) -> bool {
+        false
+    }
+
+    /// Observes selection replacement, clear and asynchronous receive errors.
+    fn on_clipboard_change(&self, _callback: Box<dyn FnMut(crate::ClipboardChange)>) {}
+
+    /// Chooses destination transport actions at Enter, before the source sends bytes.
+    fn on_native_drag_offer(
+        &self,
+        _callback: Box<dyn FnMut(crate::NativeDragOffer) -> crate::NativeDragActions>,
+    ) {
+    }
+
+    /// Installs native MIME drop policy. False rejects an unsuitable destination.
+    fn on_native_drop(&self, _callback: Box<dyn FnMut(crate::NativeDropEvent) -> bool>) {}
+
+    /// Observes action negotiation, completion and cancellation for an outbound drag.
+    fn on_native_drag(&self, _callback: Box<dyn FnMut(crate::NativeDragEvent)>) {}
+
     /// Reads the clipboard, resolving once its contents are available.
+    /// Linux synchronous reads return the current cache and start acquisition when uncached.
     ///
     /// Most platforms read synchronously and return a ready task. Platforms
     /// whose clipboard access is inherently asynchronous and permission-gated
@@ -646,6 +671,12 @@ pub trait Platform: 'static {
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn write_to_primary(&self, item: ClipboardItem);
+
+    /// Reads PRIMARY once acquisition completes; synchronous reads return only the current cache.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn read_from_primary_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        Task::ready(Ok(self.read_from_primary()))
+    }
 
     #[cfg(target_os = "macos")]
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem>;
@@ -1093,6 +1124,9 @@ pub struct A11yCallbacks {
     pub deactivation: Box<dyn Fn() + Send + 'static>,
 }
 
+/// Receives an input event and its optional wrapping device timestamp in milliseconds.
+pub type TimestampedInputCallback = dyn FnMut(PlatformInput, Option<u32>) -> DispatchEventResult;
+
 /// The source of a platform frame request's timestamp.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum FrameRequestSource {
@@ -1118,6 +1152,75 @@ pub struct RequestFrameOptions {
     pub signal_at: Option<Instant>,
     /// Distinguishes native callbacks from local scheduling requests.
     pub signal_source: FrameRequestSource,
+}
+
+/// Frames a window committed and the compositor reported presented.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub struct PresentedFrames {
+    /// Frames whose present reached the compositor, numbered from 1 in commit order.
+    pub committed: u64,
+    /// Number of the newest committed frame the compositor reported presented, 0 before the first.
+    pub presented: u64,
+    /// When frame `presented` was first shown, on the presentation clock.
+    pub presented_at: Option<Duration>,
+    /// The `clockid_t` of the presentation clock, meaningful once `presented_at` is set.
+    pub clock_id: u32,
+}
+
+/// A compositor presentation time. Each field is independently unavailable.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct PresentationTime {
+    /// A structurally valid timestamp in the compositor's clock domain.
+    pub timestamp: Option<Duration>,
+    /// The clock ID actually announced by the compositor, never an assumed default. Comparability to a caller's input or application clock requires separate validation.
+    pub clock_id: Option<u32>,
+}
+
+/// The compositor's terminal outcome for one successfully committed frame.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum FrameOutcome {
+    /// The frame was presented, possibly without usable timing information.
+    Presented(PresentationTime),
+    /// The compositor discarded this frame without presenting it.
+    Discarded,
+}
+
+/// One terminal outcome. IDs are nonzero and scoped to the live window.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct FrameTerminal {
+    /// The successful commit ID, in the same namespace as [`PresentedFrames`].
+    pub frame_id: u64,
+    /// What the compositor reported for this exact commit.
+    pub outcome: FrameOutcome,
+}
+
+/// Successful scene submission and per-ID terminal feedback for a window.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum FrameFeedbackEvent {
+    /// The retained scene's draw was successfully committed with feedback association.
+    Submitted {
+        /// The ID retained with that scene, not a later draw or model revision.
+        draw_id: u64,
+        /// The successful commit ID, local to this live window.
+        frame_id: u64,
+    },
+    /// A terminal result, including older commits delivered out of order.
+    Terminal(FrameTerminal),
+}
+
+/// When the GPU finished one committed frame's work, bracketed on a clock the platform names; never a submit or present time.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct GpuCompletion {
+    /// The successful commit ID, in the same namespace as [`FrameTerminal::frame_id`].
+    pub frame_id: u64,
+    /// When the backend returned from submitting and presenting this frame.
+    pub submitted_at: Duration,
+    /// A watcher poll that started after registration missed the fence at this time, or `None` where none did.
+    pub not_before: Option<Duration>,
+    /// The fence was seen signalled at this time, or `None` if completion was never observed.
+    pub completed_at: Option<Duration>,
+    /// The `clockid_t` of every timestamp here.
+    pub clock_id: u32,
 }
 
 /// Preserves the first platform frame request time across coalesced notifications.
@@ -1357,6 +1460,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
+    /// Registers input together with an optional wrapping device timestamp in milliseconds.
+    fn on_input_with_timestamp(&self, mut callback: Box<TimestampedInputCallback>) {
+        self.on_input(Box::new(move |input| callback(input, None)));
+    }
+    /// Returns the current frame's target time when the platform supplies one.
+    fn frame_time(&self) -> Option<Instant> {
+        None
+    }
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     /// Registers the callback invoked when [`Self::visibility`] changes. Only
     /// transitions are reported; the callback runs on the main thread outside
@@ -1415,7 +1526,30 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// Whether this window supports successful-submit receipts and per-ID terminal feedback.
+    fn frame_feedback_supported(&self) -> bool {
+        false
+    }
+    /// Draws exactly once, returning this scene's successful commit ID when associated. Failure, recovery skips and unsupported feedback return `None`.
+    fn draw_with_feedback(&self, scene: &Scene) -> Option<u64> {
+        self.draw(scene);
+        None
+    }
+    /// Registers terminal feedback, outside platform state borrows. Submitted receipts are returned by [`Self::draw_with_feedback`] before terminal callbacks can run.
+    fn on_frame_terminal(&self, _callback: Box<dyn FnMut(FrameTerminal)>) {}
+    /// Whether [`Self::on_gpu_completion`] reports committed frames here; a backend without a fence watcher keeps `false`.
+    fn gpu_completion_supported(&self) -> bool {
+        false
+    }
+    /// Starts (`Some`) or stops (`None`) per-frame GPU completion where [`Self::gpu_completion_supported`] holds.
+    fn on_gpu_completion(&self, _callback: Option<Box<dyn FnMut(GpuCompletion)>>) {}
     fn schedule_frame(&self) {}
+    /// Presentation feedback, or `None` where the platform or compositor reports none.
+    fn presented_frames(&self) -> Option<PresentedFrames> {
+        None
+    }
+    /// Registers the callback invoked when [`Self::presented_frames`] advances.
+    fn on_frame_presented(&self, _callback: Box<dyn FnMut()>) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 
@@ -1473,7 +1607,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn can_start_external_drag(&self) -> bool {
         false
     }
+    // Payloads may carry a validated image; platforms without outgoing drag support still refuse them.
     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
+        false
+    }
+    /// Starts a native drag with no pointer button held, for a keyboard-origin lift; the pointer does not move.
+    fn start_keyboard_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
+        false
+    }
+    /// Cancels this window's live native drag, as the user's Escape; false when it holds none.
+    fn cancel_external_drag(&self) -> bool {
         false
     }
     fn start_window_resize(&self, _edge: ResizeEdge) {}
@@ -1669,6 +1812,18 @@ pub trait PlatformDispatcher: Send + Sync {
 
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
+    /// Returns the namespace shared by this snapshot's font identities.
+    fn text_epoch(&self) -> usize {
+        0
+    }
+    /// Builds an isolated, preloaded locale/font snapshot on the text epoch worker.
+    fn prepare_text_epoch(
+        &self,
+        _config: &crate::TextEpochConfig,
+        _token: &crate::TextEpochToken,
+    ) -> Result<Arc<dyn PlatformTextSystem>> {
+        anyhow::bail!("live text epochs are unsupported by this platform")
+    }
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
     /// Installs a nonblocking sink for unresolved grapheme clusters.
     fn set_missing_glyph_sink(&self, _sink: Option<Arc<dyn MissingGlyphSink>>) {}
@@ -1676,6 +1831,14 @@ pub trait PlatformTextSystem: Send + Sync {
     fn all_font_names(&self) -> Vec<String>;
     /// Get the font ID for a font descriptor.
     fn font_id(&self, descriptor: &Font) -> Result<FontId>;
+    /// Returns the selected face's family for diagnostics and deterministic fallback checks.
+    fn font_family_name(&self, _font_id: FontId) -> Option<SharedString> {
+        None
+    }
+    /// Shares bytes of an already loaded face, without discovering or opening fonts.
+    fn font_data(&self, _font_id: FontId) -> Option<crate::SharedFontData> {
+        None
+    }
     /// Prewarm any system font caches needed to shape text.
     fn prewarm_fonts(&self, _font_ids: &[FontId]) {}
     /// Get metrics for a font.
@@ -1934,6 +2097,15 @@ pub trait PlatformAtlas {
     /// since the last call.
     fn take_glyphs_invalidated(&self) -> bool;
 
+    /// Names the set of glyph tiles this atlas hands out: unique among atlases and replaced each
+    /// time the atlas drops every tile at once or removes a glyph's tile, so a glyph tile kept
+    /// across frames is valid only while the generation it came from is current. Removing an image
+    /// or SVG tile keeps the generation, because that frees only the removed tile's own region.
+    /// `None` means the atlas cannot say, and no tile may be kept.
+    fn generation(&self) -> Option<u64> {
+        None
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
@@ -1973,7 +2145,16 @@ impl AtlasInvalidationFlag {
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
     glyphs_invalidated: AtlasInvalidationFlag,
+    generation: u64,
+    text_epoch: usize,
     pub backend: Backend,
+}
+
+// One counter for every atlas, so no two atlases and no two clears of one atlas share a generation.
+static NEXT_ATLAS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_atlas_generation() -> u64 {
+    NEXT_ATLAS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl<Backend> AtlasState<Backend> {
@@ -1981,6 +2162,8 @@ impl<Backend> AtlasState<Backend> {
         Self {
             tiles_by_key: FxHashMap::default(),
             glyphs_invalidated: AtlasInvalidationFlag::default(),
+            generation: next_atlas_generation(),
+            text_epoch: 0,
             backend,
         }
     }
@@ -1993,8 +2176,14 @@ impl<Backend> AtlasState<Backend> {
         self.tiles_by_key.contains_key(key)
     }
 
+    /// The generation of the tiles this state hands out; see [`PlatformAtlas::generation`].
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
+        self.generation = next_atlas_generation();
         reset_backend(&mut self.backend);
         self.glyphs_invalidated.mark();
     }
@@ -2012,6 +2201,23 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        if let AtlasKey::Glyph(params) = &key {
+            let epoch = params.font_id.text_epoch();
+            anyhow::ensure!(epoch >= self.text_epoch, "stale text epoch atlas insertion");
+            if epoch != self.text_epoch {
+                self.tiles_by_key.retain(|key, tile| {
+                    if matches!(key, AtlasKey::Glyph(_)) {
+                        self.backend.remove(*tile);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.text_epoch = epoch;
+                self.generation = next_atlas_generation();
+                self.glyphs_invalidated.mark();
+            }
+        }
         match self.tiles_by_key.entry(key) {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
@@ -2031,6 +2237,10 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(tile) = self.tiles_by_key.remove(key) {
+            // A glyph run may still hold this tile, and its region can now go to another glyph.
+            if matches!(key, AtlasKey::Glyph(_)) {
+                self.generation = next_atlas_generation();
+            }
             self.backend.remove(tile);
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.glyphs_invalidated.mark();
@@ -2051,6 +2261,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             }
         });
         if removed_glyph {
+            self.generation = next_atlas_generation();
             self.glyphs_invalidated.mark();
         }
     }
@@ -2154,6 +2365,10 @@ impl PlatformAtlas for HeadlessAtlas {
         self.glyphs_invalidated.take()
     }
 
+    fn generation(&self) -> Option<u64> {
+        Some(self.state.lock().generation())
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, key: &AtlasKey) -> bool {
         self.state.lock().contains(key)
@@ -2210,7 +2425,7 @@ pub struct AtlasTile {
     pub bounds: Bounds<DevicePixels>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct AtlasTextureId {
@@ -2221,7 +2436,7 @@ pub struct AtlasTextureId {
     pub kind: AtlasTextureKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(C)]
 #[cfg_attr(
     all(
@@ -2259,6 +2474,7 @@ pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
     handler: Box<dyn InputHandler>,
     focus_id: Option<crate::FocusId>,
+    pub(crate) mirror_scope: Option<usize>,
 }
 
 #[expect(missing_docs)]
@@ -2275,6 +2491,7 @@ impl PlatformInputHandler {
             cx,
             handler,
             focus_id: None,
+            mirror_scope: None,
         }
     }
 
@@ -2299,6 +2516,12 @@ impl PlatformInputHandler {
             })
             .ok()
             .flatten()
+    }
+
+    pub fn set_ime_cursor_visible(&mut self, visible: bool) {
+        self.cx
+            .update(|window, cx| self.handler.set_ime_cursor_visible(visible, window, cx))
+            .ok();
     }
 
     #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -2370,7 +2593,11 @@ impl PlatformInputHandler {
 
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                self.handler
+                    .bounds_for_range(range_utf16, window, cx)
+                    .map(|bounds| window.mirror_bounds_out_for_scope(bounds, self.mirror_scope))
+            })
             .ok()
             .flatten()
     }
@@ -2438,7 +2665,9 @@ impl PlatformInputHandler {
         let marked_range = self.handler.marked_text_range(window, cx);
         let selection = self.handler.selected_text_range(true, window, cx)?;
         Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
-            self.handler.bounds_for_range(range, window, cx)
+            self.handler
+                .bounds_for_range(range, window, cx)
+                .map(|bounds| window.mirror_bounds_out_for_scope(bounds, self.mirror_scope))
         })
     }
 
@@ -2453,13 +2682,16 @@ impl PlatformInputHandler {
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                let point = window.mirror_point_for_scope(point, self.mirror_scope);
+                self.handler.character_index_for_point(point, window, cx)
+            })
             .ok()
             .flatten()
     }
 
     /// See [`InputHandler::set_selected_text_range`].
-    pub fn set_selected_text_range(&mut self, range_utf16: Range<usize>) {
+    pub fn set_selected_text_range(&mut self, range_utf16: UTF16Selection) {
         self.cx
             .update(|window, cx| {
                 self.handler
@@ -2561,6 +2793,9 @@ pub struct UTF16Selection {
 ///
 /// Text offsets and ranges use UTF-16 code units unless stated otherwise.
 pub trait InputHandler: 'static {
+    /// Show or hide the caret during IME preedit; editors may override the default no-op.
+    fn set_ime_cursor_visible(&mut self, _visible: bool, _window: &mut Window, _cx: &mut App) {}
+
     /// Get the range of the user's currently selected text, if any
     /// Corresponds to [selectedRange()](https://developer.apple.com/documentation/appkit/nstextinputclient/1438242-selectedrange)
     ///
@@ -2680,7 +2915,7 @@ pub trait InputHandler: 'static {
     /// range_utf16 is in terms of UTF-16 characters, from 0 to the length of the document
     fn set_selected_text_range(
         &mut self,
-        _range_utf16: Range<usize>,
+        _range_utf16: UTF16Selection,
         _window: &mut Window,
         _cx: &mut App,
     ) {
@@ -2973,6 +3208,12 @@ pub struct WindowParams {
     pub app_id: Option<String>,
 
     pub window_min_size: Option<Size<Pixels>>,
+
+    /// The background applied right after opening, so a renderer can start in its alpha mode.
+    pub window_background: WindowBackgroundAppearance,
+
+    /// The decorations the window will request right after it opens.
+    pub window_decorations: WindowDecorations,
 
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
@@ -3350,11 +3591,23 @@ pub enum ClipboardReadError {
     /// The clipboard contents could not be converted into a
     /// [`ClipboardItem`].
     UnsupportedContent,
+    /// The source exceeded the transfer deadline.
+    TimedOut,
+    /// The payload exceeded the configured byte ceiling.
+    TooLarge,
+    /// The selection changed before the transfer completed.
+    Cancelled,
+    /// A native transport failed.
+    Transport(String),
 }
 
 impl std::fmt::Display for ClipboardReadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::TimedOut => formatter.write_str("clipboard transfer timed out"),
+            Self::TooLarge => formatter.write_str("clipboard transfer exceeded its byte ceiling"),
+            Self::Cancelled => formatter.write_str("clipboard selection changed"),
+            Self::Transport(message) => formatter.write_str(message),
             Self::Unavailable => formatter.write_str("the clipboard is unavailable"),
             Self::Denied(message) => {
                 write!(formatter, "clipboard access was denied: {message}")
@@ -3375,11 +3628,28 @@ pub enum ClipboardEntry {
     String(ClipboardString),
     /// An image entry
     Image(Image),
+    /// MIME representations supplied without decoding application-specific bytes.
+    Mime(crate::MimePayload),
     /// A file entry
     ExternalPaths(crate::ExternalPaths),
 }
 
 impl ClipboardItem {
+    /// Creates a clipboard item from immutable MIME representations.
+    pub fn new_mime(payload: crate::MimePayload) -> Self {
+        Self {
+            entries: vec![ClipboardEntry::Mime(payload)],
+        }
+    }
+
+    /// Returns the first MIME payload, when present.
+    pub fn mime_payload(&self) -> Option<&crate::MimePayload> {
+        self.entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::Mime(payload) => Some(payload),
+            _ => None,
+        })
+    }
+
     /// Create a new ClipboardItem::String with no associated metadata
     pub fn new_string(text: String) -> Self {
         Self {
@@ -3429,6 +3699,9 @@ impl ClipboardItem {
                 if let ClipboardEntry::ExternalPaths(paths) = entry {
                     for path in &paths.0 {
                         use std::fmt::Write as _;
+                        if !answer.is_empty() {
+                            answer.push('\n');
+                        }
                         _ = write!(answer, "{}", path.display());
                     }
                 }
