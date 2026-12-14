@@ -371,6 +371,8 @@ impl AtlasBackend for WgpuAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
+                // Frees the memory once submitted frames finish, even while a cached bind group holds it.
+                texture.texture.destroy();
                 self.dropped_textures = true;
                 self.dropped_texture_count = self.dropped_texture_count.wrapping_add(1);
                 self.storage[id.kind]

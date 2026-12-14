@@ -232,6 +232,23 @@ Dependency trims, from the release binary weight audit:
   the Korean word tailoring `wrap_line` already uses, instead of
   `icu_segmenter`, so truncated and wrapped lines break at the same offsets.
 
+Renderer memory and per-frame work, from the A/B comparison with the 0.3.9 fork:
+
+- The depth prepass for opaque rectangles runs only on Android, iOS and the web,
+  where a transient depth target stays on chip. Elsewhere the frame draws in
+  painter's order without a depth attachment, the opaque quad pipeline or the
+  per-batch viewport, as the 0.3.9 fork did; a `Depth32Float` target cost one
+  frame of memory, about 16 MiB at 2560x1440. Both orders draw the same pixels.
+- Every frame binds one instance bind group over the whole instance buffer and
+  draws at each array's first instance, instead of creating a bind group per
+  primitive kind; empty arrays take no space. Storage buffer instance bytes go
+  up in one write, unchanged uniforms are not written again, path scratch
+  vectors are reused, and draws skip a pipeline or bind group already bound.
+  A headless scrolling list frame on lavapipe went from 159 to 61 allocations.
+- An atlas texture whose last tile is removed is destroyed at once, so its
+  memory returns when submitted frames finish rather than when a cached bind
+  group lets go.
+
 The public items of the 0.3.9 fork were compared by name and signature with this
 port. Apart from the parked blur items (`Styled::backdrop_blur`,
 `Window::paint_backdrop_blur`, `BackdropBlur` and its radius clamp), every item
