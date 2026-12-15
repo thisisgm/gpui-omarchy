@@ -1795,37 +1795,46 @@ impl PlatformWindow for X11Window {
     }
 
     fn draw(&self, scene: &Scene) {
-        let mut inner = self.0.state.borrow_mut();
-        let inner = &mut *inner;
-        inner.presented = true;
-        let Some(renderer) = &mut inner.renderer else {
-            return;
-        };
-
-        if renderer.device_lost() {
-            let raw_window = RawWindow {
-                connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                    &*self.0.xcb,
-                ) as *mut _,
-                screen_id: inner.x_screen_index,
-                window_id: self.0.x_window,
-                visual_id: inner.visual_id,
+        let needs_recovery_frame = {
+            let mut inner = self.0.state.borrow_mut();
+            let inner = &mut *inner;
+            inner.presented = true;
+            let Some(renderer) = &mut inner.renderer else {
+                return;
             };
-            match renderer.recover(&raw_window) {
-                Ok(()) => {}
-                Err(err) => {
-                    log::warn!("GPU recovery failed, will retry on next frame: {err}");
+
+            if renderer.device_lost() {
+                let raw_window = RawWindow {
+                    connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
+                        &*self.0.xcb,
+                    ) as *mut _,
+                    screen_id: inner.x_screen_index,
+                    window_id: self.0.x_window,
+                    visual_id: inner.visual_id,
+                };
+                match renderer.recover(&raw_window) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        log::warn!("GPU recovery failed, will retry on next frame: {err}");
+                    }
+                }
+
+                inner.force_render_after_recovery = true;
+                true
+            } else {
+                renderer.draw(scene);
+
+                if renderer.needs_redraw() {
+                    inner.force_render_after_recovery = true;
+                    true
+                } else {
+                    false
                 }
             }
-
-            inner.force_render_after_recovery = true;
-            return;
-        }
-
-        renderer.draw(scene);
-
-        if renderer.needs_redraw() {
-            inner.force_render_after_recovery = true;
+        };
+        // An Expose draw can run while the refresh timer is parked, so wake it for recovery.
+        if needs_recovery_frame {
+            self.schedule_frame();
         }
     }
 

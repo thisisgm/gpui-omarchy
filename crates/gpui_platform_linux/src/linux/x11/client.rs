@@ -3599,4 +3599,22 @@ mod tests {
         assert!(!demand.requested);
         assert!(!demand.begin_tick(timer));
     }
+
+    #[test]
+    fn out_of_tick_recovery_wakes_a_parked_timer() {
+        let mut demand = RefreshDemand::default();
+        let first = demand.start();
+        assert!(demand.begin_tick(first));
+        assert!(!demand.end_tick(first, false));
+        assert_eq!(demand.timer, None);
+        // Recovery triggered during an Expose draw wakes the parked timer once.
+        let recovery = demand.request().expect("recovery must arm a fresh timer");
+        assert_ne!(recovery, first);
+        assert!(demand.begin_tick(recovery));
+        // The recovery tick presents a frame, so one follow-up tick settles and parks.
+        assert!(demand.end_tick(recovery, true));
+        assert!(demand.begin_tick(recovery));
+        assert!(!demand.end_tick(recovery, false));
+        assert_eq!(demand.timer, None);
+    }
 }
