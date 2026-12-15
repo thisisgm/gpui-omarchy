@@ -194,7 +194,7 @@ is built and tested; the earlier three do not build on their own.
 | 43 | CI entity leak detection | Build switch upstream; CI export kept | `e55f33e4` |
 | 44 | Backdrop blur input guards | PARKED with row 19 | none |
 | 45 | Slim optional features | Linux part ported; optional `schemars` and `std::io::pipe` not ported | slim build commit |
-| 46 | Draw buffer reuse | Partly upstream: per-frame instance buffer, scene sort, dedicated oversized atlas textures and `TabStopMap` capacity. Not ported: one instance bind group for every primitive kind, a reused staging buffer and pass state caching | none |
+| 46 | Draw buffer reuse | Ported on top of upstream per-frame instance buffer, scene sort, dedicated oversized atlas textures and `TabStopMap` capacity: one shared instance bind group across primitive kinds, single per-frame storage upload, unchanged uniform skip, reused path scratch vectors, and pass state caching | `4565cefa`, `270e5e88` |
 | 47 | Text shaping cache | Ported | `dfff369c` |
 | 48 | `Window::frame_time` | Ported | `52e507e4`, `e55f33e4` |
 | 49 | Scroll event timestamps | Ported | `e55f33e4`, `52e507e4` |
@@ -248,6 +248,11 @@ Renderer memory and per-frame work, from the A/B comparison with the 0.3.9 fork:
 - An atlas texture whose last tile is removed is destroyed at once, so its
   memory returns when submitted frames finish rather than when a cached bind
   group lets go.
+- Atlas uploads larger than `DIRECT_UPLOAD_THRESHOLD` (4 MiB, bounded by
+  `max_buffer_size`) are staged through their own mapped buffer via
+  `copy_through_own_buffer` and recorded into the frame's `CommandEncoder` via
+  `WgpuAtlas::before_frame(&mut CommandEncoder)`, avoiding permanent growth of
+  wgpu's shared staging pool.
 
 The public items of the 0.3.9 fork were compared by name and signature with this
 port. Apart from the parked blur items (`Styled::backdrop_blur`,

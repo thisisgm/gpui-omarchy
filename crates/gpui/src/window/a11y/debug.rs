@@ -332,17 +332,30 @@ fn ephemeral_id(mut index: usize) -> String {
 
 // RFC 3339 UTC time with milliseconds; the date uses Howard Hinnant's civil_from_days algorithm.
 fn utc_timestamp(now: SystemTime) -> String {
+    const SECONDS_PER_MINUTE: u64 = 60;
+    const SECONDS_PER_HOUR: u64 = 3_600;
+    const SECONDS_PER_DAY: u64 = 86_400;
+    const DAYS_TO_UNIX_EPOCH: u64 = 719_468;
+    const DAYS_PER_ERA: u64 = 146_097;
+    const DAYS_PER_4_YEARS: u64 = 1_460;
+    const DAYS_PER_100_YEARS: u64 = 36_524;
+    const DAYS_PER_YEAR: u64 = 365;
+    const YEARS_PER_ERA: u64 = 400;
+
     let since_epoch = now
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = since_epoch.as_secs();
-    let seconds_of_day = secs % 86_400;
-    let z = secs / 86_400 + 719_468;
-    let era = z / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let seconds_of_day = secs % SECONDS_PER_DAY;
+    let z = secs / SECONDS_PER_DAY + DAYS_TO_UNIX_EPOCH;
+    let era = z / DAYS_PER_ERA;
+    let day_of_era = z - era * DAYS_PER_ERA;
+    let year_of_era = (day_of_era - day_of_era / DAYS_PER_4_YEARS
+        + day_of_era / DAYS_PER_100_YEARS
+        - day_of_era / (DAYS_PER_ERA - 1))
+        / DAYS_PER_YEAR;
+    let day_of_year =
+        day_of_era - (DAYS_PER_YEAR * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_index = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month_index + 2) / 5 + 1;
     let month = if month_index < 10 {
@@ -350,12 +363,12 @@ fn utc_timestamp(now: SystemTime) -> String {
     } else {
         month_index - 9
     };
-    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    let year = era * YEARS_PER_ERA + year_of_era + u64::from(month <= 2);
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        seconds_of_day / 3_600,
-        seconds_of_day / 60 % 60,
-        seconds_of_day % 60,
+        seconds_of_day / SECONDS_PER_HOUR,
+        seconds_of_day / SECONDS_PER_MINUTE % SECONDS_PER_MINUTE,
+        seconds_of_day % SECONDS_PER_MINUTE,
         since_epoch.subsec_millis()
     )
 }

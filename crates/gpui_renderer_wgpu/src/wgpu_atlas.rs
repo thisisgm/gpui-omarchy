@@ -22,12 +22,7 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 
-/// An upload above this size is staged in its own buffer instead of through
-/// `write_texture`. wgpu stages writes in a shared pool whose blocks grow with
-/// demand, and gpu-allocator never frees a pool's last block, so one large
-/// upload would leave a larger staging block resident for the device's life.
-/// A buffer larger than the smallest host block (4 MiB under
-/// `MemoryHints::MemoryUsage`) gets its own memory, freed once the copy is done.
+/// Uploads over 4 MiB use a one-shot mapped buffer so wgpu's staging pool never pins an oversized last block.
 const DIRECT_UPLOAD_THRESHOLD: u64 = 4 * 1024 * 1024;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
@@ -126,8 +121,7 @@ impl WgpuAtlas {
         )
     }
 
-    /// Flushes pending uploads; a large one is copied in `encoder`, which must be
-    /// submitted before anything drawn with the atlas.
+    /// Flushes pending uploads; copies above the direct threshold record into `encoder` before the frame draws.
     pub fn before_frame(&self, encoder: &mut wgpu::CommandEncoder) {
         self.state.lock().backend.flush_uploads(encoder);
     }
@@ -584,10 +578,7 @@ impl WgpuAtlasTextures {
         }
     }
 
-    /// Copies an upload above [`DIRECT_UPLOAD_THRESHOLD`] into `destination` from a
-    /// mapped buffer of its own, with each row padded to the copy alignment.
-    /// Returns false, recording nothing, for a smaller upload or a failed map.
-    /// Large uploads are rare, so this stays out of the per-frame draw path.
+    /// Stages uploads above `DIRECT_UPLOAD_THRESHOLD` (up to `max_buffer_size`) into `encoder`, returning false to fall back.
     #[cold]
     #[inline(never)]
     fn copy_through_own_buffer(
@@ -601,7 +592,7 @@ impl WgpuAtlasTextures {
         let padded_bytes_per_row =
             bytes_per_row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let size = u64::from(padded_bytes_per_row) * u64::from(extent.height);
-        if size <= DIRECT_UPLOAD_THRESHOLD {
+        if size <= DIRECT_UPLOAD_THRESHOLD || size > device.limits().max_buffer_size {
             return false;
         }
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -614,7 +605,11 @@ impl WgpuAtlasTextures {
             let Ok(mut mapped) = buffer.get_mapped_range_mut(..) else {
                 return false;
             };
-            for (row, source) in data.chunks_exact(bytes_per_row as usize).enumerate() {
+            for (row, source) in data
+                .chunks_exact(bytes_per_row as usize)
+                .take(extent.height as usize)
+                .enumerate()
+            {
                 let start = row * padded_bytes_per_row as usize;
                 mapped
                     .slice(start..start + source.len())

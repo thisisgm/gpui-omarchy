@@ -156,10 +156,7 @@ struct WgpuPipelines {
 /// One frame allocation of instance data, ready to bind.
 struct InstanceBinding {
     bind_group: wgpu::BindGroup,
-    /// Index of the allocation's first instance within the bound data. The
-    /// shared bind group exposes the whole instance buffer or texture, so the
-    /// shader indexes it absolutely and draws offset their instance (or
-    /// vertex) ranges by this value. Path tiles bound at an offset use zero.
+    /// First instance index in the shared whole-buffer binding (zero for offset-bound path tiles).
     first_instance: u32,
 }
 
@@ -2155,11 +2152,7 @@ impl WgpuRendererCore {
         }
     }
 
-    /// The alignment of an allocation of `byte_len` bytes of `stride`-sized
-    /// records, and the bytes it takes up from that aligned offset. An
-    /// allocation read through the shared binding starts on a whole instance,
-    /// so the shader can index it absolutely; one bound at its own offset
-    /// (`offset_bound`) starts on the device's binding offset alignment.
+    /// Returns `(alignment, size)` for `byte_len` bytes of `stride`-sized records (whole-instance or offset-bound alignment).
     fn instance_allocation_layout(
         &self,
         stride: u64,
@@ -2485,9 +2478,7 @@ impl WgpuRendererCore {
             "instance data grown from {} to {capacity}",
             self.instance_data_capacity
         );
-        // Bind groups created earlier in the frame keep the previous buffer or
-        // texture alive, so allocations written before the grow remain valid
-        // once their staged bytes are uploaded; later writes land in the new one.
+        // Earlier bind groups keep the previous storage alive, so flush staged bytes before swapping to the grown one.
         self.flush_instance_staging();
         let uses_texture_instance_data = self.uses_texture_instance_data;
         let resources = self.resources_mut();
