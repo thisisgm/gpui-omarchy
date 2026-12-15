@@ -8,8 +8,8 @@ backgrounds and keep the text color's alpha at 1.0. Set
 `WindowOptions::app_id` before opening each toplevel so Hyprland can match the
 Wayland application ID as its window class. Include secondary windows such as
 pickers and dialogs when they have separate IDs.
-[Window options](../crates/gpui-pre/src/platform.rs)
-[Wayland window setup](../crates/gpui-pre-linux/src/linux/wayland/window.rs)
+[Window options](../crates/gpui/src/platform.rs)
+[Wayland window setup](../crates/gpui_platform_linux/src/linux/wayland/window.rs)
 
 Set the matched windows' effective compositor opacity to 1.0, including when
 inactive. In Hyprland, place the app-specific rule after any broader Glassy
@@ -33,7 +33,7 @@ Choose `WindowBackgroundAppearance::Blurred` to use pixel alpha and request
 desktop blur where Wayland exposes the KDE blur manager. The fork creates and
 commits the blur object if that protocol is available. On Hyprland, desktop
 blur can come from the compositor's own configuration for a transparent
-window. [Wayland blur setup](../crates/gpui-pre-linux/src/linux/wayland/window.rs)
+window. [Wayland blur setup](../crates/gpui_platform_linux/src/linux/wayland/window.rs)
 
 ## Surface alpha and opaque regions
 
@@ -46,8 +46,8 @@ composition for the opaque configuration. It tries `Inherit` next, then the
 first mode the surface reports. Starting with the alpha mode that the initial
 window settings require avoids rebuilding pipelines when those settings are
 applied. A later change in the selected mode can reconfigure the surface.
-[Wayland window setup](../crates/gpui-pre-linux/src/linux/wayland/window.rs)
-[WGPU renderer](../crates/gpui-pre-wgpu/src/wgpu_renderer.rs)
+[Wayland window setup](../crates/gpui_platform_linux/src/linux/wayland/window.rs)
+[WGPU renderer](../crates/gpui_renderer_wgpu/src/wgpu_renderer.rs)
 
 Only an `Opaque` window with server decorations advertises a full opaque
 region. Client decorations can have translucent corners, so a client-decorated
@@ -55,20 +55,14 @@ window clears the hint, as do `Transparent` and `Blurred` windows. When the
 size or scale changes, the backend refreshes the hint using the current
 surface's logical size, including while fullscreen. A duplicate size and scale
 skips the update. Changes to decorations or background appearance also refresh
-the hint. [Wayland window updates](../crates/gpui-pre-linux/src/linux/wayland/window.rs)
-[Opaque region implementation](../crates/gpui-pre-linux/src/linux/wayland/opaque_region.rs)
+the hint. [Wayland window updates](../crates/gpui_platform_linux/src/linux/wayland/window.rs)
+[Opaque region implementation](../crates/gpui_platform_linux/src/linux/wayland/opaque_region.rs)
 
 ## Blur within a GPUI window
 
-`Styled::backdrop_blur` blurs GPUI pixels already painted in the same frame.
-WGPU copies the relevant part of the frame, downsamples it, applies horizontal
-and vertical Gaussian passes, and composites the result within the element's
-bounds, rounded corners, and content mask. The blur follows the element's
-opacity. The element's fill and content paint afterward and stay sharp. The
-effect is skipped if the render target lacks `COPY_SRC` support. Use
-compositor blur for desktop pixels visible through the window.
-[Style paint order](../crates/gpui-pre/src/style.rs)
-[WGPU backdrop blur](../crates/gpui-pre-wgpu/src/wgpu_renderer.rs)
+`Styled::backdrop_blur` is parked in the 0.3.0 port; see the
+[patch ledger](../OMARCHY-PATCHES.md). Use compositor blur for desktop pixels
+visible through the window.
 
 ## Contrast on translucent grounds
 

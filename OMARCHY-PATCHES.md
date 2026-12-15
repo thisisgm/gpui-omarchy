@@ -59,6 +59,17 @@ Historical measurements refer to the revisions and conditions described in the e
 
 - Backdrop blur input guards and wrapped text checks | `072ed3c349c46ffa520fb25c60cba13a275e6276`, `f8f35838d18b6ff1d58bd8eb393f7441cf2f12bd`, `ebf87509e3fccd839b000dbe49c223f422230ac2` | No timing claim; rejects non-finite and non-positive device radii and caps finite radii at 256 device pixels before scene ordering and GPU sampling | Evidence: `scene.rs`, `window/mirror_tests.rs`, and `wgpu_renderer.rs` cover radius handling and fractional mask edges; `cosmic_text_system.rs`, `line.rs`, `line_layout.rs`, and `line_wrapper.rs` cover bidi shaping and decorations, row-edge hit testing, and LF line clamping | Fork only; submission unrecorded.
 
+- Linux platform without smol | `3aa19f403156393507e0fbcf103a461b2e433cc9` | No timing claim; the logind listener runs on the GPUI executor and is cancelled on drop, with async-process 2.5 and futures in place of smol | Evidence: the Linux crate manifest and `Cargo.lock` | Adaptation of zed-industries/gpui#297 (bb6cb571ca).
+- Slim optional features | `10ae9c105de6c985805845f0f33266479806972e` (PR #14) | No timing claim; schemars, oo7, notify-rust, ashpd and font-kit sit behind optional features, `filedescriptor::Pipe` becomes `std::io::pipe`, and unused image codecs and wgpu backends are off. Default features keep every service | Evidence: the four platform crate manifests and `Cargo.lock` at that commit | Fork only; submission unrecorded.
+- Reused wgpu draw buffers | `10ae9c105de6c985805845f0f33266479806972e` (PR #14) | No timing range retained; one instance bind group, staging buffer and pass state are reused across frames, sprites sort with zero-alloc scratch, and TabStopMap keeps its capacity | Evidence: allocation and scene batch order regressions in `wgpu_renderer.rs` and `scene.rs` at that commit | Fork only; submission unrecorded.
+- Cached text shaping | `10ae9c105de6c985805845f0f33266479806972e` (PR #14) | No timing range retained; font lookups cache `Option<FontId>` and face metadata, shaping buffers are reused, and safe ASCII runs use a verified uniform-advance shaper | Evidence: shaping regressions in `cosmic_text_system.rs` at that commit | Fork only; submission unrecorded.
+- Predicted frame time | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; `Window::frame_time` returns the predicted target of the next compositor frame | Evidence: presentation tests at that commit | Fork only; submission unrecorded.
+- Wheel event timestamps | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; scroll events keep their compositor sample time through `scroll_event_timestamp_ms` and `on_input_with_timestamp` | Evidence: Wayland scroll tests at that commit | Fork only; submission unrecorded.
+- Input drained before draw | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; queued Wayland input is dispatched before the frame callback draws | Evidence: input ordering tests at that commit | Fork only; submission unrecorded.
+- Idle hover coalescing | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; idle pointer motion is coalesced and wakes a backed-off present | Evidence: queued hover wake test at that commit | Fork only; submission unrecorded.
+- Key repeat cap | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; missed key repeats are skipped and the repeat cadence is kept | Evidence: key repeat tests at that commit | Fork only; submission unrecorded.
+- Deferred resize | `3c04ff12671fab4a13feaf322cf2ebe073e658fd` (PR #15) | No timing claim; the last throttled configure is applied once | Evidence: deferred frame dispatch tests at that commit | Fork only; submission unrecorded.
+
 The integration commits `c0fa7f9688b58b49ef9cc784d067b5d7018fcb2d` and
 `ac631dc8b9ef612b875edcc5dd9cfa5870dc77cc` retain both reviewed stacks. The final
 combining delta passed independent review in round 1. All nine phases of the
@@ -91,3 +102,162 @@ benchmark suite have been rerun against the previous pin on the same hardware,
 toolchain, features, and scene. Recheck cold and warm startup, frame CPU time,
 memory, font loading, path texture allocation, and list layout. Preserve raw
 evidence and record ranges, including regressions, before advancing any pin.
+
+## 0.3.0 import
+
+The branch `feature/gpui-030-rebase` imports `zed-industries/gpui` tag `v0.3.0`
+(`531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`) as a new pristine snapshot, as
+described in [Upstream](UPSTREAM.md). The entries above describe the previous
+`gpui-pre` 0.3.9 base. On this branch each entry is pending until its change is
+ported onto the 0.3.0 crates and its SHA here is replaced. Changes that 0.3.0
+already contains (the pinned toolchain, the paged BoundsTree, image input limits,
+the `GPUI_HEADLESS` alias and the leak detection build switch) are dropped rather
+than ported. Lazy path textures are superseded by the 0.3.0 path tile pipeline.
+
+Ported on this branch in the slim build commit that follows the import:
+
+- Slim optional features, Linux part: `oo7`, `notify-rust` and `ashpd` sit behind
+  the `credentials`, `notifications` and `xdg-portal` features of
+  `gpui_platform_linux` and `gpui_platform`; `font-kit` is a feature of both;
+  DDS, OpenEXR, farbfeld, HDR, QOI, TGA and rayon sit behind `gpui`'s
+  `extra-image-formats`; the Linux wgpu build drops the `metal` and `webgpu`
+  features. Default features keep every service. With
+  `default-features = false` and `wayland`, `x11`, `font-kit`, `multithreaded`
+  on `gpui_platform`, the tree has no `zbus` 6, `ashpd`, `oo7` or `notify-rust`.
+  Without `xdg-portal`, file pickers return an error, idle sleep prevention is
+  unavailable, sleep, wake and power profile events are not reported, and URIs
+  open through the desktop launchers only.
+- Linux platform without smol: `async-process` runs the launchers and the GPUI
+  background executor runs the logind listener; `smol` remains a development
+  dependency of the power profile test.
+- Intra-fork path dependencies: superseded, since every 0.3.0 workspace
+  dependency already names a sibling path with an exact version.
+
+Not yet ported from the slim features entry: optional `schemars`, and
+`std::io::pipe` in place of `filedescriptor`.
+
+## 0.3.0 port status
+
+The rows follow the numbering of the rebase plan's porting matrix. Commits:
+`e55f33e43a262dca3d999b1b2458286c8fb96301` (input, clipboard and drag),
+`dfff369ca1b5a281d0a6d1a691cb5b62a376a861` (text),
+`52e507e4f8bf0d0da943dfadea966fc184eef9b6` (frame feedback and timing), and the
+renderer, mirroring and glyph run commit that adds this section. The split
+groups files by row. A row whose Wayland or X11 code shares a file with the
+input rows has that code in the input commit. Only the last commit of the four
+is built and tested; the earlier three do not build on their own.
+
+| Row | Entry | Status | Commits |
+| --- | --- | --- | --- |
+| 1 | Vulkan first with OpenGL fallback | Ported | `e55f33e4` (instance prewarm), renderer commit |
+| 2 | Lazy path textures | Superseded by the 0.3.0 path tile pipeline | none |
+| 3 | On-demand fontconfig fonts | Ported | `dfff369c` |
+| 4 | Fixed uniform-list item size | Ported | `52e507e4` |
+| 5 | Intra-fork path dependencies | Superseded by 0.3.0 sibling paths | slim build commit |
+| 6 | Glyph runs keep atlas tiles | Ported; a run clears the window glyph cache when the atlas reports removed glyph tiles | renderer commit |
+| 7 | MIME-aware clipboard and Wayland drag | Ported | `e55f33e4` |
+| 8 | Keypad identity on Linux keystrokes | Ported | `e55f33e4` |
+| 9 | Presented-frame feedback on Wayland | Ported | `52e507e4`, `e55f33e4` |
+| 10 | Text-input-v3 IME on Wayland | Ported onto the 0.3.0 IME | `e55f33e4` |
+| 11 | Wayland scroll stroke phases | Ported; scroll events carry `ScrollSource` | `e55f33e4` |
+| 12 | Linux IME, drag, scroll and SVG hardening | Ported | `e55f33e4`, `dfff369c` |
+| 13 | Untrusted SVG parsing and raster bounds | Ported | `dfff369c` |
+| 14 | Resized Wayland opaque regions | Ported | `e55f33e4` |
+| 15 | Typed per-frame presentation feedback | Ported | `52e507e4`, `e55f33e4` |
+| 16 | Main-loop ownership and test teardown | Ported | `52e507e4` |
+| 17 | Keyboard input before a keymap | Ported | `e55f33e4` |
+| 18 | Unicode line breaking and wrapped bidi | Ported; the fork's UAX 14 wrapping replaces the 0.3.0 wrap pass, and wrap boundaries name logical glyphs | `dfff369c` |
+| 19 | Backdrop blur in paint order | PARKED: no consumer call site; the 0.3.0 opaque quad prepass needs a split pass design | none |
+| 20 | Per-frame GPU completion feedback | Ported | renderer commit, `52e507e4` |
+| 21 | Keyboard drags and native drag images | Ported | `e55f33e4` |
+| 22 | Live locale text epochs | Ported | `dfff369c` |
+| 23 | Active XKB layouts and shortcut samples | Ported | `e55f33e4` |
+| 24 | Right-to-left window painting and input | Ported; paths mirror before tile binning | renderer commit, `52e507e4` |
+| 25 | Hanging spaces in shaped wrapped rows | Ported | `dfff369c` |
+| 26 | Faster first window | Ported: Vulkan prewarm, initial alpha mode, displays named on every surface, pipelines built on up to four threads with `malloc_trim` | `e55f33e4`, renderer commit |
+| 27 | Platform drag at the drag threshold | Ported | `e55f33e4` |
+| 28 | Subpixel text pipeline built on first use | Ported; kept across alpha mode changes, dropped on a format change | renderer commit |
+| 29 | Hanging spaces in estimated wrapping | Ported | `dfff369c` |
+| 30 | SVG parsed with supplied font faces | Ported | `dfff369c` |
+| 31 | Failed presents back off | Ported | `e55f33e4`, `52e507e4` |
+| 32 | Lost GPU device recovery | Ported: frames released after present, lost frames never count as presented | renderer commit |
+| 33 | Direct one-finger Wayland touch | Ported | `e55f33e4` |
+| 34 | Pinned Rust 1.100.0 toolchain | Upstream | none |
+| 35 | Test scheduler lock order | Ported; `gpui/test-support` enables `gpui_scheduler/test-support` | `52e507e4`, follow-up commit |
+| 36 | Self-balancing paged BoundsTree | Upstream | none |
+| 37 | Cached views and AccessKit | Ported | `52e507e4` |
+| 38 | Image input limits | Upstream | none |
+| 39 | Compositor-assigned layer-shell size | Ported with its tests | `e55f33e4` |
+| 40 | Linux headless environment | Upstream for startup; `guess_compositor` reports `Headless` for both aliases again | `52e507e4` |
+| 41 | Linux async runtime dependencies | Ported | slim build commit |
+| 42 | Wayland IME preedit | Ported onto the 0.3.0 UTF-16 conversion | `e55f33e4` |
+| 43 | CI entity leak detection | Build switch upstream; CI export kept | `e55f33e4` |
+| 44 | Backdrop blur input guards | PARKED with row 19 | none |
+| 45 | Slim optional features | Linux part ported; optional `schemars` and `std::io::pipe` not ported | slim build commit |
+| 46 | Draw buffer reuse | Ported on top of upstream per-frame instance buffer, scene sort, dedicated oversized atlas textures and `TabStopMap` capacity: one shared instance bind group across primitive kinds, reused instance staging buffer with single per-frame storage upload, unchanged uniform skip, reused path scratch vectors, and pass state caching | `4565cefa`, `270e5e88` |
+| 47 | Text shaping cache | Ported | `dfff369c` |
+| 48 | `Window::frame_time` | Ported | `52e507e4`, `e55f33e4` |
+| 49 | Scroll event timestamps | Ported | `e55f33e4`, `52e507e4` |
+| 50 | Input drained before draw | Ported | `e55f33e4` |
+| 51 | Idle hover motion coalescing | Ported | `e55f33e4` |
+| 52 | Key repeat cap | Ported | `e55f33e4` |
+| 53 | Pending resize | Ported | `e55f33e4` |
+| 54 | Linux platform without smol | Ported | slim build commit |
+
+Follow-up commit, from running the Flea test suite on the port:
+
+- `Window::drop_image` removes every frame of the image from the atlas at once,
+  as the 0.3.9 fork did, even a frame the last frame painted. 0.3.0 kept such
+  tiles until a later frame left them unpainted, so a hidden picture stayed in
+  GPU memory. Painting the image again uploads it again. Pictures that are only
+  no longer painted keep the 0.3.0 inactive budget.
+- `Window::painted_quads` returns each quad as `paint_quad` received it, at the
+  draw order of its first kept piece, instead of the interior and border strips
+  the 0.3.0 scene draws. The record exists only under `test` and `test-support`
+  and survives cached view replay; rendering is unchanged.
+- `gpui/test-support` enables `gpui_scheduler/test-support` (row 35).
+- `deny.toml` allows `Unicode-3.0`, the license of the `icu_*`, `tinystr`,
+  `yoke` and `zerovec` crates 0.3.0 depends on, in place of exact-version
+  exceptions.
+
+Dependency trims, from the release binary weight audit:
+
+- `is_emoji_presentation` in the SVG renderer reads a sorted range table of
+  Unicode 16.0 `Emoji_Presentation`, the table `regex-syntax` 0.8 matches, so
+  `regex` is a development dependency of `gpui` only. A test walks every `char`
+  and compares the table with the `\p{Emoji_Presentation}` regex.
+- The accessibility debug capture stamps frames in UTC from `SystemTime`
+  (`YYYY-MM-DDTHH:MM:SS.mmmZ`) instead of local time through `jiff`.
+- Multiline truncation takes line break offsets from `unicode-linebreak`, with
+  the Korean word tailoring `wrap_line` already uses, instead of
+  `icu_segmenter`, so truncated and wrapped lines break at the same offsets.
+
+Renderer memory and per-frame work, from the A/B comparison with the 0.3.9 fork:
+
+- The depth prepass for opaque rectangles runs only on Android, iOS and the web,
+  where a transient depth target stays on chip. Elsewhere the frame draws in
+  painter's order without a depth attachment, the opaque quad pipeline or the
+  per-batch viewport, as the 0.3.9 fork did; a `Depth32Float` target cost one
+  frame of memory, about 16 MiB at 2560x1440. Both orders draw the same pixels.
+- Every frame binds one instance bind group over the whole instance buffer and
+  draws at each array's first instance, instead of creating a bind group per
+  primitive kind; empty arrays take no space. Storage buffer instance bytes go
+  up in one write, unchanged uniforms are not written again, path scratch
+  vectors are reused, and draws skip a pipeline or bind group already bound.
+  A headless scrolling list frame on lavapipe went from 159 to 61 allocations.
+- An atlas texture whose last tile is removed is destroyed at once, so its
+  memory returns when submitted frames finish rather than when a cached bind
+  group lets go.
+- Atlas uploads larger than `DIRECT_UPLOAD_THRESHOLD` (4 MiB, bounded by
+  `max_buffer_size`) are staged through their own mapped buffer via
+  `copy_through_own_buffer` and recorded into the frame's `CommandEncoder` via
+  `WgpuAtlas::before_frame(&mut CommandEncoder)`, avoiding permanent growth of
+  wgpu's shared staging pool; uploads above `max_buffer_size` or whose mapping
+  fails fall back to `queue.write_texture`.
+
+The public items of the 0.3.9 fork were compared by name and signature with this
+port. Apart from the parked blur items (`Styled::backdrop_blur`,
+`Window::paint_backdrop_blur`, `BackdropBlur` and its radius clamp), every item
+the fork added is present with the same signature. Upstream 0.3.0 signature
+changes the fork did not make, such as `Keystroke::parse(&'static str)`, the
+async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has them.
