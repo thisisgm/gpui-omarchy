@@ -8,7 +8,12 @@ use crate::{
     canvas, point, px, size,
 };
 use anyhow::Result;
-use std::{borrow::Cow, cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 // Raster bounds that differ by glyph, subpixel variant, scale, dilation and emoji, so a stale tile
 // or offset shows.
@@ -198,6 +203,65 @@ fn gray(l: f32) -> Hsla {
         l,
         a: 1.,
     }
+}
+
+struct CachedGlyph(Rc<Cell<usize>>);
+
+impl crate::Render for CachedGlyph {
+    fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+        self.0.set(self.0.get() + 1);
+        canvas(
+            |_, _, _| (),
+            |bounds, (), window, _| {
+                window
+                    .paint_glyph(
+                        bounds.origin + point(px(5.), px(20.)),
+                        FontId(2),
+                        GlyphId(21),
+                        px(14.),
+                        gray(0.2),
+                    )
+                    .unwrap();
+            },
+        )
+        .size_full()
+    }
+}
+
+struct CachedGlyphRoot(crate::Entity<CachedGlyph>);
+
+impl crate::Render for CachedGlyphRoot {
+    fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+        self.0.clone().cached(crate::StyleRefinement::default().size(px(64.)))
+    }
+}
+
+#[test]
+fn evicting_a_glyph_repaints_cached_views() {
+    use crate::AppContext as _;
+
+    let mut app =
+        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));
+    let renders = Rc::new(Cell::new(0));
+    let (_, cx) = app.add_window_view(|_, cx| {
+        CachedGlyphRoot(cx.new(|_| CachedGlyph(renders.clone())))
+    });
+
+    cx.update(|window, cx| {
+        let tile = |window: &Window| window.rendered_frame.scene.monochrome_sprites[0].tile;
+        let old_tile = tile(window);
+        window.draw(cx).clear(cx);
+        assert_eq!(renders.get(), 1);
+        assert_eq!(tile(window), old_tile);
+
+        window.sprite_atlas.remove_where(&mut |key| matches!(key, crate::AtlasKey::Glyph(_)));
+        window.draw(cx).clear(cx);
+        assert_eq!(renders.get(), 2);
+        assert_ne!(tile(window), old_tile);
+
+        window.draw(cx).clear(cx);
+        assert_eq!(renders.get(), 2, "the new glyph tiles can be replayed");
+    });
 }
 
 #[test]

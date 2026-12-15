@@ -328,6 +328,8 @@ struct ViewElementCacheKey {
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
     opacity: f32,
+    mirror_enabled: bool,
+    unmirrored_region_delta: Option<Pixels>,
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -540,6 +542,7 @@ fn prepaint_view(
                 let content_mask = window.content_mask();
                 let text_style = window.text_style();
                 let opacity = window.element_opacity();
+                let mirror_enabled = window.layout_mirrored();
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
@@ -550,6 +553,7 @@ fn prepaint_view(
                     && element_state.cache_key.content_mask == content_mask
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                    && element_state.cache_key.mirror_enabled == mirror_enabled
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                     && !window.is_a11y_active()
@@ -589,6 +593,8 @@ fn prepaint_view(
                             content_mask,
                             text_style,
                             opacity,
+                            mirror_enabled,
+                            unmirrored_region_delta: None,
                         },
                     },
                 )
@@ -629,6 +635,7 @@ fn paint_view(
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
+                    let unmirrored_region_delta = window.unmirrored_region_delta();
 
                     // Prepaint can only predict the opacity paint applies: an ancestor's
                     // hover or drag-over style depends on this frame's hit test, which
@@ -642,16 +649,23 @@ fn paint_view(
                         element_state.accessed_entities.extend(accessed_entities);
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
+                        element_state.cache_key.unmirrored_region_delta = unmirrored_region_delta;
                     } else {
                         window.reuse_paint(element_state.paint_range.clone());
-                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
-                            window.request_animation_frame();
-                        }
                     }
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
-                    element_state.frame_id = window.next_frame.frame_id;
+                    // An outer unmirrored region is established during paint.
+                    // Rebuild on the next frame if its effective translation changed.
+                    if element_state.cache_key.unmirrored_region_delta == unmirrored_region_delta {
+                        element_state.frame_id = window.next_frame.frame_id;
+                    }
+                    if element_state.frame_id == 0
+                        || element_state.cache_key.opacity.to_bits() != opacity.to_bits()
+                    {
+                        window.request_animation_frame();
+                    }
 
                     ((), element_state)
                 },
@@ -678,9 +692,9 @@ fn paint_component(
 mod tests {
     use super::*;
     use crate::{
-        AppContext, FocusHandle, InteractiveElement as _, ParentElement as _,
-        StatefulInteractiveElement as _, Styled as _, TestAppContext, canvas, div, fill, px, size,
-        white,
+        AppContext, FocusHandle, HitboxBehavior, InteractiveElement as _, ParentElement as _,
+        StatefulInteractiveElement as _, Styled as _, TestAppContext, WindowControlArea, canvas,
+        div, fill, point, px, size, white,
     };
     use accesskit::{Action, ActionRequest, NodeId, Role, TreeId};
     use std::{cell::Cell, rc::Rc};
@@ -695,13 +709,14 @@ mod tests {
             self.calls.set((renders + 1, paints));
             let calls = self.calls.clone();
             canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |bounds, hitbox, window, _| {
                     let (renders, paints) = calls.get();
                     calls.set((renders, paints + 1));
                     window.with_global_id("leaf-paint".into(), |id, window| {
                         window.with_element_state::<(), _>(id, |_, _| ((), ()));
                     });
+                    window.insert_window_control_hitbox(WindowControlArea::Drag, hitbox);
                     window.paint_quad(fill(bounds, white()));
                 },
             )
@@ -727,6 +742,7 @@ mod tests {
         parent: Entity<CacheParent>,
         cached_parent: bool,
         show_sibling: bool,
+        mirror_after_child: Option<bool>,
     }
 
     fn paint_only_states(name: &'static str, count: usize) -> impl IntoElement {
@@ -759,6 +775,13 @@ mod tests {
                 .child(parent)
                 // Keep frame 2 at 53 state accesses, below the child's old paint start of 54.
                 .child(paint_only_states("tail", 48))
+                .children(self.mirror_after_child.map(|mirrored| {
+                    canvas(
+                        move |_, window, _| window.set_layout_mirrored(mirrored),
+                        |_, (), _, _| (),
+                    )
+                    .absolute()
+                }))
         }
     }
 
@@ -776,6 +799,7 @@ mod tests {
                 parent: cx.new(|_| CacheParent { child, renders: 0 }),
                 cached_parent,
                 show_sibling,
+                mirror_after_child: None,
             }
         });
         (window, calls)
@@ -820,6 +844,53 @@ mod tests {
             assert_eq!(draw_cache_frame(cx, window), parent_renders);
             assert_eq!(calls.get(), (1, 1));
         }
+    }
+
+    #[gpui::test]
+    fn cached_view_replays_window_control_hitboxes(cx: &mut TestAppContext) {
+        let (window, calls) = cache_window(cx, false, false);
+        cx.update_window(window.into(), |_, window, cx| {
+            for _ in 0..2 {
+                window.draw(cx).clear(cx);
+                let frame = &window.rendered_frame;
+                let [(area, hitbox)] = frame.window_control_hitboxes.as_slice() else {
+                    panic!("expected one window control");
+                };
+                assert_eq!(*area, WindowControlArea::Drag);
+                assert!(frame.hit_test(point(px(1.), px(1.))).ids.contains(&hitbox.id));
+            }
+            assert_eq!(calls.get(), (1, 1), "the leaf reused its paint");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn cached_view_rebuilds_after_a_late_mirroring_toggle(cx: &mut TestAppContext) {
+        let (window, calls) = cache_window(cx, false, false);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_layout_mirrored(true);
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (2, 2));
+        })
+        .unwrap();
+        window
+            .update(cx, |root, _, _| {
+                root.mirror_after_child = Some(false);
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_frame.mirror_input.enabled);
+            assert_eq!(calls.get(), (2, 2));
+
+            window.draw(cx).clear(cx);
+            assert!(!window.rendered_frame.mirror_input.enabled);
+            assert_eq!(calls.get(), (3, 3));
+
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (3, 3), "the new mode is cacheable");
+        })
+        .unwrap();
     }
 
     struct RollbackRoot {

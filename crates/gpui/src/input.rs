@@ -517,6 +517,61 @@ mod tests {
         );
     }
 
+    struct CachedInputRoot {
+        field: Entity<ConfigurationTestView>,
+        trailing_slot: bool,
+    }
+
+    impl Render for CachedInputRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.field.clone().cached(crate::StyleRefinement::default().size_full()))
+                .children(self.trailing_slot.then(|| canvas(
+                    |_, _, _| (),
+                    |_, (), window, _| window.next_frame.input_handlers.push(None),
+                ).absolute()))
+        }
+    }
+
+    #[gpui::test]
+    fn cached_input_handler_survives_a_trailing_empty_slot(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| CachedInputRoot {
+            field: cx.new(|cx| ConfigurationTestView {
+                focus_handle: cx.focus_handle(),
+                configuration: TextInputConfiguration::default(),
+                accepts_text_input: true,
+            }),
+            trailing_slot: true,
+        });
+        let focus = window
+            .update(cx, |root, window, cx| {
+                let focus = root.field.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+                focus
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.input_handlers.len(), 2);
+            assert!(window.rendered_frame.input_handlers.iter().all(Option::is_none));
+        })
+        .unwrap();
+        window
+            .update(cx, |root, _, _| {
+                root.trailing_slot = false;
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.input_handlers.len(), 1);
+            let handler = window.platform_window.take_input_handler().expect("cached input handler");
+            assert_eq!(handler.focus_id(), Some(focus.id));
+            window.platform_window.set_input_handler(handler);
+        })
+        .unwrap();
+    }
+
     struct ConfigurationTestView {
         focus_handle: FocusHandle,
         configuration: TextInputConfiguration,
