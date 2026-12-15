@@ -333,12 +333,13 @@ fn ephemeral_id(mut index: usize) -> String {
 // RFC 3339 UTC time with milliseconds; the date uses Howard Hinnant's civil_from_days algorithm.
 fn utc_timestamp(now: SystemTime) -> String {
     const SECONDS_PER_MINUTE: u64 = 60;
+    const MINUTES_PER_HOUR: u64 = 60;
     const SECONDS_PER_HOUR: u64 = 3_600;
     const SECONDS_PER_DAY: u64 = 86_400;
     const DAYS_TO_UNIX_EPOCH: u64 = 719_468;
     const DAYS_PER_ERA: u64 = 146_097;
-    const DAYS_PER_4_YEARS: u64 = 1_460;
-    const DAYS_PER_100_YEARS: u64 = 36_524;
+    const FOUR_YEAR_LEAP_DIVISOR: u64 = 1_460;
+    const CENTURY_LEAP_DIVISOR: u64 = 36_524;
     const DAYS_PER_YEAR: u64 = 365;
     const YEARS_PER_ERA: u64 = 400;
 
@@ -350,8 +351,8 @@ fn utc_timestamp(now: SystemTime) -> String {
     let z = secs / SECONDS_PER_DAY + DAYS_TO_UNIX_EPOCH;
     let era = z / DAYS_PER_ERA;
     let day_of_era = z - era * DAYS_PER_ERA;
-    let year_of_era = (day_of_era - day_of_era / DAYS_PER_4_YEARS
-        + day_of_era / DAYS_PER_100_YEARS
+    let year_of_era = (day_of_era - day_of_era / FOUR_YEAR_LEAP_DIVISOR
+        + day_of_era / CENTURY_LEAP_DIVISOR
         - day_of_era / (DAYS_PER_ERA - 1))
         / DAYS_PER_YEAR;
     let day_of_year =
@@ -367,7 +368,7 @@ fn utc_timestamp(now: SystemTime) -> String {
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
         seconds_of_day / SECONDS_PER_HOUR,
-        seconds_of_day / SECONDS_PER_MINUTE % SECONDS_PER_MINUTE,
+        seconds_of_day / SECONDS_PER_MINUTE % MINUTES_PER_HOUR,
         seconds_of_day % SECONDS_PER_MINUTE,
         since_epoch.subsec_millis()
     )

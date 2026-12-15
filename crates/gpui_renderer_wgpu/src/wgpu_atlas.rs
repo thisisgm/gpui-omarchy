@@ -22,7 +22,7 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 
-/// Uploads over 4 MiB use a one-shot mapped buffer so wgpu's staging pool never pins an oversized last block.
+/// Uploads above the 4 MiB host block (up to max_buffer_size) use a one-shot buffer, else fall back to write_texture.
 const DIRECT_UPLOAD_THRESHOLD: u64 = 4 * 1024 * 1024;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
