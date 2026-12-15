@@ -4447,6 +4447,7 @@ impl Window {
             self.pending_layout_mirrored = Some(mirrored);
             return;
         }
+        self.pending_layout_mirrored = None;
         if self.mirror.enabled != mirrored {
             self.mirror.enabled = mirrored;
             if self.in_root_layout {

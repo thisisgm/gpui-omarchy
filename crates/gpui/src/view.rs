@@ -959,6 +959,7 @@ mod tests {
             fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 if let Some(mirrored) = self.in_render {
                     window.set_layout_mirrored(mirrored);
+                    assert_eq!(window.layout_mirrored(), mirrored);
                 }
                 let in_prepaint = self.in_prepaint;
                 let seen = self.seen.clone();
@@ -982,9 +983,12 @@ mod tests {
             in_prepaint: None,
             seen: seen.clone(),
         });
-        cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
-            assert_eq!(seen.get(), (true, true));
+        assert_eq!(
+            seen.get(),
+            (true, true),
+            "first frame must paint mirrored without a one-frame delay"
+        );
+        cx.update_window(window.into(), |_, window, _| {
             assert!(window.rendered_frame.mirror_input.enabled);
         })
         .unwrap();
@@ -1007,6 +1011,77 @@ mod tests {
                 "deferred mode applies next draw"
             );
             assert!(!window.rendered_frame.mirror_input.enabled);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn immediate_mirror_setter_clears_superseded_deferred_request(cx: &mut TestAppContext) {
+        use crate::{Modifiers, MouseMoveEvent};
+
+        struct OneShotDeferredMirrorRoot {
+            prepaint_request: Rc<Cell<Option<bool>>>,
+            mouse_x: Rc<Cell<Option<Pixels>>>,
+        }
+
+        impl Render for OneShotDeferredMirrorRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let prepaint_request = self.prepaint_request.clone();
+                let mouse_x = self.mouse_x.clone();
+                canvas(
+                    move |_, window, _| {
+                        if let Some(mirrored) = prepaint_request.take() {
+                            window.set_layout_mirrored(mirrored);
+                        }
+                    },
+                    move |_, (), window, _| {
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, _| {
+                            if phase == crate::DispatchPhase::Bubble {
+                                mouse_x.set(Some(event.position.x));
+                            }
+                        });
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let prepaint_request = Rc::new(Cell::new(None));
+        let mouse_x = Rc::new(Cell::new(None));
+        let window = cx.add_window(|_, _| OneShotDeferredMirrorRoot {
+            prepaint_request: prepaint_request.clone(),
+            mouse_x: mouse_x.clone(),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let width = window.viewport_size().width;
+            for (active, deferred, expected_x) in
+                [(false, true, width - px(10.)), (true, false, px(10.))]
+            {
+                window.set_layout_mirrored(active);
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.mirror_input.enabled, active);
+
+                prepaint_request.set(Some(deferred));
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.mirror_input.enabled, active);
+
+                // Cancel the queued deferred toggle between draws.
+                window.set_layout_mirrored(active);
+                window.draw(cx).clear(cx);
+                assert_eq!(
+                    window.rendered_frame.mirror_input.enabled, active,
+                    "stale deferred toggle must not override newer setter"
+                );
+                let _ = window.dispatch_event(
+                    crate::PlatformInput::MouseMove(MouseMoveEvent {
+                        position: point(width - px(10.), px(10.)),
+                        pressed_button: None,
+                        modifiers: Modifiers::none(),
+                    }),
+                    cx,
+                );
+                assert_eq!(mouse_x.take(), Some(expected_x));
+            }
         })
         .unwrap();
     }
