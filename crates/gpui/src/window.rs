@@ -294,10 +294,6 @@ impl WindowInvalidator {
         self.inner.borrow().draw_phase == DrawPhase::None
     }
 
-    pub fn in_prepaint(&self) -> bool {
-        self.inner.borrow().draw_phase == DrawPhase::Prepaint
-    }
-
     #[track_caller]
     pub fn debug_assert_paint(&self) {
         debug_assert!(
@@ -1604,6 +1600,7 @@ pub struct Window {
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     mirror: Mirror,
+    in_root_layout: bool,
     pending_layout_mirrored: Option<bool>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -2832,6 +2829,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             mirror: Mirror::default(),
+            in_root_layout: false,
             pending_layout_mirrored: None,
             element_opacity: 1.0,
             requested_autoscroll: None,
@@ -4444,17 +4442,14 @@ impl Window {
 
     /// Mirrors the window for a right-to-left locale, as Qt's `LayoutMirroring` with inherited children.
     pub fn set_layout_mirrored(&mut self, mirrored: bool) {
-        let before_prepaint = self.invalidator.in_prepaint()
-            && self.next_frame.hitboxes.is_empty()
-            && self.next_frame.accessed_element_states.is_empty();
-        if !self.invalidator.not_drawing() && !before_prepaint {
-            // A late mode change must apply to both prepaint and paint of the next frame.
+        if !self.invalidator.not_drawing() && !self.in_root_layout {
+            // A late mode change must apply at the start of the next frame so input stays aligned.
             self.pending_layout_mirrored = Some(mirrored);
             return;
         }
         if self.mirror.enabled != mirrored {
             self.mirror.enabled = mirrored;
-            if before_prepaint {
+            if self.in_root_layout {
                 self.refreshing = true;
             } else {
                 self.refresh();
@@ -4696,6 +4691,12 @@ impl Window {
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
+        if let Some(mirrored) = self.pending_layout_mirrored.take() {
+            if self.mirror.enabled != mirrored {
+                self.mirror.enabled = mirrored;
+                self.refreshing = true;
+            }
+        }
         self.mirror
             .begin_frame(self.viewport_size, self.scale_factor);
         self.requested_autoscroll = None;
@@ -4842,8 +4843,11 @@ impl Window {
         if self.focus != focus_before_listeners {
             self.refresh();
         }
-        if let Some(mirrored) = self.pending_layout_mirrored.take() {
-            self.set_layout_mirrored(mirrored);
+        if self
+            .pending_layout_mirrored
+            .is_some_and(|mirrored| mirrored != self.mirror.enabled)
+        {
+            self.refresh();
         }
         self.needs_present.set(true);
 
@@ -5005,7 +5009,9 @@ impl Window {
         #[cfg(feature = "profiler")]
         let request_layout_start = Instant::now();
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
+        self.in_root_layout = true;
         let root_layout_id = root_element.request_layout(self, cx);
+        self.in_root_layout = false;
         #[cfg(feature = "profiler")]
         let prepaint_start = Instant::now();
         self.layout_engine
@@ -5069,7 +5075,10 @@ impl Window {
             tooltip_element.paint(self, cx);
         }
 
-        self.paint_deferred_draws(overlay_deferred_start..self.next_frame.deferred_draws.len(), cx);
+        self.paint_deferred_draws(
+            overlay_deferred_start..self.next_frame.deferred_draws.len(),
+            cx,
+        );
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
@@ -9957,26 +9966,24 @@ mod tests {
                 paints: paints.clone(),
             });
             window
-                .update(cx, |root, window, cx| {
-                    match kind {
-                        "prompt" => {
-                            window.prompt = Some(super::RenderablePromptHandle {
-                                view: Box::new(overlay),
-                            });
-                        }
-                        "drag" => {
-                            cx.active_drag = Some(crate::AnyDrag {
-                                view: overlay.into(),
-                                value: Arc::new(()),
-                                cursor_offset: Point::default(),
-                                cursor_style: None,
-                                external_payload_source: None,
-                                external_at_start: false,
-                            });
-                        }
-                        "tooltip" => root.tooltip = Some(overlay.into()),
-                        _ => unreachable!(),
+                .update(cx, |root, window, cx| match kind {
+                    "prompt" => {
+                        window.prompt = Some(super::RenderablePromptHandle {
+                            view: Box::new(overlay),
+                        });
                     }
+                    "drag" => {
+                        cx.active_drag = Some(crate::AnyDrag {
+                            view: overlay.into(),
+                            value: Arc::new(()),
+                            cursor_offset: Point::default(),
+                            cursor_style: None,
+                            external_payload_source: None,
+                            external_at_start: false,
+                        });
+                    }
+                    "tooltip" => root.tooltip = Some(overlay.into()),
+                    _ => unreachable!(),
                 })
                 .unwrap();
             cx.update_window(window.into(), |_, window, cx| {

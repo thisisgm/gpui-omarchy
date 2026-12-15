@@ -341,6 +341,7 @@ mod tests {
         ParentElement as _, Render, Styled as _, TestAppContext, TextInputAction,
         TextInputStateChange, canvas, div,
     };
+    use std::{cell::Cell, rc::Rc};
 
     #[gpui::test]
     fn text_input_configuration_and_focus_state_are_forwarded_on_change(cx: &mut TestAppContext) {
@@ -517,8 +518,20 @@ mod tests {
         );
     }
 
+    struct CachedInputField {
+        inner: Entity<ConfigurationTestView>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for CachedInputField {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            self.inner.clone()
+        }
+    }
+
     struct CachedInputRoot {
-        field: Entity<ConfigurationTestView>,
+        field: Entity<CachedInputField>,
         trailing_slot: bool,
     }
 
@@ -526,37 +539,60 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
-                .child(self.field.clone().cached(crate::StyleRefinement::default().size_full()))
-                .children(self.trailing_slot.then(|| canvas(
-                    |_, _, _| (),
-                    |_, (), window, _| window.next_frame.input_handlers.push(None),
-                ).absolute()))
+                .child(
+                    self.field
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size_full()),
+                )
+                .children(self.trailing_slot.then(|| {
+                    canvas(
+                        |_, _, _| (),
+                        |_, (), window, _| window.next_frame.input_handlers.push(None),
+                    )
+                    .absolute()
+                }))
         }
     }
 
     #[gpui::test]
     fn cached_input_handler_survives_a_trailing_empty_slot(cx: &mut TestAppContext) {
-        let window = cx.add_window(|_, cx| CachedInputRoot {
-            field: cx.new(|cx| ConfigurationTestView {
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, cx| {
+            let inner = cx.new(|cx| ConfigurationTestView {
                 focus_handle: cx.focus_handle(),
                 configuration: TextInputConfiguration::default(),
                 accepts_text_input: true,
-            }),
-            trailing_slot: true,
+            });
+            CachedInputRoot {
+                field: cx.new(|_| CachedInputField {
+                    inner,
+                    renders: renders.clone(),
+                }),
+                trailing_slot: true,
+            }
         });
         let focus = window
             .update(cx, |root, window, cx| {
-                let focus = root.field.read(cx).focus_handle.clone();
+                let focus = root.field.read(cx).inner.read(cx).focus_handle.clone();
                 window.focus(&focus, cx);
                 focus
             })
             .unwrap();
+        let initial_renders = renders.get();
         cx.update_window(window.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             assert_eq!(window.rendered_frame.input_handlers.len(), 2);
-            assert!(window.rendered_frame.input_handlers.iter().all(Option::is_none));
+            assert!(
+                window
+                    .rendered_frame
+                    .input_handlers
+                    .iter()
+                    .all(Option::is_none)
+            );
         })
         .unwrap();
+        let after_first_draw = renders.get();
+        assert!(after_first_draw >= initial_renders);
         window
             .update(cx, |root, _, _| {
                 root.trailing_slot = false;
@@ -564,8 +600,16 @@ mod tests {
             .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
+            assert_eq!(
+                renders.get(),
+                after_first_draw,
+                "the field view reused its cache"
+            );
             assert_eq!(window.rendered_frame.input_handlers.len(), 1);
-            let handler = window.platform_window.take_input_handler().expect("cached input handler");
+            let handler = window
+                .platform_window
+                .take_input_handler()
+                .expect("cached input handler");
             assert_eq!(handler.focus_id(), Some(focus.id));
             window.platform_window.set_input_handler(handler);
         })

@@ -232,7 +232,9 @@ struct CachedGlyphRoot(crate::Entity<CachedGlyph>);
 
 impl crate::Render for CachedGlyphRoot {
     fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
-        self.0.clone().cached(crate::StyleRefinement::default().size(px(64.)))
+        self.0
+            .clone()
+            .cached(crate::StyleRefinement::default().size(px(64.)))
     }
 }
 
@@ -243,9 +245,8 @@ fn evicting_a_glyph_repaints_cached_views() {
     let mut app =
         TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));
     let renders = Rc::new(Cell::new(0));
-    let (_, cx) = app.add_window_view(|_, cx| {
-        CachedGlyphRoot(cx.new(|_| CachedGlyph(renders.clone())))
-    });
+    let (_, cx) =
+        app.add_window_view(|_, cx| CachedGlyphRoot(cx.new(|_| CachedGlyph(renders.clone()))));
 
     cx.update(|window, cx| {
         let tile = |window: &Window| window.rendered_frame.scene.monochrome_sprites[0].tile;
@@ -254,13 +255,102 @@ fn evicting_a_glyph_repaints_cached_views() {
         assert_eq!(renders.get(), 1);
         assert_eq!(tile(window), old_tile);
 
-        window.sprite_atlas.remove_where(&mut |key| matches!(key, crate::AtlasKey::Glyph(_)));
+        window
+            .sprite_atlas
+            .remove_where(&mut |key| matches!(key, crate::AtlasKey::Glyph(_)));
         window.draw(cx).clear(cx);
         assert_eq!(renders.get(), 2);
         assert_ne!(tile(window), old_tile);
 
         window.draw(cx).clear(cx);
         assert_eq!(renders.get(), 2, "the new glyph tiles can be replayed");
+    });
+}
+
+#[test]
+fn mid_paint_glyph_eviction_schedules_refresh_for_cached_views() {
+    use crate::{AppContext as _, ParentElement as _, div};
+
+    struct MidPaintEvictRoot {
+        cached: crate::Entity<CachedGlyph>,
+        evict_once: Rc<Cell<bool>>,
+        run: Rc<GlyphRun>,
+    }
+
+    impl crate::Render for MidPaintEvictRoot {
+        fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+            let evict_once = self.evict_once.clone();
+            let run = self.run.clone();
+            div()
+                .child(
+                    self.cached
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(64.))),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            if evict_once.replace(false) {
+                                window.sprite_atlas.remove_where(&mut |key| {
+                                    matches!(key, crate::AtlasKey::Glyph(_))
+                                });
+                            }
+                            window
+                                .paint_glyph_run(
+                                    bounds.origin + point(px(5.), px(20.)),
+                                    &run,
+                                    gray(0.2),
+                                )
+                                .unwrap();
+                        },
+                    )
+                    .size(px(64.)),
+                )
+        }
+    }
+
+    let mut app =
+        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));
+    let renders = Rc::new(Cell::new(0));
+    let evict_once = Rc::new(Cell::new(false));
+    let (_, cx) = app.add_window_view(|_, cx| MidPaintEvictRoot {
+        cached: cx.new(|_| CachedGlyph(renders.clone())),
+        evict_once: evict_once.clone(),
+        run: Rc::new(GlyphRun::new(line())),
+    });
+
+    let old_tile = cx.update(|window, _| {
+        assert_eq!(renders.get(), 1);
+        window.rendered_frame.scene.monochrome_sprites[0].tile
+    });
+
+    evict_once.set(true);
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(!evict_once.get(), "sibling must run mid-paint eviction");
+        assert_eq!(
+            renders.get(),
+            1,
+            "cached child painted before sibling evicted"
+        );
+        assert_eq!(
+            window.rendered_frame.scene.monochrome_sprites[0].tile,
+            old_tile
+        );
+        assert!(
+            !window.next_frame_callbacks.borrow().is_empty(),
+            "mid-paint eviction must schedule a next-frame refresh"
+        );
+    });
+
+    cx.simulate_frame_request(Default::default());
+    cx.update(|window, _| {
+        assert_eq!(renders.get(), 2, "mid-paint eviction queued a refresh");
+        assert_ne!(
+            window.rendered_frame.scene.monochrome_sprites[0].tile,
+            old_tile
+        );
     });
 }
 

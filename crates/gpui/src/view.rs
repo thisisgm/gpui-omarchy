@@ -656,8 +656,7 @@ fn paint_view(
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
-                    // An outer unmirrored region is established during paint.
-                    // Rebuild on the next frame if its effective translation changed.
+                    // Rebuild next frame when an outer paint-time unmirrored region shifted.
                     if element_state.cache_key.unmirrored_region_delta == unmirrored_region_delta {
                         element_state.frame_id = window.next_frame.frame_id;
                     }
@@ -743,6 +742,7 @@ mod tests {
         cached_parent: bool,
         show_sibling: bool,
         mirror_after_child: Option<bool>,
+        mouse_x: Option<Rc<Cell<Option<Pixels>>>>,
     }
 
     fn paint_only_states(name: &'static str, count: usize) -> impl IntoElement {
@@ -782,6 +782,21 @@ mod tests {
                     )
                     .absolute()
                 }))
+                .children(self.mouse_x.clone().map(|probe| {
+                    canvas(
+                        |_, _, _| (),
+                        move |_, (), window, _| {
+                            window.on_mouse_event(
+                                move |event: &crate::MouseMoveEvent, phase, _, _| {
+                                    if phase == crate::DispatchPhase::Bubble {
+                                        probe.set(Some(event.position.x));
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                }))
         }
     }
 
@@ -800,6 +815,7 @@ mod tests {
                 cached_parent,
                 show_sibling,
                 mirror_after_child: None,
+                mouse_x: None,
             }
         });
         (window, calls)
@@ -857,7 +873,12 @@ mod tests {
                     panic!("expected one window control");
                 };
                 assert_eq!(*area, WindowControlArea::Drag);
-                assert!(frame.hit_test(point(px(1.), px(1.))).ids.contains(&hitbox.id));
+                assert!(
+                    frame
+                        .hit_test(point(px(1.), px(1.)))
+                        .ids
+                        .contains(&hitbox.id)
+                );
             }
             assert_eq!(calls.get(), (1, 1), "the leaf reused its paint");
         })
@@ -866,29 +887,191 @@ mod tests {
 
     #[gpui::test]
     fn cached_view_rebuilds_after_a_late_mirroring_toggle(cx: &mut TestAppContext) {
+        use crate::{Modifiers, MouseMoveEvent};
+
         let (window, calls) = cache_window(cx, false, false);
+        let seen_x = Rc::new(Cell::new(None));
+        window
+            .update(cx, |root, _, _| root.mouse_x = Some(seen_x.clone()))
+            .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
             window.set_layout_mirrored(true);
             window.draw(cx).clear(cx);
             assert_eq!(calls.get(), (2, 2));
         })
         .unwrap();
+        let width = cx
+            .update_window(window.into(), |_, window, _| window.viewport_size().width)
+            .unwrap();
+        for (target, expected_before, expected_after, expected_calls) in [
+            (false, px(10.), width - px(10.), (3, 3)),
+            (true, width - px(10.), px(10.), (4, 4)),
+        ] {
+            window
+                .update(cx, |root, _, _| {
+                    root.mirror_after_child = Some(target);
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.mirror_input.enabled, !target);
+                let _ = window.dispatch_event(
+                    crate::PlatformInput::MouseMove(MouseMoveEvent {
+                        position: point(width - px(10.), px(10.)),
+                        pressed_button: None,
+                        modifiers: Modifiers::none(),
+                    }),
+                    cx,
+                );
+                assert_eq!(seen_x.take(), Some(expected_before));
+
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.mirror_input.enabled, target);
+                assert_eq!(calls.get(), expected_calls);
+                let _ = window.dispatch_event(
+                    crate::PlatformInput::MouseMove(MouseMoveEvent {
+                        position: point(width - px(10.), px(10.)),
+                        pressed_button: None,
+                        modifiers: Modifiers::none(),
+                    }),
+                    cx,
+                );
+                assert_eq!(seen_x.take(), Some(expected_after));
+
+                window.draw(cx).clear(cx);
+                assert_eq!(calls.get(), expected_calls, "the new mode is cacheable");
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn root_layout_mirroring_applies_immediately_while_stateless_prepaint_defers(
+        cx: &mut TestAppContext,
+    ) {
+        struct MirrorProbeRoot {
+            in_render: Option<bool>,
+            in_prepaint: Option<bool>,
+            seen: Rc<Cell<(bool, bool)>>,
+        }
+
+        impl Render for MirrorProbeRoot {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if let Some(mirrored) = self.in_render {
+                    window.set_layout_mirrored(mirrored);
+                }
+                let in_prepaint = self.in_prepaint;
+                let seen = self.seen.clone();
+                canvas(
+                    move |_, window, _| {
+                        let before = window.layout_mirrored();
+                        if let Some(mirrored) = in_prepaint {
+                            window.set_layout_mirrored(mirrored);
+                        }
+                        before
+                    },
+                    move |_, before, window, _| seen.set((before, window.layout_mirrored())),
+                )
+                .size_full()
+            }
+        }
+
+        let seen = Rc::new(Cell::new((false, false)));
+        let window = cx.add_window(|_, _| MirrorProbeRoot {
+            in_render: Some(true),
+            in_prepaint: None,
+            seen: seen.clone(),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(seen.get(), (true, true));
+            assert!(window.rendered_frame.mirror_input.enabled);
+        })
+        .unwrap();
+
         window
             .update(cx, |root, _, _| {
-                root.mirror_after_child = Some(false);
+                root.in_render = None;
+                root.in_prepaint = Some(false);
             })
             .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
+            assert_eq!(seen.get(), (true, true), "prepaint cannot flip mid-frame");
             assert!(window.rendered_frame.mirror_input.enabled);
-            assert_eq!(calls.get(), (2, 2));
 
             window.draw(cx).clear(cx);
+            assert_eq!(
+                seen.get(),
+                (false, false),
+                "deferred mode applies next draw"
+            );
             assert!(!window.rendered_frame.mirror_input.enabled);
-            assert_eq!(calls.get(), (3, 3));
+        })
+        .unwrap();
+    }
 
+    #[gpui::test]
+    fn cached_view_rebuilds_when_unmirrored_region_shifts(cx: &mut TestAppContext) {
+        struct UnmirroredHost {
+            child: Entity<CacheLeaf>,
+            region_x: Pixels,
+        }
+
+        impl Render for UnmirroredHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let child = self.child.clone();
+                let region_x = self.region_x;
+                div().relative().size_full().child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            let mut el = child
+                                .cached(StyleRefinement::default().size(px(40.)))
+                                .into_any_element();
+                            el.prepaint_as_root(
+                                point(px(100.), px(20.)),
+                                size(px(40.), px(40.)).into(),
+                                window,
+                                cx,
+                            );
+                            (bounds, el)
+                        },
+                        move |_, (_, mut el), window, cx| {
+                            let region =
+                                Bounds::new(point(region_x, px(0.)), size(px(200.), px(100.)));
+                            window.with_unmirrored(region, |window| el.paint(window, cx));
+                        },
+                    )
+                    .size_full(),
+                )
+            }
+        }
+
+        let calls = Rc::new(Cell::new((0, 0)));
+        let window = cx.add_window(|_, cx| UnmirroredHost {
+            child: cx.new(|_| CacheLeaf {
+                calls: calls.clone(),
+            }),
+            region_x: px(40.),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_layout_mirrored(true);
             window.draw(cx).clear(cx);
-            assert_eq!(calls.get(), (3, 3), "the new mode is cacheable");
+            assert_eq!(calls.get(), (2, 2));
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (2, 2), "unchanged region reuses cache");
+        })
+        .unwrap();
+        window
+            .update(cx, |root, _, _| root.region_x = px(80.))
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (2, 2), "delta shift detected during paint");
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (3, 3), "shifted region forces rebuild");
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (3, 3), "new region delta caches again");
         })
         .unwrap();
     }
