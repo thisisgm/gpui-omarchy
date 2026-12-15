@@ -186,6 +186,15 @@ pub struct WaylandWindowState {
 struct ResizeThrottle {
     resizing: bool,
     pending: Option<Size<Pixels>>,
+    // Latest deferred configure, acked by the frame that applies its size.
+    pending_serial: Option<u32>,
+}
+
+// A configure the next frame applies and acks together.
+#[derive(Debug, Default, PartialEq)]
+struct DeferredConfigure {
+    size: Option<Size<Pixels>>,
+    serial: Option<u32>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -195,20 +204,32 @@ enum ConfigureResize {
 }
 
 impl ResizeThrottle {
-    fn configure(&mut self, resizing: bool, size: Option<Size<Pixels>>) -> ConfigureResize {
+    fn configure(
+        &mut self,
+        serial: u32,
+        resizing: bool,
+        size: Option<Size<Pixels>>,
+    ) -> ConfigureResize {
         if resizing && self.resizing {
             self.pending = size.or(self.pending);
+            // The newest serial acks every earlier configure.
+            self.pending_serial = Some(serial);
             ConfigureResize::Deferred
         } else {
             self.resizing = resizing;
+            // The caller acks this serial now, which covers a deferred one.
+            self.pending_serial = None;
             let pending = self.pending.take();
             ConfigureResize::Apply(size.or(pending))
         }
     }
 
-    fn begin_frame(&mut self) -> Option<Size<Pixels>> {
+    fn begin_frame(&mut self) -> DeferredConfigure {
         self.resizing = false;
-        self.pending.take()
+        DeferredConfigure {
+            size: self.pending.take(),
+            serial: self.pending_serial.take(),
+        }
     }
 }
 
@@ -366,6 +387,8 @@ impl WaylandSurfaceState {
             toplevel,
             decoration,
             dialog,
+            #[cfg(test)]
+            acked_serials: RefCell::new(Vec::new()),
         }))
     }
 }
@@ -375,6 +398,8 @@ pub struct WaylandXdgSurfaceState {
     toplevel: xdg_toplevel::XdgToplevel,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     dialog: Option<XdgDialogV1>,
+    #[cfg(test)]
+    acked_serials: RefCell<Vec<u32>>,
 }
 
 pub struct WaylandLayerSurfaceState {
@@ -444,7 +469,14 @@ fn build_popup_positioner(
 impl WaylandSurfaceState {
     fn ack_configure(&self, serial: u32) {
         match self {
-            WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
+            WaylandSurfaceState::Xdg(WaylandXdgSurfaceState {
+                xdg_surface,
+                #[cfg(test)]
+                acked_serials,
+                ..
+            }) => {
+                #[cfg(test)]
+                acked_serials.borrow_mut().push(serial);
                 xdg_surface.ack_configure(serial);
             }
             WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) => {
@@ -582,6 +614,7 @@ impl WaylandSurfaceState {
                 toplevel,
                 decoration: _decoration,
                 dialog,
+                ..
             }) => {
                 // drop the dialog before toplevel so compositor can explicitly unapply it's effects
                 if let Some(dialog) = dialog {
@@ -1578,6 +1611,7 @@ mod deferred_frame_tests {
                     toplevel: xdg_toplevel::XdgToplevel::inert(backend.clone()),
                     decoration: None,
                     dialog: None,
+                    acked_serials: RefCell::new(Vec::new()),
                 }),
                 parent: None,
                 children: FxHashMap::default(),
@@ -1696,6 +1730,10 @@ mod deferred_frame_tests {
         assert_eq!(window.retry_token.get(), 1);
     }
 
+    fn deferred(size: Option<Size<Pixels>>, serial: Option<u32>) -> DeferredConfigure {
+        DeferredConfigure { size, serial }
+    }
+
     #[test]
     fn frame_applies_the_last_throttled_resize_once() {
         let mut throttle = ResizeThrottle::default();
@@ -1703,32 +1741,207 @@ mod deferred_frame_tests {
         let second = size(px(700.0), px(500.0));
         let last = size(px(720.0), px(550.0));
         assert_eq!(
-            throttle.configure(true, Some(first)),
+            throttle.configure(1, true, Some(first)),
             ConfigureResize::Apply(Some(first))
         );
         assert_eq!(
-            throttle.configure(true, Some(second)),
+            throttle.configure(2, true, Some(second)),
             ConfigureResize::Deferred
         );
         assert_eq!(
-            throttle.configure(true, Some(last)),
+            throttle.configure(3, true, Some(last)),
             ConfigureResize::Deferred
         );
-        assert_eq!(throttle.begin_frame(), Some(last));
-        assert_eq!(throttle.begin_frame(), None);
+        assert_eq!(throttle.begin_frame(), deferred(Some(last), Some(3)));
+        assert_eq!(throttle.begin_frame(), DeferredConfigure::default());
         assert_eq!(
-            throttle.configure(true, Some(second)),
+            throttle.configure(4, true, Some(second)),
             ConfigureResize::Apply(Some(second))
         );
         assert_eq!(
-            throttle.configure(true, Some(last)),
+            throttle.configure(5, true, Some(last)),
             ConfigureResize::Deferred
         );
         assert_eq!(
-            throttle.configure(false, None),
+            throttle.configure(6, false, None),
             ConfigureResize::Apply(Some(last))
         );
-        assert_eq!(throttle.begin_frame(), None);
+        assert_eq!(throttle.begin_frame(), DeferredConfigure::default());
+    }
+
+    #[test]
+    fn first_and_non_interactive_configures_ack_at_once() {
+        let mut throttle = ResizeThrottle::default();
+        let mapped = size(px(800.0), px(600.0));
+        assert_eq!(
+            throttle.configure(1, false, Some(mapped)),
+            ConfigureResize::Apply(Some(mapped))
+        );
+        assert_eq!(throttle.pending_serial, None);
+        // A state-only change outside a drag carries no size and still applies now.
+        assert_eq!(
+            throttle.configure(2, false, None),
+            ConfigureResize::Apply(None)
+        );
+        assert_eq!(throttle.pending_serial, None);
+        assert_eq!(throttle.begin_frame(), DeferredConfigure::default());
+    }
+
+    #[test]
+    fn deferred_configures_hold_the_newest_serial_for_the_frame() {
+        let mut throttle = ResizeThrottle::default();
+        let start = size(px(640.0), px(480.0));
+        let next = size(px(660.0), px(490.0));
+        assert_eq!(
+            throttle.configure(10, true, Some(start)),
+            ConfigureResize::Apply(Some(start))
+        );
+        assert_eq!(throttle.pending_serial, None);
+        assert_eq!(
+            throttle.configure(11, true, Some(next)),
+            ConfigureResize::Deferred
+        );
+        assert_eq!(throttle.pending_serial, Some(11));
+        // A sizeless state change mid drag keeps the size and supersedes the serial.
+        assert_eq!(
+            throttle.configure(12, true, None),
+            ConfigureResize::Deferred
+        );
+        assert_eq!(throttle.pending_serial, Some(12));
+        assert_eq!(throttle.begin_frame(), deferred(Some(next), Some(12)));
+        assert_eq!(throttle.pending_serial, None);
+        assert_eq!(throttle.begin_frame(), DeferredConfigure::default());
+    }
+
+    #[test]
+    fn deferred_serial_without_a_size_is_kept_for_begin_frame() {
+        let mut throttle = ResizeThrottle::default();
+        assert_eq!(
+            throttle.configure(20, true, None),
+            ConfigureResize::Apply(None)
+        );
+        assert_eq!(
+            throttle.configure(21, true, None),
+            ConfigureResize::Deferred
+        );
+        assert_eq!(throttle.begin_frame(), deferred(None, Some(21)));
+    }
+
+    #[gpui::test]
+    fn frame_applies_and_acks_deferred_configure(cx: &mut gpui::TestAppContext) {
+        let (window, _source) = frame_test_window(cx);
+        let resizing_states = (xdg_toplevel::State::Resizing as u32)
+            .to_ne_bytes()
+            .to_vec();
+        let acked = |window: &WaylandWindowStatePtr| -> Vec<u32> {
+            match &window.state.borrow().surface_state {
+                WaylandSurfaceState::Xdg(xdg) => xdg.acked_serials.borrow().clone(),
+                _ => Vec::new(),
+            }
+        };
+        let resize_log = Rc::new(RefCell::new(Vec::<(Size<Pixels>, Vec<u32>)>::new()));
+        window.callbacks.borrow_mut().resize = Some(Box::new({
+            let window = window.clone();
+            let resize_log = resize_log.clone();
+            move |size, _| {
+                resize_log.borrow_mut().push((size, acked(&window)));
+            }
+        }));
+
+        // First interactive configure applies and acks immediately.
+        window.handle_toplevel_event(xdg_toplevel::Event::Configure {
+            width: 640,
+            height: 480,
+            states: resizing_states.clone(),
+        });
+        window.handle_xdg_surface_event(xdg_surface::Event::Configure { serial: 10 });
+        assert_eq!(
+            window.state.borrow().bounds.size,
+            size(px(640.0), px(480.0))
+        );
+        assert_eq!(window.state.borrow().resize_throttle.pending_serial, None);
+        assert_eq!(acked(&window), vec![10]);
+
+        // Second configure during the same drag is deferred until frame().
+        window.handle_toplevel_event(xdg_toplevel::Event::Configure {
+            width: 720,
+            height: 540,
+            states: resizing_states.clone(),
+        });
+        window.handle_xdg_surface_event(xdg_surface::Event::Configure { serial: 11 });
+        assert_eq!(
+            window.state.borrow().bounds.size,
+            size(px(640.0), px(480.0))
+        );
+        assert_eq!(
+            window.state.borrow().resize_throttle.pending_serial,
+            Some(11)
+        );
+        assert_eq!(acked(&window), vec![10]);
+
+        // Running frame() applies the deferred size before acking serial 11.
+        window.frame(None, FrameRequestSource::LocalSchedule);
+        assert_eq!(
+            window.state.borrow().bounds.size,
+            size(px(720.0), px(540.0))
+        );
+        assert_eq!(window.state.borrow().resize_throttle.pending_serial, None);
+        assert_eq!(acked(&window), vec![10, 11]);
+        assert_eq!(
+            resize_log.borrow().as_slice(),
+            &[
+                (size(px(640.0), px(480.0)), vec![]),
+                (size(px(720.0), px(540.0)), vec![10]),
+            ]
+        );
+
+        // Next configure opens a new drag slot; a second sizeless configure defers until frame().
+        window.handle_toplevel_event(xdg_toplevel::Event::Configure {
+            width: 740,
+            height: 560,
+            states: resizing_states.clone(),
+        });
+        window.handle_xdg_surface_event(xdg_surface::Event::Configure { serial: 12 });
+        assert_eq!(acked(&window), vec![10, 11, 12]);
+
+        window.handle_toplevel_event(xdg_toplevel::Event::Configure {
+            width: 0,
+            height: 0,
+            states: resizing_states,
+        });
+        window.handle_xdg_surface_event(xdg_surface::Event::Configure { serial: 13 });
+        assert_eq!(
+            window.state.borrow().resize_throttle.pending_serial,
+            Some(13)
+        );
+        assert_eq!(acked(&window), vec![10, 11, 12]);
+
+        window.frame(None, FrameRequestSource::LocalSchedule);
+        assert_eq!(window.state.borrow().resize_throttle.pending_serial, None);
+        assert_eq!(acked(&window), vec![10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn an_applied_configure_drops_the_superseded_deferred_serial() {
+        let mut throttle = ResizeThrottle::default();
+        let start = size(px(640.0), px(480.0));
+        let held = size(px(650.0), px(485.0));
+        let end = size(px(700.0), px(520.0));
+        assert_eq!(
+            throttle.configure(30, true, Some(start)),
+            ConfigureResize::Apply(Some(start))
+        );
+        assert_eq!(
+            throttle.configure(31, true, Some(held)),
+            ConfigureResize::Deferred
+        );
+        // The drag ends before a frame: serial 32 is acked now and covers 31.
+        assert_eq!(
+            throttle.configure(32, false, Some(end)),
+            ConfigureResize::Apply(Some(end))
+        );
+        assert_eq!(throttle.pending_serial, None);
+        assert_eq!(throttle.begin_frame(), DeferredConfigure::default());
     }
 }
 
@@ -1941,9 +2154,16 @@ impl WaylandWindowStatePtr {
             state.frame_time,
         ));
         // Resize can notify GPUI and re-enter the platform.
-        if let Some(size) = state.resize_throttle.begin_frame() {
+        let deferred = state.resize_throttle.begin_frame();
+        if deferred != DeferredConfigure::default() {
             drop(state);
-            self.apply_configure_size(size);
+            if let Some(size) = deferred.size {
+                self.apply_configure_size(size);
+            }
+            // Ack with the size and geometry this frame commits, never before them.
+            if let Some(serial) = deferred.serial {
+                self.state.borrow().surface_state.ack_configure(serial);
+            }
             self.update_window_geometry();
             state = self.state.borrow_mut();
         }
@@ -2227,12 +2447,10 @@ impl WaylandWindowStatePtr {
                         state.resize_throttle.pending = None;
                     }
                     // Limit interactive resizes to once per frame and keep the latest size.
-                    let resize = state
-                        .resize_throttle
-                        .configure(configure.resizing, configure.size);
-                    if resize == ConfigureResize::Deferred {
-                        state.surface_state.ack_configure(serial);
-                    }
+                    let resize =
+                        state
+                            .resize_throttle
+                            .configure(serial, configure.resizing, configure.size);
                     let resized = configure.size.is_some_and(|size| size != state.bounds.size);
                     drop(state);
                     if visibility_changed {
@@ -2262,7 +2480,12 @@ impl WaylandWindowStatePtr {
                     }
                 }
             }
-            self.state.borrow().surface_state.ack_configure(serial);
+            {
+                let mut state = self.state.borrow_mut();
+                // Acking this serial covers any deferred one; a later ack of it would go backwards.
+                state.resize_throttle.pending_serial = None;
+                state.surface_state.ack_configure(serial);
+            }
             self.update_window_geometry();
 
             update_window(self.state.borrow_mut());
