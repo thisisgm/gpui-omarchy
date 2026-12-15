@@ -284,6 +284,8 @@ pub struct X11WindowState {
     visibility: WindowVisibility,
     hovered: bool,
     force_render_after_recovery: bool,
+    // Set by a present, so the refresh timer ticks again before it parks.
+    presented: bool,
     fullscreen: bool,
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
@@ -848,6 +850,7 @@ impl X11WindowState {
                 visibility: WindowVisibility::Hidden,
                 hovered: false,
                 force_render_after_recovery: false,
+                presented: false,
                 fullscreen: false,
                 maximized_vertical: false,
                 maximized_horizontal: false,
@@ -1214,6 +1217,12 @@ impl X11WindowStatePtr {
         }
     }
 
+    // Whether the last refresh tick presented or left a recovery render pending.
+    pub(crate) fn take_frame_owed(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        std::mem::take(&mut state.presented) || state.force_render_after_recovery
+    }
+
     pub fn handle_input(&self, input: PlatformInput) {
         if self.is_blocked() {
             return;
@@ -1422,6 +1431,11 @@ impl X11WindowStatePtr {
 impl PlatformWindow for X11Window {
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.state.borrow().bounds
+    }
+
+    fn schedule_frame(&self) {
+        let client = self.0.state.borrow().client.clone();
+        client.schedule_frame(self.0.x_window);
     }
 
     fn is_maximized(&self) -> bool {
@@ -1783,6 +1797,7 @@ impl PlatformWindow for X11Window {
     fn draw(&self, scene: &Scene) {
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
+        inner.presented = true;
         let Some(renderer) = &mut inner.renderer else {
             return;
         };

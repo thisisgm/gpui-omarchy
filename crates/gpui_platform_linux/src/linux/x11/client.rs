@@ -87,6 +87,7 @@ const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
     refresh_state: Option<RefreshState>,
+    refresh_demand: RefreshDemand,
     last_visibility: Visibility,
     is_mapped: bool,
 }
@@ -122,8 +123,66 @@ enum RefreshState {
     },
     PeriodicRefresh {
         refresh_rate: Duration,
-        event_loop_token: RegistrationToken,
+        // `None` while the timer is parked on an idle window.
+        event_loop_token: Option<RegistrationToken>,
     },
+}
+
+// Frame demand for a window's refresh timer, which ticks only while frames are owed.
+#[derive(Debug, Default, PartialEq)]
+struct RefreshDemand {
+    // Id of the live timer; a superseded timer sees another id and drops itself.
+    timer: Option<u64>,
+    requested: bool,
+    next_timer: u64,
+}
+
+impl RefreshDemand {
+    // Arms a new timer and returns its id, superseding any earlier one.
+    fn start(&mut self) -> u64 {
+        let id = self.next_timer;
+        self.next_timer = self.next_timer.wrapping_add(1);
+        self.timer = Some(id);
+        self.requested = false;
+        id
+    }
+
+    // Records demand; returns an id only when a parked window needs a new timer.
+    fn request(&mut self) -> Option<u64> {
+        if self.timer.is_some() {
+            self.requested = true;
+            None
+        } else {
+            Some(self.start())
+        }
+    }
+
+    // Returns false when the ticking timer is no longer the live one.
+    fn begin_tick(&mut self, id: u64) -> bool {
+        if self.timer != Some(id) {
+            return false;
+        }
+        self.requested = false;
+        true
+    }
+
+    // Returns whether the timer ticks again; it parks once a tick owes nothing.
+    fn end_tick(&mut self, id: u64, presented: bool) -> bool {
+        if self.timer != Some(id) {
+            return false;
+        }
+        let again = self.requested || presented;
+        self.requested = false;
+        if !again {
+            self.timer = None;
+        }
+        again
+    }
+
+    fn park(&mut self) {
+        self.timer = None;
+        self.requested = false;
+    }
 }
 
 #[derive(Debug)]
@@ -262,7 +321,8 @@ impl X11ClientStatePtr {
 
         if let Some(window_ref) = state.windows.remove(&x_window)
             && let Some(RefreshState::PeriodicRefresh {
-                event_loop_token, ..
+                event_loop_token: Some(event_loop_token),
+                ..
             }) = window_ref.refresh_state
         {
             state.loop_handle.remove(event_loop_token);
@@ -277,6 +337,13 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+    }
+
+    pub fn schedule_frame(&self, x_window: xproto::Window) {
+        let Some(client) = self.get_client() else {
+            return;
+        };
+        client.0.borrow_mut().schedule_frame(x_window);
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -355,7 +422,7 @@ impl Drop for X11Connection {
             .filter_map(|window| match window.refresh_state.take() {
                 Some(RefreshState::PeriodicRefresh {
                     event_loop_token, ..
-                }) => Some(event_loop_token),
+                }) => event_loop_token,
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -1806,6 +1873,7 @@ impl X11Client {
         let window_ref = WindowRef {
             window: window.0.clone(),
             refresh_state: None,
+            refresh_demand: RefreshDemand::default(),
             last_visibility: Visibility::UNOBSCURED,
             is_mapped: false,
         };
@@ -2123,17 +2191,22 @@ impl X11ClientState {
                     event_loop_token,
                 }),
             ) => {
-                self.loop_handle.remove(event_loop_token);
+                window_ref.refresh_demand.park();
                 window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
+                if let Some(event_loop_token) = event_loop_token {
+                    self.loop_handle.remove(event_loop_token);
+                }
             }
             (true, Some(RefreshState::Hidden { refresh_rate })) => {
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
+                // A shown window ticks once, then parks unless a frame is owed.
+                let timer = window_ref.refresh_demand.start();
+                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
                 };
                 window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
                     refresh_rate,
-                    event_loop_token,
+                    event_loop_token: Some(event_loop_token),
                 });
             }
             (true, None) => {
@@ -2173,15 +2246,43 @@ impl X11ClientState {
                     }
                 };
 
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
+                let Some(window_ref) = self.windows.get_mut(&x_window) else {
+                    return;
+                };
+                let timer = window_ref.refresh_demand.start();
+                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
                 };
                 window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
                     refresh_rate,
-                    event_loop_token,
+                    event_loop_token: Some(event_loop_token),
                 });
             }
+        }
+    }
+
+    // Wakes a parked refresh timer when GPUI owes the window a frame.
+    fn schedule_frame(&mut self, x_window: xproto::Window) {
+        let Some(window_ref) = self.windows.get_mut(&x_window) else {
+            return;
+        };
+        // An unmapped or hidden window ticks once when it is shown.
+        let Some(RefreshState::PeriodicRefresh { refresh_rate, .. }) = window_ref.refresh_state
+        else {
+            return;
+        };
+        let Some(timer) = window_ref.refresh_demand.request() else {
+            return;
+        };
+        let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer);
+        if let Some(window_ref) = self.windows.get_mut(&x_window)
+            && let Some(RefreshState::PeriodicRefresh {
+                event_loop_token: token,
+                ..
+            }) = &mut window_ref.refresh_state
+        {
+            *token = Some(event_loop_token);
         }
     }
 
@@ -2190,6 +2291,7 @@ impl X11ClientState {
         &self,
         x_window: xproto::Window,
         refresh_rate: Duration,
+        timer: u64,
     ) -> RegistrationToken {
         self.loop_handle
             .insert_source(calloop::timer::Timer::immediate(), {
@@ -2198,22 +2300,56 @@ impl X11ClientState {
                     let Some(client) = this.get_client() else {
                         return calloop::timer::TimeoutAction::Drop;
                     };
-                    let xcb_connection = {
+                    let (xcb_connection, window) = {
                         let mut state = client.0.borrow_mut();
                         let xcb_connection = state.xcb_connection.clone();
-                        if let Some(window) = state.windows.get_mut(&x_window) {
-                            let window = window.window.clone();
-                            drop(state);
-                            window.refresh(RequestFrameOptions {
-                                require_presentation: false,
-                                force_render: false,
-                                signal_at: PlatformFrameSignal::capture(|| instant),
-                                signal_source: FrameRequestSource::LocalSchedule,
-                            });
-                        }
-                        xcb_connection
+                        let window = state.windows.get_mut(&x_window).and_then(|window_ref| {
+                            window_ref
+                                .refresh_demand
+                                .begin_tick(timer)
+                                .then(|| window_ref.window.clone())
+                        });
+                        (xcb_connection, window)
                     };
+                    let Some(window) = window else {
+                        return calloop::timer::TimeoutAction::Drop;
+                    };
+                    // A present outside a tick, such as an expose, owes this tick nothing.
+                    window.take_frame_owed();
+                    window.refresh(RequestFrameOptions {
+                        require_presentation: false,
+                        force_render: false,
+                        signal_at: PlatformFrameSignal::capture(|| instant),
+                        signal_source: FrameRequestSource::LocalSchedule,
+                    });
                     client.process_x11_events(&xcb_connection).log_err();
+
+                    // A present asks for the next tick, as a Wayland frame callback does.
+                    let presented = window.take_frame_owed();
+                    let again = {
+                        let mut state = client.0.borrow_mut();
+                        match state.windows.get_mut(&x_window) {
+                            Some(window_ref) => {
+                                let live = window_ref.refresh_demand.timer == Some(timer);
+                                let again = window_ref.refresh_demand.end_tick(timer, presented);
+                                if live
+                                    && !again
+                                    && let Some(RefreshState::PeriodicRefresh {
+                                        event_loop_token,
+                                        ..
+                                    }) = &mut window_ref.refresh_state
+                                {
+                                    // The source drops itself, so nothing removes its token.
+                                    *event_loop_token = None;
+                                }
+                                again
+                            }
+                            None => false,
+                        }
+                    };
+                    if !again {
+                        return calloop::timer::TimeoutAction::Drop;
+                    }
 
                     // Take into account that some frames have been skipped
                     let now = Instant::now();
@@ -3396,5 +3532,71 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn refresh_timer_parks_after_a_tick_that_owes_nothing() {
+        let mut demand = RefreshDemand::default();
+        let first = demand.start();
+        assert!(demand.begin_tick(first));
+        // The first paint presents, so one more tick follows it.
+        assert!(demand.end_tick(first, true));
+        assert!(demand.begin_tick(first));
+        assert!(!demand.end_tick(first, false));
+        assert_eq!(demand.timer, None);
+        assert!(!demand.requested);
+    }
+
+    #[test]
+    fn demand_wakes_a_parked_timer_once() {
+        let mut demand = RefreshDemand::default();
+        let first = demand.start();
+        assert!(demand.begin_tick(first));
+        assert!(!demand.end_tick(first, false));
+        let woken = demand.request();
+        assert!(woken.is_some_and(|woken| woken != first));
+        // Further demand before the tick rides the timer already armed.
+        assert_eq!(demand.request(), None);
+        assert_eq!(demand.timer, woken);
+    }
+
+    #[test]
+    fn demand_during_a_tick_keeps_the_timer_running() {
+        let mut demand = RefreshDemand::default();
+        let timer = demand.start();
+        assert!(demand.begin_tick(timer));
+        assert_eq!(demand.request(), None);
+        assert!(demand.end_tick(timer, false));
+        // Demand before a tick is served by that tick, which then parks.
+        assert_eq!(demand.request(), None);
+        assert!(demand.begin_tick(timer));
+        assert!(!demand.end_tick(timer, false));
+        assert_eq!(demand.timer, None);
+    }
+
+    #[test]
+    fn a_superseded_refresh_timer_drops_itself() {
+        let mut demand = RefreshDemand::default();
+        let old = demand.start();
+        // Hidden then shown again: the new timer replaces the old one.
+        demand.park();
+        let new = demand.start();
+        assert_ne!(old, new);
+        assert!(!demand.begin_tick(old));
+        assert!(!demand.end_tick(old, true));
+        assert_eq!(demand.timer, Some(new));
+        assert!(demand.begin_tick(new));
+        assert!(demand.end_tick(new, true));
+    }
+
+    #[test]
+    fn hiding_parks_and_clears_pending_demand() {
+        let mut demand = RefreshDemand::default();
+        let timer = demand.start();
+        assert_eq!(demand.request(), None);
+        demand.park();
+        assert_eq!(demand.timer, None);
+        assert!(!demand.requested);
+        assert!(!demand.begin_tick(timer));
     }
 }
