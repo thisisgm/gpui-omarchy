@@ -3735,6 +3735,68 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_large_image_uploaded_through_its_own_buffer_draws_every_row() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, ImageId, PlatformAtlas, RenderImageParams};
+
+        // 1100 px rows pad from 4,400 to 4,608 bytes, so the copy must skip the padding.
+        let (width, height) = (1100, 1000);
+        let texel = |x: i32, y: i32| {
+            let shade = ((x / 4 + y / 4) % 256) as u8;
+            [shade, (y % 256) as u8, shade, 255]
+        };
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.extend_from_slice(&texel(x, y));
+            }
+        }
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let tile = renderer
+            .core
+            .atlas
+            .get_or_insert_with(
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(8),
+                    frame_index: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        device_size(width, height),
+                        std::borrow::Cow::Owned(pixels.clone()),
+                    )))
+                },
+            )?
+            .expect("the builder always returns a tile");
+        let bounds = solid_quad(0.0, 0.0, width as f32, height as f32, gpui::red()).bounds;
+        let mut scene = Scene::default();
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(width, height))?;
+        for (x, y) in [
+            (0, 0),
+            (1099, 0),
+            (0, 999),
+            (1099, 999),
+            (550, 500),
+            (1023, 777),
+        ] {
+            assert_pixel(&image, x as u32, y as u32, texel(x, y));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_stale_frame_skips_a_sprite_whose_texture_was_released() -> anyhow::Result<()> {
         use gpui::{AtlasKey, ImageId, PlatformAtlas, RenderImageParams};
 

@@ -21,6 +21,14 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
 };
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
+
+/// An upload above this size is staged in its own buffer instead of through
+/// `write_texture`. wgpu stages writes in a shared pool whose blocks grow with
+/// demand, and gpu-allocator never frees a pool's last block, so one large
+/// upload would leave a larger staging block resident for the device's life.
+/// A buffer larger than the smallest host block (4 MiB under
+/// `MemoryHints::MemoryUsage`) gets its own memory, freed once the copy is done.
+const DIRECT_UPLOAD_THRESHOLD: u64 = 4 * 1024 * 1024;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
@@ -119,7 +127,13 @@ impl WgpuAtlas {
     }
 
     pub fn before_frame(&self) {
-        self.state.lock().backend.flush_uploads();
+        let staged_directly = self.state.lock().backend.flush_uploads();
+        #[cfg(not(target_family = "wasm"))]
+        if staged_directly {
+            self.schedule_reclaim_poll();
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = staged_directly;
     }
 
     pub fn take_dropped_textures(&self) -> bool {
@@ -527,37 +541,119 @@ impl WgpuAtlasTextures {
             .insert((id, tile_id.0), PendingUpload { bounds, data });
     }
 
-    fn flush_uploads(&mut self) {
+    /// Returns true when an upload was staged in its own buffer, whose memory
+    /// is released once the submitted copy completes.
+    fn flush_uploads(&mut self) -> bool {
+        let mut encoder = None;
+        let mut upload_buffers = Vec::new();
         for ((id, _), upload) in self.pending_uploads.drain() {
             let Some(texture) = self.storage.get(id) else {
                 continue;
             };
-            let bytes_per_pixel = texture.bytes_per_pixel();
-
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: upload.bounds.origin.x.0 as u32,
-                        y: upload.bounds.origin.y.0 as u32,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
+            let bytes_per_row =
+                upload.bounds.size.width.0 as u32 * texture.bytes_per_pixel() as u32;
+            let destination = wgpu::TexelCopyTextureInfo {
+                texture: &texture.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: upload.bounds.origin.x.0 as u32,
+                    y: upload.bounds.origin.y.0 as u32,
+                    z: 0,
                 },
+                aspect: wgpu::TextureAspect::All,
+            };
+            let extent = wgpu::Extent3d {
+                width: upload.bounds.size.width.0 as u32,
+                height: upload.bounds.size.height.0 as u32,
+                depth_or_array_layers: 1,
+            };
+            let padded_bytes_per_row =
+                bytes_per_row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let buffer_size = u64::from(padded_bytes_per_row) * u64::from(extent.height);
+            if buffer_size > DIRECT_UPLOAD_THRESHOLD
+                && let Some(buffer) = Self::create_upload_buffer(
+                    &self.device,
+                    &upload.data,
+                    bytes_per_row as usize,
+                    padded_bytes_per_row as usize,
+                    buffer_size,
+                )
+            {
+                let encoder = encoder.get_or_insert_with(|| {
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("atlas_upload_encoder"),
+                        })
+                });
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bytes_per_row),
+                            rows_per_image: None,
+                        },
+                    },
+                    destination,
+                    extent,
+                );
+                upload_buffers.push(buffer);
+                continue;
+            }
+            self.queue.write_texture(
+                destination,
                 &upload.data,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(upload.bounds.size.width.0 as u32 * bytes_per_pixel as u32),
+                    bytes_per_row: Some(bytes_per_row),
                     rows_per_image: None,
                 },
-                wgpu::Extent3d {
-                    width: upload.bounds.size.width.0 as u32,
-                    height: upload.bounds.size.height.0 as u32,
-                    depth_or_array_layers: 1,
-                },
+                extent,
             );
         }
+        let Some(encoder) = encoder else {
+            return false;
+        };
+        self.queue.submit([encoder.finish()]);
+        for buffer in upload_buffers {
+            buffer.destroy();
+        }
+        true
+    }
+
+    /// A mapped copy source holding `data` with each row padded to the copy
+    /// alignment, or `None` when it cannot be mapped.
+    fn create_upload_buffer(
+        device: &wgpu::Device,
+        data: &[u8],
+        bytes_per_row: usize,
+        padded_bytes_per_row: usize,
+        size: u64,
+    ) -> Option<wgpu::Buffer> {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("atlas_upload"),
+            size,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = match buffer.get_mapped_range_mut(..) {
+                Ok(mapped) => mapped,
+                Err(error) => {
+                    log::warn!("atlas upload buffer could not be mapped: {error}");
+                    buffer.destroy();
+                    return None;
+                }
+            };
+            for (row, source) in data.chunks_exact(bytes_per_row).enumerate() {
+                let start = row * padded_bytes_per_row;
+                mapped
+                    .slice(start..start + bytes_per_row)
+                    .copy_from_slice(source);
+            }
+        }
+        buffer.unmap();
+        Some(buffer)
     }
 }
 
@@ -949,6 +1045,43 @@ mod tests {
         assert!(reused > 0, "no removed image region was handed out again");
         assert_eq!(insert_square(&atlas, glyph_key(3, true), 4), emoji);
         assert_eq!(insert_square(&atlas, glyph_key(4, false), 1), glyph);
+        Ok(())
+    }
+
+    #[test]
+    fn only_uploads_above_the_threshold_take_their_own_buffer() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        // 1024x1024 pads to exactly 4 MiB; 1100 px rows pad from 4,400 to 4,608 bytes.
+        for (image_id, width, height, staged_directly) in [
+            (1, 600, 400, false),
+            (2, 1024, 1024, false),
+            (3, 1100, 1000, true),
+        ] {
+            let size = Size {
+                width: DevicePixels(width),
+                height: DevicePixels(height),
+            };
+            atlas
+                .get_or_insert_with(
+                    AtlasKey::Image(RenderImageParams {
+                        image_id: ImageId(image_id),
+                        frame_index: 0,
+                    }),
+                    &mut || {
+                        Ok(Some((
+                            size,
+                            Cow::Owned(vec![0; (width * height * 4) as usize]),
+                        )))
+                    },
+                )?
+                .context("tile should be allocated")?;
+            assert_eq!(
+                atlas.state.lock().backend.flush_uploads(),
+                staged_directly,
+                "{width}x{height}"
+            );
+        }
         Ok(())
     }
 
