@@ -74,12 +74,17 @@ struct GlobalParams {
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Tile-based GPUs keep a transient depth target on chip; elsewhere it costs a frame of memory.
+const TILE_BASED_TARGET: bool = cfg!(any(
+    target_os = "android",
+    target_os = "ios",
+    target_family = "wasm"
+));
+
+/// Whether this build can draw with the depth prepass; tests drive it on any target.
+const DEPTH_PREPASS_BUILT: bool = TILE_BASED_TARGET || cfg!(test);
+
 fn wants_depth_prepass(context: &WgpuContext) -> bool {
-    cfg!(any(
-        target_os = "android",
-        target_os = "ios",
-        target_family = "wasm"
-    )) && context.supports_transient_attachments()
+    TILE_BASED_TARGET && context.supports_transient_attachments()
 }
 
 struct DepthTexture {
@@ -1574,9 +1579,14 @@ impl WgpuRendererCore {
             surface_format,
             alpha_mode,
             self.uses_texture_instance_data,
-            self.depth_prepass,
+            self.depth_prepass(),
         );
         self.resources.pipelines.subpixel_sprites = subpixel_sprites;
+    }
+
+    /// Constant false where the prepass is not built, so its code compiles away.
+    fn depth_prepass(&self) -> bool {
+        DEPTH_PREPASS_BUILT && self.depth_prepass
     }
 
     #[cfg(test)]
@@ -1645,7 +1655,7 @@ impl WgpuRendererCore {
                 blend: Some(subpixel_blend),
                 write_mask: wgpu::ColorWrites::COLOR,
             })],
-            self.depth_prepass.then_some(false),
+            self.depth_prepass().then_some(false),
             &module,
         );
         self.resources.pipelines.subpixel_sprites = Some(pipeline);
@@ -1734,7 +1744,7 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            opaque_pass: self.depth_prepass as u32,
+            opaque_pass: self.depth_prepass() as u32,
         };
         let resources = self.resources_mut();
         if !uniform_written(&resources.written_globals, &globals) {
@@ -1746,7 +1756,7 @@ impl WgpuRendererCore {
             resources.written_globals = Some(globals);
         }
         self.prepare_texture_bind_groups(scene);
-        let depth_view = if self.depth_prepass {
+        let depth_view = if self.depth_prepass() {
             self.ensure_depth_texture(size);
             Some(
                 &self
@@ -1820,7 +1830,7 @@ impl WgpuRendererCore {
             for batch in scene.batches() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
-                if self.depth_prepass {
+                if self.depth_prepass() {
                     let (minimum_depth, maximum_depth) =
                         if matches!(&batch, PrimitiveBatch::Quads(_)) {
                             (0.0, 1.0)
@@ -2201,6 +2211,18 @@ impl WgpuRendererCore {
         offset_bound: bool,
     ) -> Result<InstanceAllocation> {
         let data = unsafe { Self::instance_bytes(instances) };
+        let stride = (std::mem::size_of::<T>() as u64).max(1);
+        self.write_instance_bytes(instance_offset, data, stride, offset_bound)
+    }
+
+    /// The untyped body of `write_instance_data`, kept out of its per-type copies.
+    fn write_instance_bytes(
+        &mut self,
+        instance_offset: &mut u64,
+        data: &[u8],
+        stride: u64,
+        offset_bound: bool,
+    ) -> Result<InstanceAllocation> {
         // Nothing reads an empty array through the shared binding, so it takes no space.
         if data.is_empty() && !offset_bound {
             return Ok(InstanceAllocation {
@@ -2209,7 +2231,6 @@ impl WgpuRendererCore {
                 first_instance: 0,
             });
         }
-        let stride = (std::mem::size_of::<T>() as u64).max(1);
         let (alignment, allocation_size) =
             self.instance_allocation_layout(stride, data.len() as u64, offset_bound);
         let mut offset = (*instance_offset).next_multiple_of(alignment);
