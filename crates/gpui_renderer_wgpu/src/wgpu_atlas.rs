@@ -126,14 +126,10 @@ impl WgpuAtlas {
         )
     }
 
-    pub fn before_frame(&self) {
-        let staged_directly = self.state.lock().backend.flush_uploads();
-        #[cfg(not(target_family = "wasm"))]
-        if staged_directly {
-            self.schedule_reclaim_poll();
-        }
-        #[cfg(target_family = "wasm")]
-        let _ = staged_directly;
+    /// Flushes pending uploads; a large one is copied in `encoder`, which must be
+    /// submitted before anything drawn with the atlas.
+    pub fn before_frame(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.state.lock().backend.flush_uploads(encoder);
     }
 
     pub fn take_dropped_textures(&self) -> bool {
@@ -541,11 +537,7 @@ impl WgpuAtlasTextures {
             .insert((id, tile_id.0), PendingUpload { bounds, data });
     }
 
-    /// Returns true when an upload was staged in its own buffer, whose memory
-    /// is released once the submitted copy completes.
-    fn flush_uploads(&mut self) -> bool {
-        let mut encoder = None;
-        let mut upload_buffers = Vec::new();
+    fn flush_uploads(&mut self, encoder: &mut wgpu::CommandEncoder) {
         for ((id, _), upload) in self.pending_uploads.drain() {
             let Some(texture) = self.storage.get(id) else {
                 continue;
@@ -567,37 +559,16 @@ impl WgpuAtlasTextures {
                 height: upload.bounds.size.height.0 as u32,
                 depth_or_array_layers: 1,
             };
-            let padded_bytes_per_row =
-                bytes_per_row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-            let buffer_size = u64::from(padded_bytes_per_row) * u64::from(extent.height);
-            if buffer_size > DIRECT_UPLOAD_THRESHOLD
-                && let Some(buffer) = Self::create_upload_buffer(
-                    &self.device,
-                    &upload.data,
-                    bytes_per_row as usize,
-                    padded_bytes_per_row as usize,
-                    buffer_size,
-                )
-            {
-                let encoder = encoder.get_or_insert_with(|| {
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("atlas_upload_encoder"),
-                        })
-                });
-                encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(padded_bytes_per_row),
-                            rows_per_image: None,
-                        },
-                    },
-                    destination,
-                    extent,
-                );
-                upload_buffers.push(buffer);
+            if Self::copy_through_own_buffer(
+                &self.device,
+                encoder,
+                &upload.data,
+                bytes_per_row,
+                destination,
+                extent,
+            ) {
+                // Like a dropped texture, the buffer's memory is reclaimed once the frame completes.
+                self.dropped_textures = true;
                 continue;
             }
             self.queue.write_texture(
@@ -611,25 +582,28 @@ impl WgpuAtlasTextures {
                 extent,
             );
         }
-        let Some(encoder) = encoder else {
-            return false;
-        };
-        self.queue.submit([encoder.finish()]);
-        for buffer in upload_buffers {
-            buffer.destroy();
-        }
-        true
     }
 
-    /// A mapped copy source holding `data` with each row padded to the copy
-    /// alignment, or `None` when it cannot be mapped.
-    fn create_upload_buffer(
+    /// Copies an upload above [`DIRECT_UPLOAD_THRESHOLD`] into `destination` from a
+    /// mapped buffer of its own, with each row padded to the copy alignment.
+    /// Returns false, recording nothing, for a smaller upload or a failed map.
+    /// Large uploads are rare, so this stays out of the per-frame draw path.
+    #[cold]
+    #[inline(never)]
+    fn copy_through_own_buffer(
         device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
         data: &[u8],
-        bytes_per_row: usize,
-        padded_bytes_per_row: usize,
-        size: u64,
-    ) -> Option<wgpu::Buffer> {
+        bytes_per_row: u32,
+        destination: wgpu::TexelCopyTextureInfo<'_>,
+        extent: wgpu::Extent3d,
+    ) -> bool {
+        let padded_bytes_per_row =
+            bytes_per_row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let size = u64::from(padded_bytes_per_row) * u64::from(extent.height);
+        if size <= DIRECT_UPLOAD_THRESHOLD {
+            return false;
+        }
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("atlas_upload"),
             size,
@@ -637,23 +611,30 @@ impl WgpuAtlasTextures {
             mapped_at_creation: true,
         });
         {
-            let mut mapped = match buffer.get_mapped_range_mut(..) {
-                Ok(mapped) => mapped,
-                Err(error) => {
-                    log::warn!("atlas upload buffer could not be mapped: {error}");
-                    buffer.destroy();
-                    return None;
-                }
+            let Ok(mut mapped) = buffer.get_mapped_range_mut(..) else {
+                return false;
             };
-            for (row, source) in data.chunks_exact(bytes_per_row).enumerate() {
-                let start = row * padded_bytes_per_row;
+            for (row, source) in data.chunks_exact(bytes_per_row as usize).enumerate() {
+                let start = row * padded_bytes_per_row as usize;
                 mapped
-                    .slice(start..start + bytes_per_row)
+                    .slice(start..start + source.len())
                     .copy_from_slice(source);
             }
         }
         buffer.unmap();
-        Some(buffer)
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            destination,
+            extent,
+        );
+        true
     }
 }
 
@@ -776,6 +757,16 @@ mod tests {
     use gpui::{ImageId, RenderImageParams};
     use std::sync::Arc;
 
+    fn flush(atlas: &WgpuAtlas) {
+        let (device, queue) = {
+            let lock = atlas.state.lock();
+            (lock.backend.device.clone(), lock.backend.queue.clone())
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        atlas.before_frame(&mut encoder);
+        queue.submit([encoder.finish()]);
+    }
+
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -832,7 +823,7 @@ mod tests {
             .get_or_insert_with(key.clone(), &mut build)?
             .expect("tile should be created");
         atlas.remove(&key);
-        atlas.before_frame();
+        flush(&atlas);
         Ok(())
     }
 
@@ -982,11 +973,11 @@ mod tests {
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         let old = insert_square(&atlas, glyph_key(1, false), 1);
-        atlas.before_frame();
+        flush(&atlas);
         let before = atlas.generation();
         atlas.remove(&glyph_key(1, false));
         let new = insert_square(&atlas, glyph_key(2, false), 1);
-        atlas.before_frame();
+        flush(&atlas);
         assert_eq!(
             old.texture_id, new.texture_id,
             "the removed texture was not reused"
@@ -1015,7 +1006,7 @@ mod tests {
         let old: Vec<AtlasTile> = (1..=32)
             .map(|id| insert_square(&atlas, image(id), 4))
             .collect();
-        atlas.before_frame();
+        flush(&atlas);
         assert!(
             old.iter().all(|tile| tile.texture_id != emoji.texture_id),
             "an image shares the emoji's texture"
@@ -1041,7 +1032,7 @@ mod tests {
                 "image {id} took part of the emoji's region"
             );
         }
-        atlas.before_frame();
+        flush(&atlas);
         assert!(reused > 0, "no removed image region was handed out again");
         assert_eq!(insert_square(&atlas, glyph_key(3, true), 4), emoji);
         assert_eq!(insert_square(&atlas, glyph_key(4, false), 1), glyph);
@@ -1076,8 +1067,9 @@ mod tests {
                     },
                 )?
                 .context("tile should be allocated")?;
+            flush(&atlas);
             assert_eq!(
-                atlas.state.lock().backend.flush_uploads(),
+                atlas.take_dropped_textures(),
                 staged_directly,
                 "{width}x{height}"
             );

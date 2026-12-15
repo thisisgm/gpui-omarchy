@@ -1684,7 +1684,6 @@ impl WgpuRendererCore {
             self.max_texture_size
         );
 
-        self.atlas.before_frame();
         if !scene.subpixel_sprites.is_empty() {
             self.ensure_subpixel_pipeline();
         }
@@ -1779,6 +1778,7 @@ impl WgpuRendererCore {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
+        self.atlas.before_frame(&mut encoder);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
