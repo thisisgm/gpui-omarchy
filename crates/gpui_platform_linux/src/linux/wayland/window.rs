@@ -1839,6 +1839,14 @@ mod deferred_frame_tests {
                 _ => Vec::new(),
             }
         };
+        let resize_log = Rc::new(RefCell::new(Vec::<(Size<Pixels>, Vec<u32>)>::new()));
+        window.callbacks.borrow_mut().resize = Some(Box::new({
+            let window = window.clone();
+            let resize_log = resize_log.clone();
+            move |size, _| {
+                resize_log.borrow_mut().push((size, acked(&window)));
+            }
+        }));
 
         // First interactive configure applies and acks immediately.
         window.handle_toplevel_event(xdg_toplevel::Event::Configure {
@@ -1871,7 +1879,7 @@ mod deferred_frame_tests {
         );
         assert_eq!(acked(&window), vec![10]);
 
-        // Running frame() applies the deferred size and acks serial 11.
+        // Running frame() applies the deferred size before acking serial 11.
         window.frame(None, FrameRequestSource::LocalSchedule);
         assert_eq!(
             window.state.borrow().bounds.size,
@@ -1879,9 +1887,15 @@ mod deferred_frame_tests {
         );
         assert_eq!(window.state.borrow().resize_throttle.pending_serial, None);
         assert_eq!(acked(&window), vec![10, 11]);
+        assert_eq!(
+            resize_log.borrow().as_slice(),
+            &[
+                (size(px(640.0), px(480.0)), vec![]),
+                (size(px(720.0), px(540.0)), vec![10]),
+            ]
+        );
 
-        // Next configure after frame() starts a new drag slot and applies immediately;
-        // a sizeless configure in that same slot defers its ack until frame().
+        // Next configure opens a new drag slot; a second sizeless configure defers until frame().
         window.handle_toplevel_event(xdg_toplevel::Event::Configure {
             width: 740,
             height: 560,

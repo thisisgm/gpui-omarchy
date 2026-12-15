@@ -2296,7 +2296,7 @@ impl X11ClientState {
         self.loop_handle
             .insert_source(calloop::timer::Timer::immediate(), {
                 let this = self.this.clone();
-                move |mut instant, (), _| {
+                move |instant, (), _| {
                     let Some(client) = this.get_client() else {
                         return calloop::timer::TimeoutAction::Drop;
                     };
@@ -2328,35 +2328,16 @@ impl X11ClientState {
                     let presented = window.take_frame_owed();
                     let again = {
                         let mut state = client.0.borrow_mut();
-                        match state.windows.get_mut(&x_window) {
-                            Some(window_ref) => {
-                                let live = window_ref.refresh_demand.timer == Some(timer);
-                                let again = window_ref.refresh_demand.end_tick(timer, presented);
-                                if live
-                                    && !again
-                                    && let Some(RefreshState::PeriodicRefresh {
-                                        event_loop_token,
-                                        ..
-                                    }) = &mut window_ref.refresh_state
-                                {
-                                    // The source drops itself, so nothing removes its token.
-                                    *event_loop_token = None;
-                                }
-                                again
-                            }
-                            None => false,
-                        }
+                        state.windows.get_mut(&x_window).is_some_and(|window_ref| {
+                            finish_refresh_tick(
+                                &mut window_ref.refresh_demand,
+                                &mut window_ref.refresh_state,
+                                timer,
+                                presented,
+                            )
+                        })
                     };
-                    if !again {
-                        return calloop::timer::TimeoutAction::Drop;
-                    }
-
-                    // Take into account that some frames have been skipped
-                    let now = Instant::now();
-                    while instant < now {
-                        instant += refresh_rate;
-                    }
-                    calloop::timer::TimeoutAction::ToInstant(instant)
+                    refresh_timeout_action(again, instant, Instant::now(), refresh_rate)
                 }
             })
             .expect("Failed to initialize window refresh timer")
@@ -3601,7 +3582,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_tick_recovery_wakes_a_parked_timer() {
+    fn refresh_demand_recovery_request_wakes_a_parked_timer() {
         let mut demand = RefreshDemand::default();
         let first = demand.start();
         assert!(demand.begin_tick(first));
@@ -3617,4 +3598,114 @@ mod tests {
         assert!(!demand.end_tick(recovery, false));
         assert_eq!(demand.timer, None);
     }
+
+    #[test]
+    fn finish_refresh_tick_clears_only_the_parked_live_timer_token() {
+        let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let handle = event_loop.handle();
+        let token_a = handle
+            .insert_source(calloop::timer::Timer::immediate(), |_, _, _| {
+                calloop::timer::TimeoutAction::Drop
+            })
+            .unwrap();
+        let token_b = handle
+            .insert_source(calloop::timer::Timer::immediate(), |_, _, _| {
+                calloop::timer::TimeoutAction::Drop
+            })
+            .unwrap();
+        let refresh_rate = Duration::from_millis(16);
+
+        let mut demand = RefreshDemand::default();
+        let first = demand.start();
+        let mut state = Some(RefreshState::PeriodicRefresh {
+            refresh_rate,
+            event_loop_token: Some(token_a),
+        });
+        assert!(demand.begin_tick(first));
+        assert!(finish_refresh_tick(&mut demand, &mut state, first, true));
+        assert!(matches!(
+            state,
+            Some(RefreshState::PeriodicRefresh {
+                event_loop_token: Some(_),
+                ..
+            })
+        ));
+
+        // Superseded timer finishes without touching the newer timer's token.
+        demand.park();
+        let second = demand.start();
+        state = Some(RefreshState::PeriodicRefresh {
+            refresh_rate,
+            event_loop_token: Some(token_b),
+        });
+        assert!(!finish_refresh_tick(&mut demand, &mut state, first, false));
+        assert!(matches!(
+            state,
+            Some(RefreshState::PeriodicRefresh {
+                event_loop_token: Some(_),
+                ..
+            })
+        ));
+
+        // Live idle tick parks and clears the stored token so drop will not remove it twice.
+        assert!(demand.begin_tick(second));
+        assert!(!finish_refresh_tick(&mut demand, &mut state, second, false));
+        assert!(matches!(
+            state,
+            Some(RefreshState::PeriodicRefresh {
+                event_loop_token: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn refresh_timeout_action_drops_when_parked_and_advances_when_live() {
+        let rate = Duration::from_millis(16);
+        let origin = Instant::now();
+        assert!(matches!(
+            refresh_timeout_action(false, origin, origin + Duration::from_millis(20), rate),
+            calloop::timer::TimeoutAction::Drop
+        ));
+        let action = refresh_timeout_action(true, origin, origin + Duration::from_millis(20), rate);
+        assert!(matches!(
+            action,
+            calloop::timer::TimeoutAction::ToInstant(next) if next == origin + Duration::from_millis(32)
+        ));
+    }
+}
+
+fn finish_refresh_tick(
+    refresh_demand: &mut RefreshDemand,
+    refresh_state: &mut Option<RefreshState>,
+    timer: u64,
+    presented: bool,
+) -> bool {
+    let live = refresh_demand.timer == Some(timer);
+    let again = refresh_demand.end_tick(timer, presented);
+    if live
+        && !again
+        && let Some(RefreshState::PeriodicRefresh {
+            event_loop_token, ..
+        }) = refresh_state
+    {
+        // The source drops itself, so nothing removes its token.
+        *event_loop_token = None;
+    }
+    again
+}
+
+fn refresh_timeout_action(
+    again: bool,
+    mut instant: Instant,
+    now: Instant,
+    refresh_rate: Duration,
+) -> calloop::timer::TimeoutAction {
+    if !again {
+        return calloop::timer::TimeoutAction::Drop;
+    }
+    while instant < now {
+        instant += refresh_rate;
+    }
+    calloop::timer::TimeoutAction::ToInstant(instant)
 }

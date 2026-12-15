@@ -1795,47 +1795,42 @@ impl PlatformWindow for X11Window {
     }
 
     fn draw(&self, scene: &Scene) {
-        let needs_recovery_frame = {
-            let mut inner = self.0.state.borrow_mut();
-            let inner = &mut *inner;
-            inner.presented = true;
-            let Some(renderer) = &mut inner.renderer else {
-                return;
-            };
-
-            if renderer.device_lost() {
-                let raw_window = RawWindow {
-                    connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                        &*self.0.xcb,
-                    ) as *mut _,
-                    screen_id: inner.x_screen_index,
-                    window_id: self.0.x_window,
-                    visual_id: inner.visual_id,
+        run_draw_pass(
+            &self.0.state,
+            |inner| {
+                inner.presented = true;
+                let Some(renderer) = &mut inner.renderer else {
+                    return false;
                 };
-                match renderer.recover(&raw_window) {
-                    Ok(()) => {}
-                    Err(err) => {
-                        log::warn!("GPU recovery failed, will retry on next frame: {err}");
-                    }
-                }
-
-                inner.force_render_after_recovery = true;
-                true
-            } else {
-                renderer.draw(scene);
-
-                if renderer.needs_redraw() {
-                    inner.force_render_after_recovery = true;
-                    true
-                } else {
-                    false
-                }
-            }
-        };
-        // An Expose draw can run while the refresh timer is parked, so wake it for recovery.
-        if needs_recovery_frame {
-            self.schedule_frame();
-        }
+                let device_lost = renderer.device_lost();
+                let x_screen_index = inner.x_screen_index;
+                let visual_id = inner.visual_id;
+                draw_with_recovery(
+                    renderer,
+                    &mut inner.force_render_after_recovery,
+                    device_lost,
+                    |renderer| {
+                        let raw_window = RawWindow {
+                            connection:
+                                as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
+                                    &*self.0.xcb,
+                                ) as *mut _,
+                            screen_id: x_screen_index,
+                            window_id: self.0.x_window,
+                            visual_id,
+                        };
+                        if let Err(err) = renderer.recover(&raw_window) {
+                            log::warn!("GPU recovery failed, will retry on next frame: {err}");
+                        }
+                    },
+                    |renderer| {
+                        renderer.draw(scene);
+                        renderer.needs_redraw()
+                    },
+                )
+            },
+            || self.schedule_frame(),
+        );
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -2119,5 +2114,104 @@ struct TrivialDeactivationHandler {
 impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
+    }
+}
+
+fn draw_with_recovery<R>(
+    renderer: &mut R,
+    force_render_after_recovery: &mut bool,
+    device_lost: bool,
+    recover: impl FnOnce(&mut R),
+    draw: impl FnOnce(&mut R) -> bool,
+) -> bool {
+    if device_lost {
+        recover(renderer);
+        *force_render_after_recovery = true;
+        return true;
+    }
+    if draw(renderer) {
+        *force_render_after_recovery = true;
+        return true;
+    }
+    false
+}
+
+fn run_draw_pass<S>(
+    state: &RefCell<S>,
+    draw_step: impl FnOnce(&mut S) -> bool,
+    schedule_frame: impl FnOnce(),
+) {
+    let needs_recovery_frame = {
+        let mut inner = state.borrow_mut();
+        draw_step(&mut inner)
+    };
+    // An Expose draw can run while the refresh timer is parked, so wake it after releasing state.
+    if needs_recovery_frame {
+        schedule_frame();
+    }
+}
+
+#[cfg(test)]
+mod draw_recovery_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn device_lost_recovers_marks_force_render_and_wakes_after_dropping_borrow() {
+        let state = RefCell::new(((), false));
+        let recovered = Cell::new(false);
+        let drew = Cell::new(false);
+        let scheduled = Cell::new(false);
+        run_draw_pass(
+            &state,
+            |(renderer, force)| {
+                draw_with_recovery(
+                    renderer,
+                    force,
+                    true,
+                    |_| recovered.set(true),
+                    |_| {
+                        drew.set(true);
+                        false
+                    },
+                )
+            },
+            || {
+                assert!(state.try_borrow_mut().is_ok());
+                scheduled.set(true);
+            },
+        );
+        assert!(recovered.get());
+        assert!(!drew.get());
+        assert!(state.borrow().1);
+        assert!(scheduled.get());
+    }
+
+    #[test]
+    fn needs_redraw_wakes_and_normal_draw_stays_quiet() {
+        let state = RefCell::new(((), false));
+        let scheduled = Cell::new(0usize);
+        run_draw_pass(
+            &state,
+            |(renderer, force)| {
+                draw_with_recovery(renderer, force, false, |_| unreachable!(), |_| false)
+            },
+            || scheduled.set(scheduled.get() + 1),
+        );
+        assert!(!state.borrow().1);
+        assert_eq!(scheduled.get(), 0);
+
+        run_draw_pass(
+            &state,
+            |(renderer, force)| {
+                draw_with_recovery(renderer, force, false, |_| unreachable!(), |_| true)
+            },
+            || {
+                assert!(state.try_borrow_mut().is_ok());
+                scheduled.set(scheduled.get() + 1);
+            },
+        );
+        assert!(state.borrow().1);
+        assert_eq!(scheduled.get(), 1);
     }
 }
