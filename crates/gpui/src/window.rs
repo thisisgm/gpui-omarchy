@@ -1087,7 +1087,7 @@ pub(crate) struct DeferredDraw {
 }
 
 pub(crate) struct Frame {
-    draw_id: Option<u64>,
+    pub(crate) frame_id: u64,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -1156,7 +1156,7 @@ impl Frame {
 
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
-            draw_id: None,
+            frame_id: 0,
             focus: None,
             window_active: false,
             element_states: FxHashMap::default(),
@@ -1189,7 +1189,7 @@ impl Frame {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.draw_id = None;
+        self.frame_id = 0;
         self.element_states.clear();
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
@@ -4648,11 +4648,8 @@ impl Window {
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
         self.frame_time = cx.background_executor().now();
-        self.next_draw_id = self
-            .next_draw_id
-            .checked_add(1)
-            .expect("window draw ID exhausted");
-        self.next_frame.draw_id = Some(self.next_draw_id);
+        self.next_draw_id = self.next_draw_id.wrapping_add(1).max(1);
+        self.next_frame.frame_id = self.next_draw_id;
         let previous_draw = CURRENT_DRAW_ID
             .with(|current| current.replace(Some((self.handle.window_id(), self.next_draw_id))));
         let _draw_scope =
@@ -4890,7 +4887,7 @@ impl Window {
         self.needs_present.set(false);
         profiling::finish_frame!();
         Some(FrameFeedbackEvent::Submitted {
-            draw_id: self.rendered_frame.draw_id?,
+            draw_id: (self.rendered_frame.frame_id != 0).then_some(self.rendered_frame.frame_id)?,
             frame_id: receipt?,
         })
     }
@@ -11275,7 +11272,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
-                window.rendered_frame.draw_id.unwrap()
+                window.rendered_frame.frame_id
             })
             .unwrap();
         revision.set(30);
@@ -11283,7 +11280,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
-                window.rendered_frame.draw_id.unwrap()
+                window.rendered_frame.frame_id
             })
             .unwrap();
         assert_ne!(draw_a, draw_b);
@@ -11578,7 +11575,7 @@ mod tests {
                     !window.rendered_frame.scene.quads.is_empty(),
                     "the fixture must paint real scene content"
                 );
-                window.rendered_frame.draw_id.unwrap()
+                window.rendered_frame.frame_id
             })
             .unwrap();
         let receipts = Rc::new(RefCell::new(Vec::new()));

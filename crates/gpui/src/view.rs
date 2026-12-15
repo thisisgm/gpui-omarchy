@@ -313,6 +313,8 @@ impl<V: View> ViewElement<V> {
 }
 
 struct ViewElementState {
+    // Both ranges belong to the frame that completed paint.
+    frame_id: u64,
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
@@ -542,6 +544,8 @@ fn prepaint_view(
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
                 if let Some(mut element_state) = element_state
+                    && element_state.frame_id != 0
+                    && element_state.frame_id == window.rendered_frame.frame_id
                     && element_state.cache_key.bounds == bounds
                     && element_state.cache_key.content_mask == content_mask
                     && element_state.cache_key.text_style == text_style
@@ -556,6 +560,7 @@ fn prepaint_view(
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    element_state.frame_id = 0;
 
                     return (None, element_state);
                 }
@@ -575,6 +580,7 @@ fn prepaint_view(
                 (
                     Some(element),
                     ViewElementState {
+                        frame_id: 0,
                         accessed_entities,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
@@ -645,6 +651,7 @@ fn paint_view(
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
+                    element_state.frame_id = window.next_frame.frame_id;
 
                     ((), element_state)
                 },
@@ -672,10 +679,213 @@ mod tests {
     use super::*;
     use crate::{
         AppContext, FocusHandle, InteractiveElement as _, ParentElement as _,
-        StatefulInteractiveElement as _, Styled as _, TestAppContext, div, px, size,
+        StatefulInteractiveElement as _, Styled as _, TestAppContext, canvas, div, fill, px, size,
+        white,
     };
     use accesskit::{Action, ActionRequest, NodeId, Role, TreeId};
     use std::{cell::Cell, rc::Rc};
+
+    struct CacheLeaf {
+        calls: Rc<Cell<(usize, usize)>>,
+    }
+
+    impl Render for CacheLeaf {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (renders, paints) = self.calls.get();
+            self.calls.set((renders + 1, paints));
+            let calls = self.calls.clone();
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let (renders, paints) = calls.get();
+                    calls.set((renders, paints + 1));
+                    window.with_global_id("leaf-paint".into(), |id, window| {
+                        window.with_element_state::<(), _>(id, |_, _| ((), ()));
+                    });
+                    window.paint_quad(fill(bounds, white()));
+                },
+            )
+            .size(px(32.))
+        }
+    }
+
+    struct CacheParent {
+        child: Entity<CacheLeaf>,
+        renders: usize,
+    }
+
+    impl Render for CacheParent {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            self.child
+                .clone()
+                .cached(StyleRefinement::default().size(px(32.)))
+        }
+    }
+
+    struct CacheRoot {
+        parent: Entity<CacheParent>,
+        cached_parent: bool,
+        show_sibling: bool,
+    }
+
+    fn paint_only_states(name: &'static str, count: usize) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                for index in 0..count {
+                    window.with_global_id((name, index).into(), |id, window| {
+                        window.with_element_state::<(), _>(id, |_, _| ((), ()));
+                    });
+                }
+            },
+        )
+        .absolute()
+    }
+
+    impl Render for CacheRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let parent = if self.cached_parent {
+                self.parent
+                    .clone()
+                    .cached(StyleRefinement::default().size(px(32.)))
+                    .into_any_element()
+            } else {
+                self.parent.clone().into_any_element()
+            };
+
+            div()
+                .children(self.show_sibling.then(|| paint_only_states("sibling", 50)))
+                .child(parent)
+                // Keep frame 2 at 53 state accesses, below the child's old paint start of 54.
+                .child(paint_only_states("tail", 48))
+        }
+    }
+
+    fn cache_window(
+        cx: &mut TestAppContext,
+        cached_parent: bool,
+        show_sibling: bool,
+    ) -> (crate::WindowHandle<CacheRoot>, Rc<Cell<(usize, usize)>>) {
+        let calls = Rc::new(Cell::new((0, 0)));
+        let window = cx.add_window(|_, cx| {
+            let child = cx.new(|_| CacheLeaf {
+                calls: calls.clone(),
+            });
+            CacheRoot {
+                parent: cx.new(|_| CacheParent { child, renders: 0 }),
+                cached_parent,
+                show_sibling,
+            }
+        });
+        (window, calls)
+    }
+
+    fn draw_cache_frame(cx: &mut TestAppContext, window: crate::WindowHandle<CacheRoot>) -> usize {
+        cx.update_window(window.into(), |root, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+            let root = root.downcast::<CacheRoot>().unwrap();
+            root.read(cx).parent.read(cx).renders
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn cached_view_rebuilds_after_parent_skips_child(cx: &mut TestAppContext) {
+        let (window, calls) = cache_window(cx, true, true);
+        assert_eq!(calls.get(), (1, 1));
+
+        // The parent replays the child in a shorter paint-state vector.
+        window
+            .update(cx, |root, _, _| root.show_sibling = false)
+            .unwrap();
+        assert_eq!(draw_cache_frame(cx, window), 1);
+        assert_eq!(calls.get(), (1, 1));
+
+        // The uncached parent now visits the child with the same bounds.
+        window
+            .update(cx, |root, _, _| root.cached_parent = false)
+            .unwrap();
+        assert_eq!(draw_cache_frame(cx, window), 2);
+        assert_eq!(calls.get(), (2, 2));
+    }
+
+    #[gpui::test]
+    fn cached_view_reuses_consecutive_paint(cx: &mut TestAppContext) {
+        let (window, calls) = cache_window(cx, false, false);
+        assert_eq!(calls.get(), (1, 1));
+
+        for parent_renders in 2..=3 {
+            assert_eq!(draw_cache_frame(cx, window), parent_renders);
+            assert_eq!(calls.get(), (1, 1));
+        }
+    }
+
+    struct RollbackRoot {
+        child: Entity<CacheLeaf>,
+        retry_prepaint: bool,
+    }
+
+    impl Render for RollbackRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let child = self.child.clone();
+            let retry_prepaint = self.retry_prepaint;
+            canvas(
+                move |bounds, window, cx| {
+                    let cached_child = || {
+                        child
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(32.)))
+                            .into_any_element()
+                    };
+                    if retry_prepaint {
+                        let calls = child.read(cx).calls.clone();
+                        let before = calls.get();
+                        let discarded = window.transact(|window| {
+                            cached_child().prepaint_as_root(
+                                bounds.origin,
+                                bounds.size.into(),
+                                window,
+                                cx,
+                            );
+                            Err::<(), _>(())
+                        });
+                        assert_eq!(discarded, Err(()));
+                        assert_eq!(calls.get(), before, "first prepaint hits the cache");
+                    }
+
+                    let mut element = cached_child();
+                    element.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                    element
+                },
+                |_, mut element, window, cx| element.paint(window, cx),
+            )
+            .size(px(32.))
+        }
+    }
+
+    #[gpui::test]
+    fn cached_view_rebuilds_after_prepaint_rollback(cx: &mut TestAppContext) {
+        let calls = Rc::new(Cell::new((0, 0)));
+        let window = cx.add_window(|_, cx| RollbackRoot {
+            child: cx.new(|_| CacheLeaf {
+                calls: calls.clone(),
+            }),
+            retry_prepaint: false,
+        });
+        assert_eq!(calls.get(), (1, 1));
+
+        window
+            .update(cx, |root, _, _| root.retry_prepaint = true)
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (2, 2));
+            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+        })
+        .unwrap();
+    }
 
     struct CachedButton {
         focus: FocusHandle,
