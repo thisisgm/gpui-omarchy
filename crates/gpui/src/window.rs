@@ -1087,7 +1087,7 @@ pub(crate) struct DeferredDraw {
 }
 
 pub(crate) struct Frame {
-    draw_id: Option<u64>,
+    pub(crate) frame_id: u64,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -1134,6 +1134,7 @@ pub(crate) struct PaintIndex {
     debug_bounds_index: usize,
     mouse_listeners_index: usize,
     input_handlers_index: usize,
+    window_control_hitboxes_index: usize,
     cursor_styles_index: usize,
     mirror_units_index: usize,
     mirror_quads_index: usize,
@@ -1156,7 +1157,7 @@ impl Frame {
 
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
-            draw_id: None,
+            frame_id: 0,
             focus: None,
             window_active: false,
             element_states: FxHashMap::default(),
@@ -1189,7 +1190,7 @@ impl Frame {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.draw_id = None;
+        self.frame_id = 0;
         self.element_states.clear();
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
@@ -1599,12 +1600,15 @@ pub struct Window {
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     mirror: Mirror,
+    in_root_layout: bool,
+    pending_layout_mirrored: Option<bool>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
     /// input session can restart the IME connection).
     last_text_input_configuration: Option<TextInputConfiguration>,
     focused_text_input: Option<FocusId>,
+    taken_input_handler_index: Option<usize>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
@@ -2825,10 +2829,13 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             mirror: Mirror::default(),
+            in_root_layout: false,
+            pending_layout_mirrored: None,
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
+            taken_input_handler_index: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_draw_id: 0,
@@ -4435,16 +4442,29 @@ impl Window {
 
     /// Mirrors the window for a right-to-left locale, as Qt's `LayoutMirroring` with inherited children.
     pub fn set_layout_mirrored(&mut self, mirrored: bool) {
+        if !self.invalidator.not_drawing() && !self.in_root_layout {
+            // A late mode change must apply at the start of the next frame so input stays aligned.
+            self.pending_layout_mirrored = Some(mirrored);
+            return;
+        }
+        self.pending_layout_mirrored = None;
         if self.mirror.enabled != mirrored {
             self.mirror.enabled = mirrored;
-            self.refreshing = true;
-            self.refresh();
+            if self.in_root_layout {
+                self.refreshing = true;
+            } else {
+                self.refresh();
+            }
         }
     }
 
     /// Whether the window paints mirrored, see [`Self::set_layout_mirrored`].
     pub fn layout_mirrored(&self) -> bool {
         self.mirror.enabled
+    }
+
+    pub(crate) fn unmirrored_region_delta(&self) -> Option<Pixels> {
+        self.mirror.region_delta()
     }
 
     /// Paints `f` left to right in `bounds`, moved whole to its mirrored place, with pointer input; the outermost call wins.
@@ -4648,11 +4668,8 @@ impl Window {
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
         self.frame_time = cx.background_executor().now();
-        self.next_draw_id = self
-            .next_draw_id
-            .checked_add(1)
-            .expect("window draw ID exhausted");
-        self.next_frame.draw_id = Some(self.next_draw_id);
+        self.next_draw_id = self.next_draw_id.wrapping_add(1).max(1);
+        self.next_frame.frame_id = self.next_draw_id;
         let previous_draw = CURRENT_DRAW_ID
             .with(|current| current.replace(Some((self.handle.window_id(), self.next_draw_id))));
         let _draw_scope =
@@ -4675,25 +4692,27 @@ impl Window {
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
+        if let Some(mirrored) = self.pending_layout_mirrored.take() {
+            if self.mirror.enabled != mirrored {
+                self.mirror.enabled = mirrored;
+                self.refreshing = true;
+            }
+        }
         self.mirror
             .begin_frame(self.viewport_size, self.scale_factor);
         self.requested_autoscroll = None;
 
-        // Restore the previously-used input handler.
-        // Place it back into a None slot (left by a previous .take()) so that
-        // cached paint_range indices in reuse_paint find the handler at the
-        // expected position.
+        // Restore the handler to the slot owned by its cached paint range.
+        let taken_index = self.taken_input_handler_index.take();
         if let Some(input_handler) = self.platform_window.take_input_handler() {
-            if let Some(slot) = self
-                .rendered_frame
-                .input_handlers
-                .iter_mut()
-                .rev()
-                .find(|h| h.is_none())
-            {
-                *slot = Some(input_handler);
+            let handlers = &mut self.rendered_frame.input_handlers;
+            let slot = taken_index
+                .filter(|&index| handlers.get(index).is_some_and(Option::is_none))
+                .or_else(|| handlers.iter().rposition(Option::is_none));
+            if let Some(index) = slot {
+                handlers[index] = Some(input_handler);
             } else {
-                self.rendered_frame.input_handlers.push(Some(input_handler));
+                handlers.push(Some(input_handler));
             }
         }
         if !cx.mode.skip_drawing() {
@@ -4713,6 +4732,7 @@ impl Window {
                 self.last_atlas_scale_factor = scale_factor;
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
+                self.refreshing = true;
             }
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
@@ -4734,13 +4754,15 @@ impl Window {
         // paint_range indices remain valid for reuse_paint on the next frame.
         // Search backwards to find the last Some entry, since reuse_paint may
         // have copied None slots from the previous frame. (Fixes #50456)
-        let focused_text_input = if let Some(mut input_handler) = self
+        let focused_text_input = if let Some((index, mut input_handler)) = self
             .next_frame
             .input_handlers
             .iter_mut()
+            .enumerate()
             .rev()
-            .find_map(|h| h.take())
+            .find_map(|(index, handler)| handler.take().map(|handler| (index, handler)))
         {
+            self.taken_input_handler_index = Some(index);
             let accepts_text_input = input_handler.accepts_text_input(self, cx);
             self.platform_window.set_input_handler(input_handler);
             self.focus.filter(|_| accepts_text_input)
@@ -4822,6 +4844,12 @@ impl Window {
         if self.focus != focus_before_listeners {
             self.refresh();
         }
+        if self
+            .pending_layout_mirrored
+            .is_some_and(|mirrored| mirrored != self.mirror.enabled)
+        {
+            self.refresh();
+        }
         self.needs_present.set(true);
 
         #[cfg(feature = "profiler")]
@@ -4890,7 +4918,7 @@ impl Window {
         self.needs_present.set(false);
         profiling::finish_frame!();
         Some(FrameFeedbackEvent::Submitted {
-            draw_id: self.rendered_frame.draw_id?,
+            draw_id: (self.rendered_frame.frame_id != 0).then_some(self.rendered_frame.frame_id)?,
             frame_id: receipt?,
         })
     }
@@ -4982,7 +5010,9 @@ impl Window {
         #[cfg(feature = "profiler")]
         let request_layout_start = Instant::now();
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
+        self.in_root_layout = true;
         let root_layout_id = root_element.request_layout(self, cx);
+        self.in_root_layout = false;
         #[cfg(feature = "profiler")]
         let prepaint_start = Instant::now();
         self.layout_engine
@@ -4994,7 +5024,8 @@ impl Window {
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
 
-        self.prepaint_deferred_draws(cx);
+        self.prepaint_deferred_draws_from(0, cx);
+        let overlay_deferred_start = self.next_frame.deferred_draws.len();
 
         let mut prompt_element = None;
         let mut active_drag_element = None;
@@ -5021,6 +5052,7 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
+        self.prepaint_deferred_draws_from(overlay_deferred_start, cx);
         self.next_frame.mirror_input.enabled = self.mirror.enabled;
         self.next_frame.mirror_input.width = self.viewport_size.width;
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
@@ -5034,7 +5066,7 @@ impl Window {
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
 
-        self.paint_deferred_draws(cx);
+        self.paint_deferred_draws(0..overlay_deferred_start, cx);
 
         if let Some(mut prompt_element) = prompt_element {
             prompt_element.paint(self, cx);
@@ -5043,6 +5075,11 @@ impl Window {
         } else if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
         }
+
+        self.paint_deferred_draws(
+            overlay_deferred_start..self.next_frame.deferred_draws.len(),
+            cx,
+        );
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
@@ -5154,7 +5191,7 @@ impl Window {
         None
     }
 
-    fn prepaint_deferred_draws(&mut self, cx: &mut App) {
+    fn prepaint_deferred_draws_from(&mut self, mut round_start: usize, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
 
         // Process deferred draws in multiple rounds to support nesting.
@@ -5167,7 +5204,7 @@ impl Window {
         // slices on the next frame. Moving the draws out and re-appending them
         // shifts the indices of nested draws, causing reused subtrees to graft
         // the wrong deferred draws and panic in the dispatch tree.
-        let mut round_start = 0;
+        let previous_node = self.next_frame.dispatch_tree.active_node_id();
         let mut depth = 0;
         loop {
             let round_end = self.next_frame.deferred_draws.len();
@@ -5236,18 +5273,25 @@ impl Window {
             self.text_style_stack.clear();
             round_start = round_end;
         }
+        let tree = &mut self.next_frame.dispatch_tree;
+        if let Some(node) = previous_node {
+            tree.set_active_node(node);
+        } else {
+            while tree.active_node_id().is_some() {
+                tree.pop_node();
+            }
+        }
     }
 
-    fn paint_deferred_draws(&mut self, cx: &mut App) {
+    fn paint_deferred_draws(&mut self, range: Range<usize>, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
 
-        // Paint all deferred draws in priority order.
-        // Since prepaint has already processed nested deferreds, we just paint them all.
-        if self.next_frame.deferred_draws.len() == 0 {
+        if range.is_empty() {
             return;
         }
 
-        let traversal_order = self.deferred_draw_traversal_order();
+        let mut traversal_order = range.collect::<SmallVec<[_; 8]>>();
+        traversal_order.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
         let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
         for deferred_draw_ix in traversal_order {
             let deferred_draw = &mut deferred_draws[deferred_draw_ix];
@@ -5291,13 +5335,6 @@ impl Window {
         }
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
-    }
-
-    fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
-        let deferred_count = self.next_frame.deferred_draws.len();
-        let mut sorted_indices = (0..deferred_count).collect::<SmallVec<[_; 8]>>();
-        sorted_indices.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
-        sorted_indices
     }
 
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
@@ -5386,6 +5423,7 @@ impl Window {
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
             mirror_units_index: self.next_frame.mirror_units.len(),
             mirror_quads_index: self.next_frame.mirror_input.quads.len(),
@@ -5421,6 +5459,10 @@ impl Window {
                 [range.start.input_handlers_index..range.end.input_handlers_index]
                 .iter_mut()
                 .map(|handler| handler.take()),
+        );
+        self.next_frame.window_control_hitboxes.extend_from_slice(
+            &self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index],
         );
         self.next_frame.mouse_listeners.extend(
             self.rendered_frame.mouse_listeners
@@ -6498,6 +6540,7 @@ impl Window {
         // A tile removed since the frame began leaves the window glyph cache stale.
         if self.sprite_atlas.take_glyphs_invalidated() {
             self.glyph_cache.clear();
+            self.on_next_frame(|window, _| window.refresh());
         }
         let scale_factor = self.scale_factor();
         let dilation = self.text_system().glyph_dilation_for_color(color);
@@ -9850,6 +9893,117 @@ mod tests {
         size,
     };
 
+    struct DeferredOverlayProbe {
+        focus: FocusHandle,
+        paints: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl crate::EventEmitter<crate::PromptResponse> for DeferredOverlayProbe {}
+
+    impl crate::Focusable for DeferredOverlayProbe {
+        fn focus_handle(&self, _: &crate::App) -> FocusHandle {
+            self.focus.clone()
+        }
+    }
+
+    impl Render for DeferredOverlayProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let count = self.paints.clone();
+            let deferred_count = self.paints.clone();
+            div()
+                .child(canvas(
+                    |_, _, _| (),
+                    move |_, (), _, _| count.borrow_mut().push("overlay"),
+                ))
+                .child(crate::deferred(crate::deferred(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, (), _, _| deferred_count.borrow_mut().push("overlay deferred"),
+                    )
+                    .size(px(20.)),
+                )))
+        }
+    }
+
+    struct DeferredOverlayRoot {
+        tooltip: Option<crate::AnyView>,
+        paints: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for DeferredOverlayRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let tooltip = self.tooltip.clone();
+            let paints = self.paints.clone();
+            div()
+                .child(canvas(
+                    move |_, window, _| {
+                        if let Some(view) = tooltip {
+                            window.set_tooltip(crate::AnyTooltip {
+                                view,
+                                mouse_position: Point::default(),
+                                check_visible_and_update: Rc::new(|_, _, _| true),
+                            });
+                        }
+                    },
+                    |_, (), _, _| (),
+                ))
+                .child(crate::deferred(canvas(
+                    |_, _, _| (),
+                    move |_, (), _, _| paints.borrow_mut().push("root deferred"),
+                )))
+        }
+    }
+
+    #[gpui::test]
+    fn deferred_draws_prepaint_and_paint_inside_each_overlay(cx: &mut TestAppContext) {
+        for kind in ["prompt", "drag", "tooltip"] {
+            let paints = Rc::new(RefCell::new(Vec::new()));
+            let overlay = cx.new(|cx| DeferredOverlayProbe {
+                focus: cx.focus_handle(),
+                paints: paints.clone(),
+            });
+            let window = cx.add_window(|_, _| DeferredOverlayRoot {
+                tooltip: None,
+                paints: paints.clone(),
+            });
+            window
+                .update(cx, |root, window, cx| match kind {
+                    "prompt" => {
+                        window.prompt = Some(super::RenderablePromptHandle {
+                            view: Box::new(overlay),
+                        });
+                    }
+                    "drag" => {
+                        cx.active_drag = Some(crate::AnyDrag {
+                            view: overlay.into(),
+                            value: Arc::new(()),
+                            cursor_offset: Point::default(),
+                            cursor_style: None,
+                            external_payload_source: None,
+                            external_at_start: false,
+                        });
+                    }
+                    "tooltip" => root.tooltip = Some(overlay.into()),
+                    _ => unreachable!(),
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                for _ in 0..2 {
+                    paints.borrow_mut().clear();
+                    window.draw(cx).clear(cx);
+                    assert_eq!(
+                        *paints.borrow(),
+                        ["root deferred", "overlay", "overlay deferred"],
+                        "{kind}",
+                    );
+                }
+                window.prompt = None;
+                cx.active_drag = None;
+            })
+            .unwrap();
+        }
+    }
+
     #[gpui::test]
     async fn test_focus_handle_release(cx: &mut TestAppContext) {
         let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
@@ -11275,7 +11429,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
-                window.rendered_frame.draw_id.unwrap()
+                window.rendered_frame.frame_id
             })
             .unwrap();
         revision.set(30);
@@ -11283,7 +11437,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
-                window.rendered_frame.draw_id.unwrap()
+                window.rendered_frame.frame_id
             })
             .unwrap();
         assert_ne!(draw_a, draw_b);
@@ -11578,7 +11732,7 @@ mod tests {
                     !window.rendered_frame.scene.quads.is_empty(),
                     "the fixture must paint real scene content"
                 );
-                window.rendered_frame.draw_id.unwrap()
+                window.rendered_frame.frame_id
             })
             .unwrap();
         let receipts = Rc::new(RefCell::new(Vec::new()));

@@ -313,6 +313,8 @@ impl<V: View> ViewElement<V> {
 }
 
 struct ViewElementState {
+    // Both ranges belong to the frame that completed paint.
+    frame_id: u64,
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
@@ -326,6 +328,8 @@ struct ViewElementCacheKey {
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
     opacity: f32,
+    mirror_enabled: bool,
+    unmirrored_region_delta: Option<Pixels>,
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -538,14 +542,18 @@ fn prepaint_view(
                 let content_mask = window.content_mask();
                 let text_style = window.text_style();
                 let opacity = window.element_opacity();
+                let mirror_enabled = window.layout_mirrored();
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
                 if let Some(mut element_state) = element_state
+                    && element_state.frame_id != 0
+                    && element_state.frame_id == window.rendered_frame.frame_id
                     && element_state.cache_key.bounds == bounds
                     && element_state.cache_key.content_mask == content_mask
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                    && element_state.cache_key.mirror_enabled == mirror_enabled
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                     && !window.is_a11y_active()
@@ -556,6 +564,7 @@ fn prepaint_view(
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    element_state.frame_id = 0;
 
                     return (None, element_state);
                 }
@@ -575,6 +584,7 @@ fn prepaint_view(
                 (
                     Some(element),
                     ViewElementState {
+                        frame_id: 0,
                         accessed_entities,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
@@ -583,6 +593,8 @@ fn prepaint_view(
                             content_mask,
                             text_style,
                             opacity,
+                            mirror_enabled,
+                            unmirrored_region_delta: None,
                         },
                     },
                 )
@@ -623,6 +635,7 @@ fn paint_view(
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
+                    let unmirrored_region_delta = window.unmirrored_region_delta();
 
                     // Prepaint can only predict the opacity paint applies: an ancestor's
                     // hover or drag-over style depends on this frame's hit test, which
@@ -636,15 +649,22 @@ fn paint_view(
                         element_state.accessed_entities.extend(accessed_entities);
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
+                        element_state.cache_key.unmirrored_region_delta = unmirrored_region_delta;
                     } else {
                         window.reuse_paint(element_state.paint_range.clone());
-                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
-                            window.request_animation_frame();
-                        }
                     }
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
+                    // Rebuild next frame when an outer paint-time unmirrored region shifted.
+                    if element_state.cache_key.unmirrored_region_delta == unmirrored_region_delta {
+                        element_state.frame_id = window.next_frame.frame_id;
+                    }
+                    if element_state.frame_id == 0
+                        || element_state.cache_key.opacity.to_bits() != opacity.to_bits()
+                    {
+                        window.request_animation_frame();
+                    }
 
                     ((), element_state)
                 },
@@ -671,11 +691,530 @@ fn paint_component(
 mod tests {
     use super::*;
     use crate::{
-        AppContext, FocusHandle, InteractiveElement as _, ParentElement as _,
-        StatefulInteractiveElement as _, Styled as _, TestAppContext, div, px, size,
+        AppContext, FocusHandle, HitboxBehavior, InteractiveElement as _, ParentElement as _,
+        StatefulInteractiveElement as _, Styled as _, TestAppContext, WindowControlArea, canvas,
+        div, fill, point, px, size, white,
     };
     use accesskit::{Action, ActionRequest, NodeId, Role, TreeId};
     use std::{cell::Cell, rc::Rc};
+
+    struct CacheLeaf {
+        calls: Rc<Cell<(usize, usize)>>,
+    }
+
+    impl Render for CacheLeaf {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (renders, paints) = self.calls.get();
+            self.calls.set((renders + 1, paints));
+            let calls = self.calls.clone();
+            canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |bounds, hitbox, window, _| {
+                    let (renders, paints) = calls.get();
+                    calls.set((renders, paints + 1));
+                    window.with_global_id("leaf-paint".into(), |id, window| {
+                        window.with_element_state::<(), _>(id, |_, _| ((), ()));
+                    });
+                    window.insert_window_control_hitbox(WindowControlArea::Drag, hitbox);
+                    window.paint_quad(fill(bounds, white()));
+                },
+            )
+            .size(px(32.))
+        }
+    }
+
+    struct CacheParent {
+        child: Entity<CacheLeaf>,
+        renders: usize,
+    }
+
+    impl Render for CacheParent {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            self.child
+                .clone()
+                .cached(StyleRefinement::default().size(px(32.)))
+        }
+    }
+
+    struct CacheRoot {
+        parent: Entity<CacheParent>,
+        cached_parent: bool,
+        show_sibling: bool,
+        mirror_after_child: Option<bool>,
+        mouse_x: Option<Rc<Cell<Option<Pixels>>>>,
+    }
+
+    fn paint_only_states(name: &'static str, count: usize) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                for index in 0..count {
+                    window.with_global_id((name, index).into(), |id, window| {
+                        window.with_element_state::<(), _>(id, |_, _| ((), ()));
+                    });
+                }
+            },
+        )
+        .absolute()
+    }
+
+    impl Render for CacheRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let parent = if self.cached_parent {
+                self.parent
+                    .clone()
+                    .cached(StyleRefinement::default().size(px(32.)))
+                    .into_any_element()
+            } else {
+                self.parent.clone().into_any_element()
+            };
+
+            div()
+                .children(self.show_sibling.then(|| paint_only_states("sibling", 50)))
+                .child(parent)
+                // Keep frame 2 at 53 state accesses, below the child's old paint start of 54.
+                .child(paint_only_states("tail", 48))
+                .children(self.mirror_after_child.map(|mirrored| {
+                    canvas(
+                        move |_, window, _| window.set_layout_mirrored(mirrored),
+                        |_, (), _, _| (),
+                    )
+                    .absolute()
+                }))
+                .children(self.mouse_x.clone().map(|probe| {
+                    canvas(
+                        |_, _, _| (),
+                        move |_, (), window, _| {
+                            window.on_mouse_event(
+                                move |event: &crate::MouseMoveEvent, phase, _, _| {
+                                    if phase == crate::DispatchPhase::Bubble {
+                                        probe.set(Some(event.position.x));
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                }))
+        }
+    }
+
+    fn cache_window(
+        cx: &mut TestAppContext,
+        cached_parent: bool,
+        show_sibling: bool,
+    ) -> (crate::WindowHandle<CacheRoot>, Rc<Cell<(usize, usize)>>) {
+        let calls = Rc::new(Cell::new((0, 0)));
+        let window = cx.add_window(|_, cx| {
+            let child = cx.new(|_| CacheLeaf {
+                calls: calls.clone(),
+            });
+            CacheRoot {
+                parent: cx.new(|_| CacheParent { child, renders: 0 }),
+                cached_parent,
+                show_sibling,
+                mirror_after_child: None,
+                mouse_x: None,
+            }
+        });
+        (window, calls)
+    }
+
+    fn draw_cache_frame(cx: &mut TestAppContext, window: crate::WindowHandle<CacheRoot>) -> usize {
+        cx.update_window(window.into(), |root, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+            let root = root.downcast::<CacheRoot>().unwrap();
+            root.read(cx).parent.read(cx).renders
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn cached_view_rebuilds_after_parent_skips_child(cx: &mut TestAppContext) {
+        let (window, calls) = cache_window(cx, true, true);
+        assert_eq!(calls.get(), (1, 1));
+
+        // The parent replays the child in a shorter paint-state vector.
+        window
+            .update(cx, |root, _, _| root.show_sibling = false)
+            .unwrap();
+        assert_eq!(draw_cache_frame(cx, window), 1);
+        assert_eq!(calls.get(), (1, 1));
+
+        // The uncached parent now visits the child with the same bounds.
+        window
+            .update(cx, |root, _, _| root.cached_parent = false)
+            .unwrap();
+        assert_eq!(draw_cache_frame(cx, window), 2);
+        assert_eq!(calls.get(), (2, 2));
+    }
+
+    #[gpui::test]
+    fn cached_view_reuses_consecutive_paint(cx: &mut TestAppContext) {
+        let (window, calls) = cache_window(cx, false, false);
+        assert_eq!(calls.get(), (1, 1));
+
+        for parent_renders in 2..=3 {
+            assert_eq!(draw_cache_frame(cx, window), parent_renders);
+            assert_eq!(calls.get(), (1, 1));
+        }
+    }
+
+    #[gpui::test]
+    fn cached_view_replays_window_control_hitboxes(cx: &mut TestAppContext) {
+        let (window, calls) = cache_window(cx, false, false);
+        cx.update_window(window.into(), |_, window, cx| {
+            for _ in 0..2 {
+                window.draw(cx).clear(cx);
+                let frame = &window.rendered_frame;
+                let [(area, hitbox)] = frame.window_control_hitboxes.as_slice() else {
+                    panic!("expected one window control");
+                };
+                assert_eq!(*area, WindowControlArea::Drag);
+                assert!(
+                    frame
+                        .hit_test(point(px(1.), px(1.)))
+                        .ids
+                        .contains(&hitbox.id)
+                );
+            }
+            assert_eq!(calls.get(), (1, 1), "the leaf reused its paint");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn cached_view_rebuilds_after_a_late_mirroring_toggle(cx: &mut TestAppContext) {
+        use crate::{Modifiers, MouseMoveEvent};
+
+        let (window, calls) = cache_window(cx, false, false);
+        let seen_x = Rc::new(Cell::new(None));
+        window
+            .update(cx, |root, _, _| root.mouse_x = Some(seen_x.clone()))
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_layout_mirrored(true);
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (2, 2));
+        })
+        .unwrap();
+        let width = cx
+            .update_window(window.into(), |_, window, _| window.viewport_size().width)
+            .unwrap();
+        for (target, expected_before, expected_after, expected_calls) in [
+            (false, px(10.), width - px(10.), (3, 3)),
+            (true, width - px(10.), px(10.), (4, 4)),
+        ] {
+            window
+                .update(cx, |root, _, _| {
+                    root.mirror_after_child = Some(target);
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.mirror_input.enabled, !target);
+                let _ = window.dispatch_event(
+                    crate::PlatformInput::MouseMove(MouseMoveEvent {
+                        position: point(width - px(10.), px(10.)),
+                        pressed_button: None,
+                        modifiers: Modifiers::none(),
+                    }),
+                    cx,
+                );
+                assert_eq!(seen_x.take(), Some(expected_before));
+
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.mirror_input.enabled, target);
+                assert_eq!(calls.get(), expected_calls);
+                let _ = window.dispatch_event(
+                    crate::PlatformInput::MouseMove(MouseMoveEvent {
+                        position: point(width - px(10.), px(10.)),
+                        pressed_button: None,
+                        modifiers: Modifiers::none(),
+                    }),
+                    cx,
+                );
+                assert_eq!(seen_x.take(), Some(expected_after));
+
+                window.draw(cx).clear(cx);
+                assert_eq!(calls.get(), expected_calls, "the new mode is cacheable");
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn root_layout_mirroring_applies_immediately_while_stateless_prepaint_defers(
+        cx: &mut TestAppContext,
+    ) {
+        struct MirrorProbeRoot {
+            in_render: Option<bool>,
+            in_prepaint: Option<bool>,
+            seen: Rc<Cell<(bool, bool)>>,
+        }
+
+        impl Render for MirrorProbeRoot {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if let Some(mirrored) = self.in_render {
+                    window.set_layout_mirrored(mirrored);
+                    assert_eq!(window.layout_mirrored(), mirrored);
+                }
+                let in_prepaint = self.in_prepaint;
+                let seen = self.seen.clone();
+                canvas(
+                    move |_, window, _| {
+                        let before = window.layout_mirrored();
+                        if let Some(mirrored) = in_prepaint {
+                            window.set_layout_mirrored(mirrored);
+                        }
+                        before
+                    },
+                    move |_, before, window, _| seen.set((before, window.layout_mirrored())),
+                )
+                .size_full()
+            }
+        }
+
+        let seen = Rc::new(Cell::new((false, false)));
+        let window = cx.add_window(|_, _| MirrorProbeRoot {
+            in_render: Some(true),
+            in_prepaint: None,
+            seen: seen.clone(),
+        });
+        assert_eq!(
+            seen.get(),
+            (true, true),
+            "first frame must paint mirrored without a one-frame delay"
+        );
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(window.rendered_frame.mirror_input.enabled);
+        })
+        .unwrap();
+
+        window
+            .update(cx, |root, _, _| {
+                root.in_render = None;
+                root.in_prepaint = Some(false);
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(seen.get(), (true, true), "prepaint cannot flip mid-frame");
+            assert!(window.rendered_frame.mirror_input.enabled);
+
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                seen.get(),
+                (false, false),
+                "deferred mode applies next draw"
+            );
+            assert!(!window.rendered_frame.mirror_input.enabled);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn immediate_mirror_setter_clears_superseded_deferred_request(cx: &mut TestAppContext) {
+        use crate::{Modifiers, MouseMoveEvent};
+
+        struct OneShotDeferredMirrorRoot {
+            prepaint_request: Rc<Cell<Option<bool>>>,
+            mouse_x: Rc<Cell<Option<Pixels>>>,
+        }
+
+        impl Render for OneShotDeferredMirrorRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let prepaint_request = self.prepaint_request.clone();
+                let mouse_x = self.mouse_x.clone();
+                canvas(
+                    move |_, window, _| {
+                        if let Some(mirrored) = prepaint_request.take() {
+                            window.set_layout_mirrored(mirrored);
+                        }
+                    },
+                    move |_, (), window, _| {
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, _| {
+                            if phase == crate::DispatchPhase::Bubble {
+                                mouse_x.set(Some(event.position.x));
+                            }
+                        });
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let prepaint_request = Rc::new(Cell::new(None));
+        let mouse_x = Rc::new(Cell::new(None));
+        let window = cx.add_window(|_, _| OneShotDeferredMirrorRoot {
+            prepaint_request: prepaint_request.clone(),
+            mouse_x: mouse_x.clone(),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let width = window.viewport_size().width;
+            for (active, deferred, expected_x) in
+                [(false, true, width - px(10.)), (true, false, px(10.))]
+            {
+                window.set_layout_mirrored(active);
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.mirror_input.enabled, active);
+
+                prepaint_request.set(Some(deferred));
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.mirror_input.enabled, active);
+
+                // Cancel the queued deferred toggle between draws.
+                window.set_layout_mirrored(active);
+                window.draw(cx).clear(cx);
+                assert_eq!(
+                    window.rendered_frame.mirror_input.enabled, active,
+                    "stale deferred toggle must not override newer setter"
+                );
+                let _ = window.dispatch_event(
+                    crate::PlatformInput::MouseMove(MouseMoveEvent {
+                        position: point(width - px(10.), px(10.)),
+                        pressed_button: None,
+                        modifiers: Modifiers::none(),
+                    }),
+                    cx,
+                );
+                assert_eq!(mouse_x.take(), Some(expected_x));
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn cached_view_rebuilds_when_unmirrored_region_shifts(cx: &mut TestAppContext) {
+        struct UnmirroredHost {
+            child: Entity<CacheLeaf>,
+            region_x: Pixels,
+        }
+
+        impl Render for UnmirroredHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let child = self.child.clone();
+                let region_x = self.region_x;
+                div().relative().size_full().child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            let mut el = child
+                                .cached(StyleRefinement::default().size(px(40.)))
+                                .into_any_element();
+                            el.prepaint_as_root(
+                                point(px(100.), px(20.)),
+                                size(px(40.), px(40.)).into(),
+                                window,
+                                cx,
+                            );
+                            (bounds, el)
+                        },
+                        move |_, (_, mut el), window, cx| {
+                            let region =
+                                Bounds::new(point(region_x, px(0.)), size(px(200.), px(100.)));
+                            window.with_unmirrored(region, |window| el.paint(window, cx));
+                        },
+                    )
+                    .size_full(),
+                )
+            }
+        }
+
+        let calls = Rc::new(Cell::new((0, 0)));
+        let window = cx.add_window(|_, cx| UnmirroredHost {
+            child: cx.new(|_| CacheLeaf {
+                calls: calls.clone(),
+            }),
+            region_x: px(40.),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_layout_mirrored(true);
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (2, 2));
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (2, 2), "unchanged region reuses cache");
+        })
+        .unwrap();
+        window
+            .update(cx, |root, _, _| root.region_x = px(80.))
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (2, 2), "delta shift detected during paint");
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (3, 3), "shifted region forces rebuild");
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (3, 3), "new region delta caches again");
+        })
+        .unwrap();
+    }
+
+    struct RollbackRoot {
+        child: Entity<CacheLeaf>,
+        retry_prepaint: bool,
+    }
+
+    impl Render for RollbackRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let child = self.child.clone();
+            let retry_prepaint = self.retry_prepaint;
+            canvas(
+                move |bounds, window, cx| {
+                    let cached_child = || {
+                        child
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(32.)))
+                            .into_any_element()
+                    };
+                    if retry_prepaint {
+                        let calls = child.read(cx).calls.clone();
+                        let before = calls.get();
+                        let discarded = window.transact(|window| {
+                            cached_child().prepaint_as_root(
+                                bounds.origin,
+                                bounds.size.into(),
+                                window,
+                                cx,
+                            );
+                            Err::<(), _>(())
+                        });
+                        assert_eq!(discarded, Err(()));
+                        assert_eq!(calls.get(), before, "first prepaint hits the cache");
+                    }
+
+                    let mut element = cached_child();
+                    element.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                    element
+                },
+                |_, mut element, window, cx| element.paint(window, cx),
+            )
+            .size(px(32.))
+        }
+    }
+
+    #[gpui::test]
+    fn cached_view_rebuilds_after_prepaint_rollback(cx: &mut TestAppContext) {
+        let calls = Rc::new(Cell::new((0, 0)));
+        let window = cx.add_window(|_, cx| RollbackRoot {
+            child: cx.new(|_| CacheLeaf {
+                calls: calls.clone(),
+            }),
+            retry_prepaint: false,
+        });
+        assert_eq!(calls.get(), (1, 1));
+
+        window
+            .update(cx, |root, _, _| root.retry_prepaint = true)
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(calls.get(), (2, 2));
+            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+        })
+        .unwrap();
+    }
 
     struct CachedButton {
         focus: FocusHandle,
