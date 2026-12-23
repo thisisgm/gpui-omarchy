@@ -1,0 +1,36 @@
+{
+  "strictness": 1,
+  "commentTypes": ["logic", "syntax"],
+  "ignorePatterns": "/Cargo.lock\n/assets/**",
+  "rules": [
+    {
+      "id": "single-concern",
+      "rule": "Keep each PR focused on one concern. Flag unrelated refactors or independent fixes that obscure the change under review."
+    },
+    {
+      "id": "regression-proof",
+      "rule": "Require a reproducible regression test for a bug fix, or a concrete explanation of why the regression cannot be tested in CI."
+    },
+    {
+      "id": "wayland-atomicity",
+      "rule": "Preserve single pre-attach Wayland commit atomicity: title, app_id, and xdg decoration mode must precede the initial commit, and no surface.commit() may bypass frame callback tracking or produce a blank or wrong-decoration first frame."
+    },
+    {
+      "id": "wgpu-recovery-and-fallback",
+      "rule": "Never treat a refused surface.configure or a lost wgpu device as success, and never fall through into get_current_texture() on an unconfigured surface. Preserve hardware Vulkan -> hardware OpenGL -> software fallback, operator VK_DRIVER_FILES/VK_ICD_FILENAMES and FLEA_GPUI_BACKEND=opengl overrides, and bounded refusal recovery."
+    },
+    {
+      "id": "safe-failure",
+      "rule": "Reject production panic, unwrap, or expect paths reachable from compositor events, surface refusals, corrupted cache files, or missing system libraries. Require a SAFETY comment stating invariants on new or changed unsafe blocks."
+    },
+    {
+      "id": "authorship-and-house-text",
+      "rule": "Flag AI attribution, model metadata, private hostnames or paths, and non-ASCII prose (including em dashes and emojis) in new code, comments, documentation, and workflows."
+    },
+    {
+      "id": "workflow-trust",
+      "scope": [".github/workflows/**"],
+      "rule": "Pin external GitHub Actions to full commit SHAs. Use persist-credentials: false for checkout and grant only the permissions each job needs. Pass expression values to run scripts via environment variables instead of interpolating ${{ }} into shell source."
+    }
+  ]
+}

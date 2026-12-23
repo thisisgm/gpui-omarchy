@@ -1,0 +1,222 @@
+name: CI
+
+# Path-filtered PR and main CI with one required ci-ok aggregate gate.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  merge_group:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LINUX_FEATURES: "gpui_platform/wayland,gpui_platform/x11,gpui_platform/font-kit,gpui_platform/runtime_shaders"
+  CI_FEATURES: "gpui_platform/wayland,gpui_platform/x11,gpui_platform/font-kit,gpui_platform/runtime_shaders,gpui_platform/test-support,gpui_sum_tree/test-support"
+  SLIM_FEATURES: "wayland,x11,font-kit,multithreaded"
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      scripts: ${{ steps.filter.outputs.scripts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != pull_request ]; then
+            printf 'rust=true\nscripts=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rust=false scripts=false
+          changed=$(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA")
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            case "$path" in
+              crates/*|assets/*|ci/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|rustfmt.toml|clippy.toml|deny.toml|.github/workflows/ci.yml)
+                rust=true ;;
+            esac
+            case "$path" in
+              *.sh|ci/*|.github/workflows/*)
+                scripts=true ;;
+            esac
+          done <<< "$changed"
+          printf 'rust=%s\nscripts=%s\n' "$rust" "$scripts" >> "$GITHUB_OUTPUT"
+
+  fast:
+    name: Fast checks
+    needs: [changes]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        with:
+          advanced-security: false
+          online-audits: ${{ github.event_name != 'pull_request' }}
+
+      - if: needs.changes.outputs.rust == 'true'
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-12
+
+      - name: Rust formatting
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo fmt --check
+
+      - name: Slim dependency guard and workspace scope
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          set -euo pipefail
+          if cargo tree --locked -p gpui_platform --no-default-features --features "$SLIM_FEATURES" -i zbus@6.6.0 >/dev/null 2>&1; then
+            echo "::error::slim gpui_platform build pulled zbus@6.6.0 back in"
+            exit 1
+          fi
+          cargo tree --locked --workspace --target all --all-features >/dev/null
+
+      - name: ShellCheck
+        if: needs.changes.outputs.scripts == 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null; then
+            sudo apt-get update -o Acquire::Retries=3
+            sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends shellcheck
+          fi
+          git ls-files -z -- '*.sh' | xargs -0 -r shellcheck
+
+  clippy:
+    name: Clippy
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-12
+
+      - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+        with:
+          backend: github
+          version: "2.2.0"
+          cache-generation: gpui-clippy-v1
+          cache-key-suffix: clippy
+          raise-dirty-page-limits: "false"
+          save-on-pull-request: "false"
+
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends \
+            build-essential pkg-config fontconfig fonts-dejavu-core \
+            libfontconfig1-dev libfreetype6-dev libwayland-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
+            libegl1-mesa-dev libvulkan-dev libvulkan1
+
+      - name: Workspace and slim clippy
+        run: |
+          set -euo pipefail
+          mbx clippy --workspace --all-targets --locked --features "$CI_FEATURES" -- -D warnings
+          mbx clippy --locked -p gpui_platform --no-default-features --features "$SLIM_FEATURES" --lib -- -D warnings
+
+  test:
+    name: Build and test (${{ matrix.arch }})
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      GPUI_LEAK_DETECTION: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-12
+
+      - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+        with:
+          backend: github
+          version: "2.2.0"
+          cache-generation: gpui-build-v1
+          cache-key-suffix: build-${{ matrix.arch }}
+          raise-dirty-page-limits: "false"
+          save-on-pull-request: "false"
+
+      - name: Install Linux build and test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends \
+            build-essential pkg-config fontconfig fonts-dejavu-core \
+            libfontconfig1-dev libfreetype6-dev libwayland-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
+            libegl1-mesa-dev libvulkan-dev libvulkan1
+
+      - name: Workspace tests with leak detection
+        run: |
+          set -euo pipefail
+          mbx test --locked -p gpui --features test-support --test uniform_list_fixed_size
+          mbx test --workspace --locked --features "$CI_FEATURES" --lib --bins --tests --benches
+          mbx test --locked -p gpui_platform_linux --no-default-features --features wayland,x11,font-kit --lib
+          mbx test --workspace --locked --features "$CI_FEATURES" --doc
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [changes, fast, clippy, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FAST_RESULT: ${{ needs.fast.result }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ] || [ "$FAST_RESULT" != success ]; then
+            echo "mandatory gate failed: changes=$CHANGES_RESULT fast=$FAST_RESULT"
+            exit 1
+          fi
+          for result in $RESULTS; do
+            if [ "$result" != success ] && [ "$result" != skipped ]; then
+              echo "a required job finished as $result"
+              exit 1
+            fi
+          done
