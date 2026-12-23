@@ -19,6 +19,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  RUST_VERSION: "1.100.0"
   LINUX_FEATURES: "gpui_platform/wayland,gpui_platform/x11,gpui_platform/font-kit,gpui_platform/runtime_shaders"
   CI_FEATURES: "gpui_platform/wayland,gpui_platform/x11,gpui_platform/font-kit,gpui_platform/runtime_shaders,gpui_platform/test-support,gpui_sum_tree/test-support"
   SLIM_FEATURES: "wayland,x11,font-kit,multithreaded"
@@ -79,6 +80,9 @@ jobs:
 
       - if: needs.changes.outputs.rust == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-12
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt
 
       - name: Rust formatting
         if: needs.changes.outputs.rust == 'true'
@@ -119,6 +123,9 @@ jobs:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-12
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
 
       - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
         with:
@@ -169,6 +176,8 @@ jobs:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-12
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
 
       - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
         with:
