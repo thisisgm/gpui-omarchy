@@ -149,6 +149,7 @@ pub(crate) struct A11y {
     active_this_frame: bool,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
+    /// Painted bounds recorded in [`Drawable::paint`] for built-in [`Action::Click`] dispatch.
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     /// The window's title, used to label the root node so assistive
@@ -286,6 +287,58 @@ impl A11y {
         self.nodes.begin_frame(self.window_title.as_ref());
     }
 
+    /// Snapshot the prepaint accessibility builder state so [`Window::transact`] can roll it back.
+    pub(crate) fn checkpoint(&self) -> Option<A11yCheckpoint> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(A11yCheckpoint {
+            all_nodes_len: self.nodes.all_nodes.len(),
+            stack_len: self.nodes.ids_stack.len(),
+            parent_children_len: self
+                .nodes
+                .nodes_stack
+                .last()
+                .map_or(0, |node| node.children().len()),
+            focus: self.nodes.focus,
+            active_descendant: self.nodes.active_descendant,
+            last_focus_without_node: self.last_focus_without_node,
+        })
+    }
+
+    /// Restore the prepaint accessibility builder state after a rolled-back [`Window::transact`].
+    pub(crate) fn rollback(&mut self, checkpoint: Option<A11yCheckpoint>) {
+        let Some(checkpoint) = checkpoint else {
+            return;
+        };
+        if self.nodes.ids_stack.len() > checkpoint.stack_len {
+            for id in self.nodes.ids_stack.drain(checkpoint.stack_len..) {
+                self.nodes.seen_ids.remove(&id);
+                self.focus_ids.remove(&id);
+                #[cfg(debug_assertions)]
+                self.nodes.node_info.remove(&id);
+            }
+            self.nodes.nodes_stack.truncate(checkpoint.stack_len);
+        }
+        if self.nodes.all_nodes.len() > checkpoint.all_nodes_len {
+            for (id, _) in self.nodes.all_nodes.drain(checkpoint.all_nodes_len..) {
+                self.nodes.seen_ids.remove(&id);
+                self.focus_ids.remove(&id);
+                #[cfg(debug_assertions)]
+                self.nodes.node_info.remove(&id);
+            }
+        }
+        if let Some(parent) = self.nodes.nodes_stack.last_mut()
+            && parent.children().len() > checkpoint.parent_children_len
+        {
+            let kept = parent.children()[..checkpoint.parent_children_len].to_vec();
+            parent.set_children(kept);
+        }
+        self.nodes.focus = checkpoint.focus;
+        self.nodes.active_descendant = checkpoint.active_descendant;
+        self.last_focus_without_node = checkpoint.last_focus_without_node;
+    }
+
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
         let update = self.nodes.finalize();
@@ -304,6 +357,20 @@ impl A11y {
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
         self.debug.to_json()
     }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
+        self.debug.last_tree_update()
+    }
+}
+
+pub(crate) struct A11yCheckpoint {
+    all_nodes_len: usize,
+    stack_len: usize,
+    parent_children_len: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+    last_focus_without_node: Option<FocusId>,
 }
 
 /// Builder API for synthetic children. See the docs for
@@ -468,12 +535,25 @@ impl A11yNodeBuilder {
     }
 
     /// Pop the current node off the stack and finalize it into the all_nodes
-    /// list.
-    pub(crate) fn pop(&mut self) {
+    /// list, returning its index in `all_nodes`.
+    pub(crate) fn pop(&mut self) -> Option<usize> {
         debug_assert!(self.ids_stack.len() > 1, "pop would remove the root node");
 
         if let (Some(id), Some(node)) = (self.ids_stack.pop(), self.nodes_stack.pop()) {
+            let index = self.all_nodes.len();
             self.all_nodes.push((id, node));
+            Some(index)
+        } else {
+            None
+        }
+    }
+
+    /// Updates the bounds of a node already popped into `all_nodes`, verifying its id.
+    pub(crate) fn set_node_bounds(&mut self, index: usize, id: NodeId, rect: accesskit::Rect) {
+        if let Some((node_id, node)) = self.all_nodes.get_mut(index)
+            && *node_id == id
+        {
+            node.set_bounds(rect);
         }
     }
 
@@ -908,5 +988,62 @@ mod tests {
 
         let update = a11y.end_frame(Default::default());
         assert_eq!(update.focus, a);
+    }
+
+    #[test]
+    fn checkpoint_and_rollback_discards_tentative_nodes_and_focus() {
+        let mut a11y = new_a11y();
+        a11y.sync_active_flag();
+        let container = NodeId(1);
+        let kept = NodeId(2);
+        let retried = NodeId(3);
+        let dropped = NodeId(4);
+
+        assert!(a11y.nodes.push(container, test_node()));
+        assert!(a11y.nodes.push(kept, test_node()));
+        a11y.nodes.pop();
+
+        let checkpoint = a11y.checkpoint();
+        assert!(checkpoint.is_some());
+
+        assert!(a11y.nodes.push(retried, test_node()));
+        a11y.set_focusable(retried, FocusId::default());
+        a11y.set_focus(retried);
+        a11y.nodes.pop();
+
+        assert!(a11y.nodes.push(dropped, test_node()));
+        a11y.nodes.pop();
+
+        a11y.rollback(checkpoint);
+
+        assert!(!a11y.nodes.has_node(retried));
+        assert!(!a11y.nodes.has_node(dropped));
+        assert!(!a11y.focus_ids.contains_key(&retried));
+
+        // Pushing the retried node again after rollback must succeed without duplicate-id errors.
+        let mut updated = test_node();
+        updated.set_label("Retried");
+        assert!(a11y.nodes.push(retried, updated));
+        a11y.set_focusable(retried, FocusId::default());
+        a11y.set_focus(retried);
+        a11y.nodes.pop();
+
+        a11y.nodes.pop(); // container
+
+        let update = a11y.end_frame(Default::default());
+        assert_eq!(update.focus, retried);
+        let (_, container_node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == container)
+            .expect("container node present");
+        assert_eq!(container_node.children(), &[kept, retried]);
+        assert!(update.nodes.iter().all(|(id, _)| *id != dropped));
+        let (_, retried_node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == retried)
+            .expect("retried node present");
+        assert_eq!(retried_node.label(), Some("Retried"));
     }
 }

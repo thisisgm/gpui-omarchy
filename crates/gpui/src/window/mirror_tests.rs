@@ -450,3 +450,7 @@ mod owner;
 
 #[path = "mirror_capture_tests.rs"]
 mod capture;
+
+#[cfg(not(target_family = "wasm"))]
+#[path = "mirror_a11y_tests.rs"]
+mod a11y;
