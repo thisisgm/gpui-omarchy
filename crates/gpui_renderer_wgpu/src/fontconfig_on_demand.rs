@@ -46,12 +46,10 @@ fn wait_prewarmed_fontconfig() {
     // Hold the mutex while joining so a second caller never observes `Ready` before `FcInit`
     // has finished returning. `FcInit` never re-enters this function.
     let mut slot = PREWARMED_FC.lock();
-    if let Some(PrewarmedFc::Pending(handle)) = slot.take() {
-        let _ = handle.join();
-        *slot = Some(PrewarmedFc::Ready);
-    } else if slot.is_none() {
-        // Leave `None` untouched when prewarm was never started.
-    } else {
+    if matches!(slot.as_ref(), Some(PrewarmedFc::Pending(_))) {
+        if let Some(PrewarmedFc::Pending(handle)) = slot.take() {
+            let _ = handle.join();
+        }
         *slot = Some(PrewarmedFc::Ready);
     }
 }
@@ -381,5 +379,20 @@ unsafe fn destroy(pattern: *mut fc::FcPattern, objects: *mut fc::FcObjectSet) {
         if !objects.is_null() {
             fc::FcObjectSetDestroy(objects);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_prewarmed_fontconfig_preserves_ready_state_across_calls() {
+        prewarm_fontconfig();
+        assert!(fontconfig_prewarm_started());
+        wait_prewarmed_fontconfig();
+        assert!(fontconfig_prewarm_started());
+        wait_prewarmed_fontconfig();
+        assert!(fontconfig_prewarm_started());
     }
 }

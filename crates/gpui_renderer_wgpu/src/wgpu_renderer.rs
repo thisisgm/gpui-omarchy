@@ -422,6 +422,8 @@ struct WgpuRendererCore {
     #[cfg(not(target_family = "wasm"))]
     pipeline_cache: Option<Arc<crate::pipeline_cache::DiskPipelineCache>>,
     #[cfg(not(target_family = "wasm"))]
+    pipeline_cache_pending_save: bool,
+    #[cfg(not(target_family = "wasm"))]
     storage_shader: Option<Arc<wgpu::ShaderModule>>,
 }
 
@@ -1398,6 +1400,13 @@ impl WgpuRenderer {
             || device_errors.device_lost(),
         );
         #[cfg(not(target_family = "wasm"))]
+        if presented && core.pipeline_cache_pending_save {
+            core.pipeline_cache_pending_save = false;
+            if let Some(cache) = &core.pipeline_cache {
+                cache.save_if_changed_async();
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
         }
@@ -1673,8 +1682,6 @@ impl WgpuRendererCore {
                 (bind_group_layouts, pipelines)
             }
         };
-        #[cfg(not(target_family = "wasm"))]
-        context.save_pipeline_cache_async();
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1792,6 +1799,8 @@ impl WgpuRendererCore {
             path_tiles: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
             pipeline_cache: context.pipeline_cache_arc(),
+            #[cfg(not(target_family = "wasm"))]
+            pipeline_cache_pending_save: true,
             #[cfg(not(target_family = "wasm"))]
             storage_shader: context.storage_shader_arc(),
         }

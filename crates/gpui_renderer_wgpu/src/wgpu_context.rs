@@ -377,13 +377,6 @@ impl WgpuContext {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn save_pipeline_cache_async(&self) {
-        if let Some(cache) = &self.pipeline_cache {
-            cache.save_if_changed_async();
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn storage_shader_module(&self) -> Option<&wgpu::ShaderModule> {
         self.storage_shader.as_deref()
     }
