@@ -55,6 +55,9 @@ js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
 wgpu = { workspace = true, features = ["webgl"] }
 
+[build-dependencies]
+naga = { version = "31.0.1", default-features = false, features = ["wgsl-in", "spv-out"] }
+
 [dev-dependencies]
 criterion.workspace = true
 gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["bench-support"] }

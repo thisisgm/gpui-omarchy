@@ -3,11 +3,15 @@ mod cosmic_text_system;
 mod fontconfig_on_demand;
 #[cfg(not(target_family = "wasm"))]
 mod gpu_fence;
+#[cfg(not(target_family = "wasm"))]
+mod pipeline_cache;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;
 
 pub use cosmic_text_system::*;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub use fontconfig_on_demand::{match_fontconfig_family, prewarm_fontconfig};
 #[cfg(not(target_family = "wasm"))]
 pub use gpu_fence::{FenceClock, GpuCompletionSink};
 pub use wgpu;
