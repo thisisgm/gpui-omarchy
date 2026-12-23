@@ -355,6 +355,7 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
         node_id: DispatchNodeId,
         mirror_hitbox_start: usize,
         mirror_hitbox_end: usize,
+        a11y_node_index: Option<usize>,
         global_id: Option<GlobalElementId>,
         inspector_id: Option<InspectorElementId>,
         bounds: Bounds<Pixels>,
@@ -441,39 +442,41 @@ impl<E: Element> Drawable<E> {
                 }
 
                 let bounds = window.layout_bounds(layout_id);
-                let mut pushed_a11y_node = false;
+                let mut pushed_a11y_node = None;
                 if window.a11y.is_active() {
                     if let Some(global_id) = global_id.as_ref() {
                         if let Some(role) = self.element.a11y_role() {
                             let node_id = global_id.accesskit_node_id();
                             let mut node = accesskit::Node::new(role);
-                            let scale = window.scale_factor();
-                            node.set_bounds(accesskit::Rect {
-                                x0: (bounds.origin.x.0 * scale) as f64,
-                                y0: (bounds.origin.y.0 * scale) as f64,
-                                x1: ((bounds.origin.x.0 + bounds.size.width.0) * scale) as f64,
-                                y1: ((bounds.origin.y.0 + bounds.size.height.0) * scale) as f64,
-                            });
+                            let initial_rect = window.a11y_rect(bounds);
+                            node.set_bounds(initial_rect);
                             self.element.write_a11y_info(&mut node);
-                            window.a11y.node_bounds.insert(node_id, bounds);
-                            pushed_a11y_node = window.a11y.nodes.push(node_id, node);
-                            #[cfg(debug_assertions)]
-                            if pushed_a11y_node {
-                                let view = window
+                            if window.a11y.nodes.push(node_id, node) {
+                                window
                                     .a11y
-                                    .view_type_names
-                                    .get(&window.current_view())
-                                    .copied();
-                                let source_location = self.element.source_location();
-                                window.a11y.nodes.record_node_info(
-                                    node_id,
-                                    crate::window::a11y::debug::NodeDebugInfo {
-                                        synthetic: false,
-                                        view,
-                                        element_id: global_id.last().map(|id| format!("{id:?}")),
-                                        source_location,
-                                    },
-                                );
+                                    .node_bounds
+                                    .insert(node_id, window.mirror_frame_bounds(bounds));
+                                pushed_a11y_node = Some((node_id, initial_rect));
+                                #[cfg(debug_assertions)]
+                                {
+                                    let view = window
+                                        .a11y
+                                        .view_type_names
+                                        .get(&window.current_view())
+                                        .copied();
+                                    let source_location = self.element.source_location();
+                                    window.a11y.nodes.record_node_info(
+                                        node_id,
+                                        crate::window::a11y::debug::NodeDebugInfo {
+                                            synthetic: false,
+                                            view,
+                                            element_id: global_id
+                                                .last()
+                                                .map(|id| format!("{id:?}")),
+                                            source_location,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -491,7 +494,7 @@ impl<E: Element> Drawable<E> {
                 );
                 window.next_frame.dispatch_tree.pop_node();
 
-                if pushed_a11y_node {
+                let a11y_node_index = if let Some((a11y_node_id, initial_rect)) = pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
                         #[cfg(debug_assertions)]
                         let creator = crate::window::a11y::debug::NodeCreator {
@@ -503,10 +506,8 @@ impl<E: Element> Drawable<E> {
                             element_id: global_id.last().map(|id| format!("{id:?}")),
                             source_location: self.element.source_location(),
                         };
-                        let mut builder = A11ySubtreeBuilder::new(
-                            global_id.accesskit_node_id(),
-                            &mut window.a11y.nodes,
-                        );
+                        let mut builder =
+                            A11ySubtreeBuilder::new(a11y_node_id, &mut window.a11y.nodes);
                         #[cfg(debug_assertions)]
                         {
                             builder = builder.with_creator(creator);
@@ -514,8 +515,16 @@ impl<E: Element> Drawable<E> {
                         self.element
                             .a11y_synthetic_children(&mut prepaint, &mut builder);
                     }
-                    window.a11y.nodes.pop();
-                }
+                    let custom_bounds = window
+                        .a11y
+                        .nodes
+                        .current_node_mut()
+                        .and_then(|node| node.bounds())
+                        != Some(initial_rect);
+                    window.a11y.nodes.pop().filter(|_| !custom_bounds)
+                } else {
+                    None
+                };
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();
@@ -525,6 +534,7 @@ impl<E: Element> Drawable<E> {
                     node_id,
                     mirror_hitbox_start,
                     mirror_hitbox_end: window.next_frame.hitboxes.len(),
+                    a11y_node_index,
                     global_id,
                     inspector_id,
                     bounds,
@@ -546,6 +556,7 @@ impl<E: Element> Drawable<E> {
                 node_id,
                 mirror_hitbox_start,
                 mirror_hitbox_end,
+                a11y_node_index,
                 global_id,
                 inspector_id,
                 bounds,
@@ -556,6 +567,14 @@ impl<E: Element> Drawable<E> {
                 if let Some(element_id) = self.element.id() {
                     window.element_id_stack.push(element_id);
                     debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
+                }
+
+                if let (Some(a11y_index), Some(global_id)) = (a11y_node_index, global_id.as_ref()) {
+                    window.update_a11y_bounds_for_mirror_unit(
+                        a11y_index,
+                        global_id.accesskit_node_id(),
+                        bounds,
+                    );
                 }
 
                 window.next_frame.dispatch_tree.set_active_node(node_id);

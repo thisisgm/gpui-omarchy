@@ -7406,6 +7406,7 @@ impl Window {
     }
 
     /// Maps logical bounds the platform positions against (an IME caret) to painted ones.
+    #[cfg(test)]
     pub(crate) fn mirror_bounds_out(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
         self.mirror_bounds_out_for_scope(bounds, None)
     }
@@ -8994,6 +8995,47 @@ impl Window {
         self.a11y.is_active()
     }
 
+    /// Maps logical element bounds to painted bounds using the active frame mirror state.
+    pub(crate) fn mirror_frame_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        self.mirror.bounds(bounds)
+    }
+
+    /// Converts logical element bounds to AccessKit device-pixel bounds, applying the active mirror transform.
+    pub(crate) fn a11y_rect(&self, bounds: Bounds<Pixels>) -> accesskit::Rect {
+        let scale = self.scale_factor();
+        let x0 = bounds.origin.x.0 * scale;
+        let x1 = (bounds.origin.x.0 + bounds.size.width.0) * scale;
+        let (x0, x1) = if self.mirror.enabled {
+            let span = self.mirror.scaled_span(ScaledPixels(x0)..ScaledPixels(x1));
+            (span.start.0, span.end.0)
+        } else {
+            (x0, x1)
+        };
+        accesskit::Rect {
+            x0: x0 as f64,
+            y0: (bounds.origin.y.0 * scale) as f64,
+            x1: x1 as f64,
+            y1: ((bounds.origin.y.0 + bounds.size.height.0) * scale) as f64,
+        }
+    }
+
+    /// Updates a previously recorded AccessKit node's bounds during paint if an active
+    /// mirror unit (`with_unmirrored`) overrides the default frame reflection.
+    pub(crate) fn update_a11y_bounds_for_mirror_unit(
+        &mut self,
+        index: usize,
+        id: accesskit::NodeId,
+        bounds: Bounds<Pixels>,
+    ) {
+        if !self.mirror.in_unit() {
+            return;
+        }
+        let rect = self.a11y_rect(bounds);
+        let physical_bounds = self.mirror.bounds(bounds);
+        self.a11y.nodes.set_node_bounds(index, id, rect);
+        self.a11y.node_bounds.insert(id, physical_bounds);
+    }
+
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
@@ -9042,8 +9084,8 @@ impl Window {
         match request.action {
             accesskit::Action::Click => {
                 if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
-                    // Dispatch takes painted positions, so a mirrored window maps the logical node first.
-                    let center = self.mirror_bounds_out(bounds).center();
+                    // `node_bounds` stores painted positions, matching what `dispatch_event` expects.
+                    let center = bounds.center();
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
                         position: center,

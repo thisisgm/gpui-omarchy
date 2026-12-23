@@ -304,6 +304,11 @@ impl A11y {
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
         self.debug.to_json()
     }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
+        self.debug.last_tree_update()
+    }
 }
 
 /// Builder API for synthetic children. See the docs for
@@ -468,12 +473,25 @@ impl A11yNodeBuilder {
     }
 
     /// Pop the current node off the stack and finalize it into the all_nodes
-    /// list.
-    pub(crate) fn pop(&mut self) {
+    /// list, returning its index in `all_nodes`.
+    pub(crate) fn pop(&mut self) -> Option<usize> {
         debug_assert!(self.ids_stack.len() > 1, "pop would remove the root node");
 
         if let (Some(id), Some(node)) = (self.ids_stack.pop(), self.nodes_stack.pop()) {
+            let index = self.all_nodes.len();
             self.all_nodes.push((id, node));
+            Some(index)
+        } else {
+            None
+        }
+    }
+
+    /// Updates the bounds of a node already popped into `all_nodes`, verifying its id.
+    pub(crate) fn set_node_bounds(&mut self, index: usize, id: NodeId, rect: accesskit::Rect) {
+        if let Some((node_id, node)) = self.all_nodes.get_mut(index)
+            && *node_id == id
+        {
+            node.set_bounds(rect);
         }
     }
 
