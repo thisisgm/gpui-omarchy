@@ -1289,7 +1289,7 @@ impl WaylandConnection {
             Ok(())
         })?;
 
-        let compositor_gpu = detect_compositor_gpu();
+        let compositor_gpu = take_or_detect_compositor_gpu();
         let gpu_context = Rc::new(RefCell::new(None));
 
         let (frame_ping, frame_ping_source) =
@@ -1956,6 +1956,28 @@ impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for Dm
                 state.device = Some(u64::from_ne_bytes(bytes));
             }
         }
+    }
+}
+
+static PREWARMED_COMPOSITOR_GPU: parking_lot::Mutex<
+    Option<std::thread::JoinHandle<Option<CompositorGpuHint>>>,
+> = parking_lot::Mutex::new(None);
+
+pub(crate) fn prewarm_compositor_gpu() {
+    let mut slot = PREWARMED_COMPOSITOR_GPU.lock();
+    if slot.is_none() {
+        *slot = std::thread::Builder::new()
+            .name("wayland-dmabuf-probe".into())
+            .spawn(detect_compositor_gpu)
+            .ok();
+    }
+}
+
+fn take_or_detect_compositor_gpu() -> Option<CompositorGpuHint> {
+    let pending = PREWARMED_COMPOSITOR_GPU.lock().take();
+    match pending {
+        Some(handle) => handle.join().ok().flatten(),
+        None => detect_compositor_gpu(),
     }
 }
 

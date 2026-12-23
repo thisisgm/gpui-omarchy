@@ -4237,6 +4237,10 @@ mod startup_environment_tests {
         if std::env::var_os(CHILD_ENV).is_some() {
             crate::linux::prewarm_gpu();
             assert_eq!(std::env::var_os("XDG_ACTIVATION_TOKEN"), None);
+            assert!(
+                gpui_renderer_wgpu::fontconfig_prewarm_started(),
+                "windowed prewarm should start fontconfig after startup env edits"
+            );
             let startup = super::process_startup_environment()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4263,6 +4267,10 @@ mod startup_environment_tests {
             assert_eq!(gpui::guess_compositor(), "Headless");
             crate::linux::prewarm_gpu();
             assert_eq!(std::env::var("XDG_ACTIVATION_TOKEN").as_deref(), Ok(TOKEN));
+            assert!(
+                !gpui_renderer_wgpu::fontconfig_prewarm_started(),
+                "headless prewarm must not spawn a fontconfig thread"
+            );
             let platform = crate::linux::current_platform(false);
             let error = platform
                 .request_windowing(WindowingRequest::Windowed(environment))

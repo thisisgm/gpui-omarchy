@@ -683,6 +683,36 @@ impl WaylandWindowState {
             ),
             options.window_background,
         );
+        // Send title, app_id, decoration mode and the initial empty commit before WgpuRenderer::new
+        // so the compositor computes and delivers xdg_surface.configure in parallel with GPU setup,
+        // with all pre-map window metadata committed atomically in one shot.
+        let initial_decorations = if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
+            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
+                xdg_state.toplevel.set_title(title.to_string());
+            }
+
+            if let Some(app_id) = options.app_id.as_ref() {
+                xdg_state.toplevel.set_app_id(app_id.clone());
+            }
+
+            if let Some(decoration) = xdg_state.decoration.as_ref() {
+                decoration.set_mode(options.window_decorations.to_xdg());
+            }
+
+            match options.window_bounds {
+                gpui::WindowBounds::Maximized(_) => xdg_state.toplevel.set_maximized(),
+                gpui::WindowBounds::Fullscreen(_) => xdg_state.toplevel.set_fullscreen(None),
+                gpui::WindowBounds::Windowed(_) => {}
+            }
+            settled_decorations(xdg_state.decoration.is_some(), options.window_decorations)
+        } else {
+            WindowDecorations::Client
+        };
+        surface.commit();
+        if let Some(backend) = surface.backend().upgrade() {
+            let _ = wayland_client::Connection::from_backend(backend).flush();
+        }
+
         let renderer = {
             let raw_window = RawWindow {
                 window: surface.id().as_ptr().cast::<c_void>(),
@@ -706,14 +736,6 @@ impl WaylandWindowState {
         };
 
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
-                xdg_state.toplevel.set_title(title.to_string());
-            }
-
-            if let Some(app_id) = options.app_id.as_ref() {
-                xdg_state.toplevel.set_app_id(app_id.clone());
-            }
-
             // Set max window size based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size() as i32;
@@ -739,7 +761,7 @@ impl WaylandWindowState {
             bounds,
             scale: 1.0,
             input_handler: None,
-            decorations: WindowDecorations::Client,
+            decorations: initial_decorations,
             background_appearance: options.window_background,
             fullscreen: false,
             maximized: false,
@@ -2075,8 +2097,7 @@ impl WaylandWindow {
             retry_wait: Rc::new(Cell::new(Duration::ZERO)),
         });
 
-        // Kick things off
-        surface.commit();
+        // Initial empty commit already flushed inside WaylandWindowState::new before WgpuRenderer::new.
 
         Ok((this, surface.id()))
     }
@@ -3366,6 +3387,10 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().fullscreen
     }
 
+    fn applies_initial_window_bounds(&self) -> bool {
+        matches!(self.borrow().surface_state, WaylandSurfaceState::Xdg(_))
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.callbacks.borrow_mut().request_frame = Some(callback);
     }
@@ -3678,21 +3703,24 @@ impl PlatformWindow for WaylandWindow {
 
     fn request_decorations(&self, decorations: WindowDecorations) {
         let mut state = self.borrow_mut();
-        let protocol = match state.surface_state.decoration() {
-            Some(decoration) => {
-                decoration.set_mode(decorations.to_xdg());
-                true
+        let protocol = state.surface_state.decoration().is_some();
+        let target = settled_decorations(protocol, decorations);
+        if state.decorations == target {
+            if !protocol && matches!(decorations, WindowDecorations::Server) {
+                log::info!(
+                    "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
+                );
             }
-            None => {
-                if matches!(decorations, WindowDecorations::Server) {
-                    log::info!(
-                        "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
-                    );
-                }
-                false
-            }
-        };
-        state.decorations = settled_decorations(protocol, decorations);
+            return;
+        }
+        if let Some(decoration) = state.surface_state.decoration() {
+            decoration.set_mode(decorations.to_xdg());
+        } else if matches!(decorations, WindowDecorations::Server) {
+            log::info!(
+                "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
+            );
+        }
+        state.decorations = target;
         update_window(state);
         self.0.request_redraw();
     }

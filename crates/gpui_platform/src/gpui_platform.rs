@@ -58,13 +58,22 @@ pub fn web_init() {
     gpui_platform_web::init_logging();
 }
 
-/// Call at the top of `main` so Vulkan instance creation overlaps the app's own startup work.
+/// Call at the top of `main` so Vulkan and fontconfig setup overlap the app's own startup work.
 #[cfg(all(
     any(target_os = "linux", target_os = "freebsd"),
     not(target_env = "ohos")
 ))]
 pub fn prewarm_gpu() {
     gpui_platform_linux::prewarm_gpu();
+}
+
+/// Resolves a fontconfig family query (such as `"monospace"`) via the prewarmed process fontconfig.
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos")
+))]
+pub fn match_fontconfig_family(query: &str) -> Option<String> {
+    gpui_platform_linux::match_fontconfig_family(query)
 }
 
 /// Returns the default [`Platform`] for the current OS.

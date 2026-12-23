@@ -55,12 +55,25 @@ pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::new(allowed_modes))
 }
 
-/// Prewarms Vulkan off-thread on Wayland/X11 unless `GPUI_HEADLESS` or `ZED_HEADLESS` is set; unused on GL, it is held until exit.
+/// Prewarms Vulkan, Wayland dmabuf GPU detection, and fontconfig off-thread on Wayland/X11 unless headless.
 pub fn prewarm_gpu() {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[cfg(any(feature = "wayland", feature = "x11"))]
     if !headless_env_set() {
-        // The Vulkan loader reads the environment, so the platform's startup edits must come first.
+        // Both fontconfig and the Vulkan loader read the environment via C getenv, so the
+        // platform's startup env edits must complete before any prewarm thread starts.
         take_startup_environment_before_threads();
+        gpui_renderer_wgpu::prewarm_fontconfig();
+        #[cfg(feature = "wayland")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+            self::wayland::prewarm_compositor_gpu();
+        }
         gpui_renderer_wgpu::WgpuContext::prewarm_vulkan_instance();
     }
+}
+
+/// Resolves a fontconfig family query through the prewarmed process fontconfig.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn match_fontconfig_family(query: &str) -> Option<String> {
+    gpui_renderer_wgpu::match_fontconfig_family(query)
 }

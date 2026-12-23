@@ -4,12 +4,91 @@
 use anyhow::{Context as _, Result};
 use fontconfig_sys as fc;
 use fontconfig_sys::constants::{FC_CHARSET, FC_FAMILY, FC_FILE, FC_LANG};
+use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::os::raw::c_char;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+
+enum PrewarmedFc {
+    Pending(std::thread::JoinHandle<()>),
+    Ready,
+}
+
+static PREWARMED_FC: Mutex<Option<PrewarmedFc>> = Mutex::new(None);
+
+/// Loads fontconfig's XML rules and caches off-thread so the first frame never stalls on `FcInit`.
+pub fn prewarm_fontconfig() {
+    let mut slot = PREWARMED_FC.lock();
+    if slot.is_none() {
+        *slot = std::thread::Builder::new()
+            .name("gpu-fontconfig-prewarm".into())
+            .spawn(|| {
+                // SAFETY: `FcInit` initializes fontconfig's process-global config once; any reader
+                // blocks in `wait_prewarmed_fontconfig` until this thread joins.
+                unsafe {
+                    fc::FcInit();
+                }
+            })
+            .ok()
+            .map(PrewarmedFc::Pending);
+    }
+}
+
+/// Reports whether `prewarm_fontconfig` has been triggered in this process.
+pub fn fontconfig_prewarm_started() -> bool {
+    PREWARMED_FC.lock().is_some()
+}
+
+fn wait_prewarmed_fontconfig() {
+    // Hold the mutex while joining so a second caller never observes `Ready` before `FcInit`
+    // has finished returning. `FcInit` never re-enters this function.
+    let mut slot = PREWARMED_FC.lock();
+    if matches!(slot.as_ref(), Some(PrewarmedFc::Pending(_))) {
+        if let Some(PrewarmedFc::Pending(handle)) = slot.take() {
+            let _ = handle.join();
+        }
+        *slot = Some(PrewarmedFc::Ready);
+    }
+}
+
+/// Resolves the preferred font family for `query` (for example `"monospace"`) through the already-warmed
+/// process fontconfig without spawning an `fc-match` subprocess.
+pub fn match_fontconfig_family(query: &str) -> Option<String> {
+    let query = CString::new(query).ok()?;
+    wait_prewarmed_fontconfig();
+    // SAFETY: every fontconfig object allocated here is destroyed before returning, and the family
+    // string is copied into an owned `String` before `matched` is destroyed.
+    unsafe {
+        let config = fc::FcConfigGetCurrent();
+        if config.is_null() {
+            return None;
+        }
+        let pattern = fc::FcNameParse(query.as_ptr().cast());
+        if pattern.is_null() {
+            return None;
+        }
+        if fc::FcConfigSubstitute(config, pattern, fc::FcMatchPattern) == 0 {
+            fc::FcPatternDestroy(pattern);
+            return None;
+        }
+        fc::FcDefaultSubstitute(pattern);
+        let mut result = fc::FcResultNoMatch;
+        let matched = fc::FcFontMatch(config, pattern, &mut result);
+        fc::FcPatternDestroy(pattern);
+        if matched.is_null() {
+            return None;
+        }
+        let family = pattern_string(matched, FC_FAMILY)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        fc::FcPatternDestroy(matched);
+        family
+    }
+}
 
 /// Remembers what fontconfig was already asked, so each family, character and file costs one lookup.
 #[derive(Default)]
@@ -34,9 +113,13 @@ impl OnDemandFonts {
     }
 
     fn config(&self) -> *mut fc::FcConfig {
-        self.config
-            .as_ref()
-            .map_or_else(|| unsafe { fc::FcConfigGetCurrent() }, |config| config.0)
+        self.config.as_ref().map_or_else(
+            || {
+                wait_prewarmed_fontconfig();
+                unsafe { fc::FcConfigGetCurrent() }
+            },
+            |config| config.0,
+        )
     }
 
     /// Retains the exact matched family, because one TTC file can contain all five CJK variants.
@@ -296,5 +379,20 @@ unsafe fn destroy(pattern: *mut fc::FcPattern, objects: *mut fc::FcObjectSet) {
         if !objects.is_null() {
             fc::FcObjectSetDestroy(objects);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_prewarmed_fontconfig_preserves_ready_state_across_calls() {
+        prewarm_fontconfig();
+        assert!(fontconfig_prewarm_started());
+        wait_prewarmed_fontconfig();
+        assert!(fontconfig_prewarm_started());
+        wait_prewarmed_fontconfig();
+        assert!(fontconfig_prewarm_started());
     }
 }
