@@ -27,7 +27,7 @@ pub fn prewarm_fontconfig() {
             .name("gpu-fontconfig-prewarm".into())
             .spawn(|| {
                 // SAFETY: `FcInit` initializes fontconfig's process-global config once; any reader
-                // joins this thread before calling `FcConfigGetCurrent`.
+                // blocks in `wait_prewarmed_fontconfig` until this thread joins.
                 unsafe {
                     fc::FcInit();
                 }
@@ -37,22 +37,22 @@ pub fn prewarm_fontconfig() {
     }
 }
 
+/// Reports whether `prewarm_fontconfig` has been triggered in this process.
+pub fn fontconfig_prewarm_started() -> bool {
+    PREWARMED_FC.lock().is_some()
+}
+
 fn wait_prewarmed_fontconfig() {
-    let handle = {
-        let mut slot = PREWARMED_FC.lock();
-        match slot.take() {
-            Some(PrewarmedFc::Pending(handle)) => {
-                *slot = Some(PrewarmedFc::Ready);
-                Some(handle)
-            }
-            other => {
-                *slot = other;
-                None
-            }
-        }
-    };
-    if let Some(handle) = handle {
+    // Hold the mutex while joining so a second caller never observes `Ready` before `FcInit`
+    // has finished returning. `FcInit` never re-enters this function.
+    let mut slot = PREWARMED_FC.lock();
+    if let Some(PrewarmedFc::Pending(handle)) = slot.take() {
         let _ = handle.join();
+        *slot = Some(PrewarmedFc::Ready);
+    } else if slot.is_none() {
+        // Leave `None` untouched when prewarm was never started.
+    } else {
+        *slot = Some(PrewarmedFc::Ready);
     }
 }
 

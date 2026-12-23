@@ -419,6 +419,10 @@ struct WgpuRendererCore {
     path_paints: Vec<PathPaint>,
     path_curves: Vec<PathCurve>,
     path_tiles: Vec<PathTile>,
+    #[cfg(not(target_family = "wasm"))]
+    pipeline_cache: Option<Arc<crate::pipeline_cache::DiskPipelineCache>>,
+    #[cfg(not(target_family = "wasm"))]
+    storage_shader: Option<Arc<wgpu::ShaderModule>>,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -821,6 +825,32 @@ impl WgpuRenderer {
     }
 }
 
+/// Configures `surface` while checking validation and OOM scopes so a failed deferred
+/// configure never marks the surface configured or falls through into `get_current_texture()`.
+fn configure_surface_checked(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<(), String> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        surface.configure(device, config);
+        let oom_err = gpui::block_on(oom_scope.pop());
+        let val_err = gpui::block_on(validation_scope.pop());
+        if let Some(err) = val_err.or(oom_err) {
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        surface.configure(device, config);
+        Ok(())
+    }
+}
+
 impl WgpuRendererCore {
     fn create_bind_group_layouts(
         device: &wgpu::Device,
@@ -1186,8 +1216,21 @@ impl WgpuRenderer {
 
         self.suboptimal.swapchain_replaced();
         if let RendererState::Ready { surface, core } = &self.state {
-            surface.configure(&core.resources.device, &self.surface_config);
-            self.surface_configured = true;
+            if !self.surface_configured {
+                match configure_surface_checked(
+                    surface,
+                    &core.resources.device,
+                    &self.surface_config,
+                ) {
+                    Ok(()) => self.surface_configured = true,
+                    Err(error) => {
+                        log::error!("Initial surface configuration failed on resize: {error}");
+                        self.last_surface_error = Some(error);
+                    }
+                }
+            } else {
+                surface.configure(&core.resources.device, &self.surface_config);
+            }
         }
     }
 
@@ -1276,8 +1319,14 @@ impl WgpuRenderer {
         };
 
         if !self.surface_configured {
-            surface.configure(&core.resources.device, &self.surface_config);
-            self.surface_configured = true;
+            match configure_surface_checked(surface, &core.resources.device, &self.surface_config) {
+                Ok(()) => self.surface_configured = true,
+                Err(error) => {
+                    log::error!("Initial surface configuration failed before draw: {error}");
+                    self.last_surface_error = Some(error);
+                    return false;
+                }
+            }
         }
 
         if let Some(error) = self.last_surface_error.take().or_else(|| {
@@ -1741,6 +1790,10 @@ impl WgpuRendererCore {
             path_paints: Vec::new(),
             path_curves: Vec::new(),
             path_tiles: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            pipeline_cache: context.pipeline_cache_arc(),
+            #[cfg(not(target_family = "wasm"))]
+            storage_shader: context.storage_shader_arc(),
         }
     }
 
@@ -1761,6 +1814,17 @@ impl WgpuRendererCore {
             .take()
             .filter(|_| surface_format == self.target_format);
         self.target_format = surface_format;
+        #[cfg(not(target_family = "wasm"))]
+        let pipeline_cache = self
+            .pipeline_cache
+            .as_deref()
+            .map(crate::pipeline_cache::DiskPipelineCache::raw);
+        #[cfg(target_family = "wasm")]
+        let pipeline_cache = None;
+        #[cfg(not(target_family = "wasm"))]
+        let precompiled_shader = self.storage_shader.as_deref();
+        #[cfg(target_family = "wasm")]
+        let precompiled_shader = None;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1768,10 +1832,14 @@ impl WgpuRendererCore {
             alpha_mode,
             self.uses_texture_instance_data,
             self.depth_prepass(),
-            None,
-            None,
+            pipeline_cache,
+            precompiled_shader,
         );
         self.resources.pipelines.subpixel_sprites = subpixel_sprites;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cache) = &self.pipeline_cache {
+            cache.save_if_changed_async();
+        }
     }
 
     /// Constant false where the prepass is not built, so its code compiles away.
@@ -1831,6 +1899,13 @@ impl WgpuRendererCore {
             },
         };
         let layouts = &self.resources.bind_group_layouts;
+        #[cfg(not(target_family = "wasm"))]
+        let pipeline_cache = self
+            .pipeline_cache
+            .as_deref()
+            .map(crate::pipeline_cache::DiskPipelineCache::raw);
+        #[cfg(target_family = "wasm")]
+        let pipeline_cache = None;
         let pipeline = create_render_pipeline(
             device,
             "subpixel_sprites",
@@ -1847,9 +1922,13 @@ impl WgpuRendererCore {
             })],
             self.depth_prepass().then_some(false),
             &module,
-            None,
+            pipeline_cache,
         );
         self.resources.pipelines.subpixel_sprites = Some(pipeline);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cache) = &self.pipeline_cache {
+            cache.save_if_changed_async();
+        }
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {

@@ -58,12 +58,12 @@ pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
 /// Prewarms Vulkan, Wayland dmabuf GPU detection, and fontconfig off-thread on Wayland/X11 unless headless.
 pub fn prewarm_gpu() {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    gpui_renderer_wgpu::prewarm_fontconfig();
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[cfg(any(feature = "wayland", feature = "x11"))]
     if !headless_env_set() {
-        // The Vulkan loader reads the environment, so the platform's startup edits must come first.
+        // Both fontconfig and the Vulkan loader read the environment via C getenv, so the
+        // platform's startup env edits must complete before any prewarm thread starts.
         take_startup_environment_before_threads();
+        gpui_renderer_wgpu::prewarm_fontconfig();
         #[cfg(feature = "wayland")]
         if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
             self::wayland::prewarm_compositor_gpu();

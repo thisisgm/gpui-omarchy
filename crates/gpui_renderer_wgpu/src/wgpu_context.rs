@@ -372,6 +372,11 @@ impl WgpuContext {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn pipeline_cache_arc(&self) -> Option<Arc<DiskPipelineCache>> {
+        self.pipeline_cache.clone()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn save_pipeline_cache_async(&self) {
         if let Some(cache) = &self.pipeline_cache {
             cache.save_if_changed_async();
@@ -381,6 +386,11 @@ impl WgpuContext {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn storage_shader_module(&self) -> Option<&wgpu::ShaderModule> {
         self.storage_shader.as_deref()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn storage_shader_arc(&self) -> Option<Arc<wgpu::ShaderModule>> {
+        self.storage_shader.clone()
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -433,9 +443,16 @@ impl WgpuContext {
         {
             return Err(prewarmed.instance);
         }
-        // On a single-GPU host, skip allocating a throwaway swapchain at placeholder bounds;
-        // the renderer configures once at the compositor's real size on first configure/draw.
-        let (surface_cfg, configured_now) = if ready.single_hardware_gpu {
+        // Defer initial swapchain allocation only when Vulkan saw a single hardware GPU AND the
+        // compositor reported a matching PCI vendor/device hint. When the hint is absent (e.g. a
+        // hybrid laptop with one Vulkan driver or a compositor without dmabuf v4), configure now
+        // inside error scopes so surface failures still fall back to other adapters or GL.
+        let (surface_cfg, configured_now) = if should_defer_initial_configure(
+            ready.single_hardware_gpu,
+            compositor_gpu,
+            info.vendor,
+            info.device,
+        ) {
             match WgpuRenderer::surface_configuration(
                 surface,
                 &ready.adapter,
@@ -720,11 +737,20 @@ impl WgpuContext {
         let mut adapters: Vec<_> =
             gpui::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
         Self::sort_adapters(&mut adapters, device_id_filter, None);
-        let single_hardware_gpu = adapters
+        let hardware_count = adapters
             .iter()
             .filter(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
-            .count()
-            == 1;
+            .count();
+        // On hybrid/multi-GPU hosts, adapter choice depends on the compositor GPU hint, so
+        // return the prewarmed Vulkan instance only and avoid wasting a device + pipeline build
+        // on the discrete GPU when the compositor renders on the integrated GPU.
+        if hardware_count != 1 {
+            return PrewarmedVulkan {
+                instance,
+                device: None,
+            };
+        }
+        let single_hardware_gpu = true;
         let ready = adapters
             .into_iter()
             .find(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
@@ -1089,9 +1115,67 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     u32::from_str_radix(id, 16).context("parsing PCI ID as hex")
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn should_defer_initial_configure(
+    single_hardware_gpu: bool,
+    compositor_gpu: Option<CompositorGpuHint>,
+    adapter_vendor: u32,
+    adapter_device: u32,
+) -> bool {
+    single_hardware_gpu
+        && adapter_device != 0
+        && compositor_gpu.is_some_and(|hint| {
+            hint.vendor_id == adapter_vendor && hint.device_id == adapter_device
+        })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DeviceErrorState, parse_pci_id};
+    #[cfg(not(target_family = "wasm"))]
+    use super::should_defer_initial_configure;
+    use super::{CompositorGpuHint, DeviceErrorState, parse_pci_id};
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn defer_initial_configure_requires_single_gpu_and_matching_hint() {
+        let intel = CompositorGpuHint {
+            vendor_id: 0x8086,
+            device_id: 0x3e92,
+        };
+        let nvidia = CompositorGpuHint {
+            vendor_id: 0x10de,
+            device_id: 0x2684,
+        };
+        assert!(should_defer_initial_configure(
+            true,
+            Some(intel),
+            0x8086,
+            0x3e92
+        ));
+        // Missing compositor hint (e.g. no dmabuf v4 or hybrid laptop with one Vulkan driver) must not defer.
+        assert!(!should_defer_initial_configure(true, None, 0x8086, 0x3e92));
+        // Mismatched hint must not defer.
+        assert!(!should_defer_initial_configure(
+            true,
+            Some(nvidia),
+            0x8086,
+            0x3e92
+        ));
+        // Multi-GPU host must not defer.
+        assert!(!should_defer_initial_configure(
+            false,
+            Some(intel),
+            0x8086,
+            0x3e92
+        ));
+        // Zero PCI device ID (unknown/virtual adapter) must not defer.
+        assert!(!should_defer_initial_configure(
+            true,
+            Some(intel),
+            0x8086,
+            0
+        ));
+    }
 
     #[test]
     fn device_errors_are_observed_independently() {

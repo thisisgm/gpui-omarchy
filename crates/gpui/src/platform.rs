@@ -1451,6 +1451,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
+    /// Reports whether `open_window` already applied `WindowParams::window_bounds`
+    /// (maximized / fullscreen) before the initial surface commit.
+    fn applies_initial_window_bounds(&self) -> bool {
+        false
+    }
     /// Platform-specific diagnostic state, for [`App::debug_state`].
     fn debug_state(&self) -> serde_json::Value {
         serde_json::Value::Null
@@ -3214,6 +3219,9 @@ pub struct WindowParams {
 
     /// The decorations the window will request right after it opens.
     pub window_decorations: WindowDecorations,
+
+    /// The initial windowed, maximized, or fullscreen state requested when opening.
+    pub window_bounds: WindowBounds,
 
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,

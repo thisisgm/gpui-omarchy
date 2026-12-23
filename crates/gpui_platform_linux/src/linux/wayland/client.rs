@@ -1959,13 +1959,9 @@ impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for Dm
     }
 }
 
-enum PrewarmedCompositorGpu {
-    Pending(std::thread::JoinHandle<Option<CompositorGpuHint>>),
-    Ready(Option<CompositorGpuHint>),
-}
-
-static PREWARMED_COMPOSITOR_GPU: parking_lot::Mutex<Option<PrewarmedCompositorGpu>> =
-    parking_lot::Mutex::new(None);
+static PREWARMED_COMPOSITOR_GPU: parking_lot::Mutex<
+    Option<std::thread::JoinHandle<Option<CompositorGpuHint>>>,
+> = parking_lot::Mutex::new(None);
 
 pub(crate) fn prewarm_compositor_gpu() {
     let mut slot = PREWARMED_COMPOSITOR_GPU.lock();
@@ -1973,29 +1969,16 @@ pub(crate) fn prewarm_compositor_gpu() {
         *slot = std::thread::Builder::new()
             .name("wayland-dmabuf-probe".into())
             .spawn(detect_compositor_gpu)
-            .ok()
-            .map(PrewarmedCompositorGpu::Pending);
+            .ok();
     }
 }
 
 fn take_or_detect_compositor_gpu() -> Option<CompositorGpuHint> {
-    let pending = {
-        let mut slot = PREWARMED_COMPOSITOR_GPU.lock();
-        match slot.take() {
-            Some(PrewarmedCompositorGpu::Ready(hint)) => {
-                *slot = Some(PrewarmedCompositorGpu::Ready(hint));
-                return hint;
-            }
-            Some(PrewarmedCompositorGpu::Pending(handle)) => Some(handle),
-            None => None,
-        }
-    };
-    let hint = match pending {
+    let pending = PREWARMED_COMPOSITOR_GPU.lock().take();
+    match pending {
         Some(handle) => handle.join().ok().flatten(),
         None => detect_compositor_gpu(),
-    };
-    *PREWARMED_COMPOSITOR_GPU.lock() = Some(PrewarmedCompositorGpu::Ready(hint));
-    hint
+    }
 }
 
 fn detect_compositor_gpu() -> Option<CompositorGpuHint> {

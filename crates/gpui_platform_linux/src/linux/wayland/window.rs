@@ -698,6 +698,12 @@ impl WaylandWindowState {
             if let Some(decoration) = xdg_state.decoration.as_ref() {
                 decoration.set_mode(options.window_decorations.to_xdg());
             }
+
+            match options.window_bounds {
+                gpui::WindowBounds::Maximized(_) => xdg_state.toplevel.set_maximized(),
+                gpui::WindowBounds::Fullscreen(_) => xdg_state.toplevel.set_fullscreen(None),
+                gpui::WindowBounds::Windowed(_) => {}
+            }
             settled_decorations(xdg_state.decoration.is_some(), options.window_decorations)
         } else {
             WindowDecorations::Client
@@ -3379,6 +3385,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn is_fullscreen(&self) -> bool {
         self.borrow().fullscreen
+    }
+
+    fn applies_initial_window_bounds(&self) -> bool {
+        matches!(self.borrow().surface_state, WaylandSurfaceState::Xdg(_))
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {

@@ -2076,6 +2076,7 @@ impl Window {
                 icon,
                 window_background,
                 window_decorations,
+                window_bounds,
                 #[cfg(target_os = "macos")]
                 tabbing_identifier,
                 #[cfg(target_os = "macos")]
@@ -2112,10 +2113,12 @@ impl Window {
         platform_window.request_decorations(window_decorations);
         platform_window.set_background_appearance(window_background);
 
-        match window_bounds {
-            WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
-            WindowBounds::Maximized(_) => platform_window.zoom(),
-            WindowBounds::Windowed(_) => {}
+        if !platform_window.applies_initial_window_bounds() {
+            match window_bounds {
+                WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
+                WindowBounds::Maximized(_) => platform_window.zoom(),
+                WindowBounds::Windowed(_) => {}
+            }
         }
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;

@@ -46,6 +46,9 @@ fn main() {
         force_loop_bounding: true,
         ray_query_initialization_tracking: true,
         use_storage_input_output_16: false,
+        // Relies on every GPUI bind group layout declaring contiguous bindings starting at 0
+        // (globals 0..=1, instances 0, path tiles 0..=2, texture 0..=1) so wgpu-hal's renumbering
+        // matches these identity bindings. Any sparse binding gap would break passthrough silently.
         fake_missing_bindings: true,
         binding_map: Default::default(),
         debug_info: None,
