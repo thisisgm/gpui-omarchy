@@ -355,6 +355,7 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
         node_id: DispatchNodeId,
         mirror_hitbox_start: usize,
         mirror_hitbox_end: usize,
+        a11y_node_id: Option<accesskit::NodeId>,
         a11y_node_index: Option<usize>,
         global_id: Option<GlobalElementId>,
         inspector_id: Option<InspectorElementId>,
@@ -442,20 +443,18 @@ impl<E: Element> Drawable<E> {
                 }
 
                 let bounds = window.layout_bounds(layout_id);
+                let mut a11y_node_id = None;
                 let mut pushed_a11y_node = None;
                 if window.a11y.is_active() {
                     if let Some(global_id) = global_id.as_ref() {
                         if let Some(role) = self.element.a11y_role() {
                             let node_id = global_id.accesskit_node_id();
+                            a11y_node_id = Some(node_id);
                             let mut node = accesskit::Node::new(role);
                             let initial_rect = window.a11y_rect(bounds);
                             node.set_bounds(initial_rect);
                             self.element.write_a11y_info(&mut node);
                             if window.a11y.nodes.push(node_id, node) {
-                                window
-                                    .a11y
-                                    .node_bounds
-                                    .insert(node_id, window.mirror_frame_bounds(bounds));
                                 pushed_a11y_node = Some((node_id, initial_rect));
                                 #[cfg(debug_assertions)]
                                 {
@@ -534,6 +533,7 @@ impl<E: Element> Drawable<E> {
                     node_id,
                     mirror_hitbox_start,
                     mirror_hitbox_end: window.next_frame.hitboxes.len(),
+                    a11y_node_id,
                     a11y_node_index,
                     global_id,
                     inspector_id,
@@ -556,6 +556,7 @@ impl<E: Element> Drawable<E> {
                 node_id,
                 mirror_hitbox_start,
                 mirror_hitbox_end,
+                a11y_node_id,
                 a11y_node_index,
                 global_id,
                 inspector_id,
@@ -569,12 +570,14 @@ impl<E: Element> Drawable<E> {
                     debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
                 }
 
-                if let (Some(a11y_index), Some(global_id)) = (a11y_node_index, global_id.as_ref()) {
-                    window.update_a11y_bounds_for_mirror_unit(
-                        a11y_index,
-                        global_id.accesskit_node_id(),
-                        bounds,
-                    );
+                if let Some(a11y_node_id) = a11y_node_id {
+                    window
+                        .a11y
+                        .node_bounds
+                        .insert(a11y_node_id, window.mirror_frame_bounds(bounds));
+                    if let Some(a11y_index) = a11y_node_index {
+                        window.update_a11y_bounds_for_mirror_unit(a11y_index, a11y_node_id, bounds);
+                    }
                 }
 
                 window.next_frame.dispatch_tree.set_active_node(node_id);

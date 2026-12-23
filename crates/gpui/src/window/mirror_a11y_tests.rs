@@ -511,3 +511,418 @@ fn a11y_click_action_on_mirrored_overlay_over_unmirrored_region_hits_overlay(
         assert_eq!(*log.borrow(), ["card", "b"], "scale={scale}");
     }
 }
+
+struct CustomBoundsButton {
+    id: crate::ElementId,
+    label: &'static str,
+    custom_rect: Rect,
+    width: Pixels,
+    height: Pixels,
+    color: crate::Hsla,
+    log: Log,
+}
+
+impl Element for CustomBoundsButton {
+    type RequestLayoutState = ();
+    type PrepaintState = crate::Hitbox;
+
+    fn id(&self) -> Option<crate::ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = crate::Style::default();
+        style.size.width = self.width.into();
+        style.size.height = self.height.into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) -> crate::Hitbox {
+        window.insert_hitbox(bounds, crate::HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        hitbox: &mut crate::Hitbox,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        window.paint_quad(fill(bounds, self.color));
+        let hitbox = hitbox.clone();
+        let log = self.log.clone();
+        let label = self.label;
+        window.on_mouse_event(move |event: &crate::MouseDownEvent, phase, window, _| {
+            if phase == crate::DispatchPhase::Bubble
+                && event.button == MouseButton::Left
+                && hitbox.is_hovered(window)
+            {
+                log.borrow_mut().push(label.into());
+            }
+        });
+    }
+
+    fn a11y_role(&self) -> Option<Role> {
+        Some(Role::Button)
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        node.set_label(self.label);
+        node.set_bounds(self.custom_rect);
+    }
+}
+
+#[gpui::test]
+fn custom_a11y_bounds_in_unmirrored_region_clicks_painted_element_and_preserves_rect(
+    cx: &mut TestAppContext,
+) {
+    const CUSTOM_RECT: Rect = Rect {
+        x0: 111.0,
+        y0: 222.0,
+        x1: 333.0,
+        y1: 444.0,
+    };
+
+    struct CustomBoundsRegion(Log);
+
+    impl Render for CustomBoundsRegion {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let log_nested = self.0.clone();
+
+            let custom_a = CustomBoundsButton {
+                id: "custom-a".into(),
+                label: "Custom A",
+                custom_rect: CUSTOM_RECT,
+                width: px(50.),
+                height: px(40.),
+                color: red(),
+                log: self.0.clone(),
+            };
+            let nested = Region(
+                div()
+                    .id("btn-nested")
+                    .role(Role::Button)
+                    .aria_label("Nested")
+                    .w(px(40.))
+                    .h(px(40.))
+                    .bg(green())
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        log_nested.borrow_mut().push("Nested".into());
+                    })
+                    .into_any_element(),
+            );
+
+            let toolbar = div()
+                .flex()
+                .w(px(200.))
+                .h(px(40.))
+                .child(custom_a)
+                .child(div().w(px(110.)))
+                .child(nested);
+
+            div().relative().size_full().child(
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .top(px(20.))
+                    .child(Region(toolbar.into_any_element())),
+            )
+        }
+    }
+
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let log = Log::default();
+        let handle = cx.open_window(size(px(1000.), px(300.)), {
+            let log = log.clone();
+            move |_, _| CustomBoundsRegion(log)
+        });
+        cx.simulate_window_scale_factor_change(handle.into(), scale);
+
+        // Region logical x: 10..210 -> shifted to 790..990 (delta 780).
+        // Custom A logical x: 10..60 -> painted at 790..840 (frame reflection would be 940..990,
+        // overlapping Nested at 950..990).
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.a11y.set_active_for_test(true);
+            window.set_layout_mirrored(true);
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            let (custom_id, custom_rect) = find_a11y_node(window, "Custom A");
+            let (nested_id, _) = find_a11y_node(window, "Nested");
+
+            assert_eq!(
+                custom_rect, CUSTOM_RECT,
+                "explicit AccessKit bounds from write_a11y_info must stay untouched (scale={scale})"
+            );
+            assert_eq!(
+                window.a11y.node_bounds[&custom_id],
+                Bounds::new(point(px(790.), px(20.)), size(px(50.), px(40.))),
+                "click bounds must follow the painted element inside with_unmirrored (scale={scale})"
+            );
+
+            dispatch_a11y_click(custom_id, window, cx);
+            dispatch_a11y_click(nested_id, window, cx);
+        })
+        .unwrap();
+
+        assert_eq!(*log.borrow(), ["Custom A", "Nested"], "scale={scale}");
+    }
+}
+
+#[gpui::test]
+fn list_autoscroll_retry_updates_a11y_click_bounds_to_painted_position(cx: &mut TestAppContext) {
+    struct AutoscrollListView {
+        state: crate::ListState,
+        log: Log,
+        item1_prepaints: Rc<Cell<usize>>,
+    }
+
+    impl Render for AutoscrollListView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let log = self.log.clone();
+            let item1_prepaints = self.item1_prepaints.clone();
+            div().relative().size_full().child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .w(px(200.))
+                    .h(px(120.))
+                    .child(
+                        crate::list(self.state.clone(), move |ix, _, _| {
+                            let log = log.clone();
+                            match ix {
+                                0 => div()
+                                    .id("list-item-0")
+                                    .role(Role::Button)
+                                    .aria_label("Item 0")
+                                    .w_full()
+                                    .h(px(40.))
+                                    .bg(red())
+                                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                        log.borrow_mut().push("Item 0".into());
+                                    })
+                                    .into_any_element(),
+                                1 => {
+                                    let prepaints = item1_prepaints.clone();
+                                    div()
+                                        .id("list-item-1")
+                                        .role(Role::Button)
+                                        .aria_label("Item 1")
+                                        .w_full()
+                                        .h(px(40.))
+                                        .bg(blue())
+                                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                            log.borrow_mut().push("Item 1".into());
+                                        })
+                                        .child(
+                                            canvas(
+                                                move |_, _, _| {
+                                                    prepaints.set(prepaints.get() + 1);
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .size_full(),
+                                        )
+                                        .into_any_element()
+                                }
+                                2 => div()
+                                    .id("list-item-2")
+                                    .role(Role::Button)
+                                    .aria_label("Item 2")
+                                    .w_full()
+                                    .h(px(80.))
+                                    .bg(green())
+                                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                        log.borrow_mut().push("Item 2".into());
+                                    })
+                                    .child(
+                                        canvas(
+                                            |bounds, window, _| {
+                                                if window.is_a11y_active()
+                                                    && bounds.bottom() > px(120.)
+                                                {
+                                                    window.request_autoscroll(bounds);
+                                                }
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .size_full(),
+                                    )
+                                    .into_any_element(),
+                                _ => unreachable!(),
+                            }
+                        })
+                        .size_full(),
+                    ),
+            )
+        }
+    }
+
+    for mirrored in [false, true] {
+        let log = Log::default();
+        let item1_prepaints = Rc::new(Cell::new(0));
+        let state = crate::ListState::new(3, crate::ListAlignment::Top, px(0.));
+        let handle = cx.open_window(size(px(1000.), px(300.)), {
+            let log = log.clone();
+            let item1_prepaints = item1_prepaints.clone();
+            move |_, _| AutoscrollListView {
+                state,
+                log,
+                item1_prepaints,
+            }
+        });
+
+        // Pre-scroll attempt: Item 0 at y=0..40, Item 1 at y=40..80, Item 2 at y=80..160 (triggers
+        // autoscroll retry). Post-scroll painted pass: Item 1 at y=0..40, Item 2 at y=40..120.
+        // Item 1's stale pre-scroll center (y=60) now falls inside Item 2.
+        cx.update_window(handle.into(), |_, window, cx| {
+            item1_prepaints.set(0);
+            window.a11y.set_active_for_test(true);
+            window.set_layout_mirrored(mirrored);
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            assert_eq!(
+                item1_prepaints.get(),
+                2,
+                "list autoscroll must prepaint Item 1 twice (mirrored={mirrored})"
+            );
+
+            let (id_1, rect_1) = find_a11y_node(window, "Item 1");
+            let (id_2, rect_2) = find_a11y_node(window, "Item 2");
+            assert_eq!(rect_1, find_quad_by_color(window, blue()));
+            assert_eq!(rect_2, find_quad_by_color(window, green()));
+
+            let expected_x = if mirrored { px(800.) } else { px(0.) };
+            assert_eq!(
+                window.a11y.node_bounds[&id_1],
+                Bounds::new(point(expected_x, px(0.)), size(px(200.), px(40.))),
+                "mirrored={mirrored}"
+            );
+            assert_eq!(
+                window.a11y.node_bounds[&id_2],
+                Bounds::new(point(expected_x, px(40.)), size(px(200.), px(80.))),
+                "mirrored={mirrored}"
+            );
+
+            dispatch_a11y_click(id_1, window, cx);
+            dispatch_a11y_click(id_2, window, cx);
+        })
+        .unwrap();
+
+        assert_eq!(*log.borrow(), ["Item 1", "Item 2"], "mirrored={mirrored}");
+    }
+}
+
+#[gpui::test]
+fn unpainted_descendant_in_hidden_wrapper_has_no_a11y_click_bounds(cx: &mut TestAppContext) {
+    struct HiddenDescendantInRegion(Log);
+
+    impl Render for HiddenDescendantInRegion {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let log_hidden = self.0.clone();
+            let log_nested = self.0.clone();
+
+            let hidden_wrapper = div().invisible().w(px(50.)).h(px(40.)).child(
+                div()
+                    .id("hidden-btn-a")
+                    .role(Role::Button)
+                    .aria_label("Hidden A")
+                    .w(px(50.))
+                    .h(px(40.))
+                    .bg(red())
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        log_hidden.borrow_mut().push("Hidden A".into());
+                    }),
+            );
+            let nested = Region(
+                div()
+                    .id("btn-nested")
+                    .role(Role::Button)
+                    .aria_label("Nested")
+                    .w(px(40.))
+                    .h(px(40.))
+                    .bg(green())
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        log_nested.borrow_mut().push("Nested".into());
+                    })
+                    .into_any_element(),
+            );
+
+            let toolbar = div()
+                .flex()
+                .w(px(200.))
+                .h(px(40.))
+                .child(hidden_wrapper)
+                .child(div().w(px(110.)))
+                .child(nested);
+
+            div().relative().size_full().child(
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .top(px(20.))
+                    .child(Region(toolbar.into_any_element())),
+            )
+        }
+    }
+
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let log = Log::default();
+        let handle = cx.open_window(size(px(1000.), px(300.)), {
+            let log = log.clone();
+            move |_, _| HiddenDescendantInRegion(log)
+        });
+        cx.simulate_window_scale_factor_change(handle.into(), scale);
+
+        // Hidden A is prepainted at logical x=10..60 (frame reflection 940..990, overlapping
+        // Nested at 950..990) but never reaches Drawable::paint because its wrapper is invisible.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.a11y.set_active_for_test(true);
+            window.set_layout_mirrored(true);
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            let (hidden_id, _) = find_a11y_node(window, "Hidden A");
+            let (nested_id, _) = find_a11y_node(window, "Nested");
+
+            assert!(
+                !window.a11y.node_bounds.contains_key(&hidden_id),
+                "unpainted descendant must have no node_bounds entry (scale={scale})"
+            );
+
+            dispatch_a11y_click(hidden_id, window, cx);
+            assert!(
+                log.borrow().is_empty(),
+                "clicking unpainted descendant must not activate sibling (scale={scale})"
+            );
+
+            dispatch_a11y_click(nested_id, window, cx);
+        })
+        .unwrap();
+
+        assert_eq!(*log.borrow(), ["Nested"], "scale={scale}");
+    }
+}

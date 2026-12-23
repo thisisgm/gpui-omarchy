@@ -5629,6 +5629,7 @@ impl Window {
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
+        let a11y_checkpoint = self.a11y.checkpoint();
         let result = f(self);
         if result.is_err() {
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
@@ -5645,6 +5646,7 @@ impl Window {
                 .accessed_element_states
                 .truncate(index.accessed_element_states_index);
             self.text_system.truncate_layouts(index.line_layout_index);
+            self.a11y.rollback(a11y_checkpoint);
         }
         result
     }
@@ -9031,9 +9033,7 @@ impl Window {
             return;
         }
         let rect = self.a11y_rect(bounds);
-        let physical_bounds = self.mirror.bounds(bounds);
         self.a11y.nodes.set_node_bounds(index, id, rect);
-        self.a11y.node_bounds.insert(id, physical_bounds);
     }
 
     /// Debug representation of the last frame's accessibility information.
