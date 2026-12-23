@@ -1,7 +1,7 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::pipeline_cache::{DiskPipelineCache, PipelineKind, PipelineVariant};
 #[cfg(not(target_family = "wasm"))]
-use crate::wgpu_context::{backend_attempts, opengl_forced};
+use crate::wgpu_context::{backend_attempts, opengl_forced, vulkan_drivers_named};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -609,7 +609,9 @@ impl WgpuRenderer {
         let mut last_error = None;
         // Bringing up a backend loads its driver, so the software pass reuses the instances of the hardware pass.
         let mut instances: Vec<(wgpu::Backends, wgpu::Instance)> = Vec::new();
-        for &(backends, reject_software) in backend_attempts(opengl_forced()) {
+        for &(backends, reject_software) in
+            backend_attempts(opengl_forced(), vulkan_drivers_named())
+        {
             let select = |instance: wgpu::Instance, surface: &wgpu::Surface<'static>| {
                 if reject_software {
                     WgpuContext::new_rejecting_software(instance, surface, config, compositor_gpu)
@@ -903,30 +905,46 @@ impl WgpuRenderer {
     }
 }
 
-/// Configures `surface` while checking validation and OOM scopes so a failed configure never marks
-/// the surface configured or falls through into `get_current_texture()`.
-fn configure_surface_checked(
+/// Configures `surface`, so that a failed configure never marks the surface configured or falls
+/// through into `get_current_texture()`, which panics on a surface that was never configured.
+///
+/// `errors` must already be installed on `device`: a lost device reaches only its callback.
+pub(crate) fn configure_surface_checked(
     surface: &wgpu::Surface<'_>,
     device: &wgpu::Device,
+    errors: &DeviceErrorState,
     config: &wgpu::SurfaceConfiguration,
+) -> Result<(), String> {
+    check_configure(device, errors, || surface.configure(device, config))
+}
+
+/// Runs `configure` and reports every way it can fail: validation, out of memory, and a lost device,
+/// which wgpu hands to no error scope.
+fn check_configure(
+    device: &wgpu::Device,
+    errors: &DeviceErrorState,
+    configure: impl FnOnce(),
 ) -> Result<(), String> {
     #[cfg(not(target_family = "wasm"))]
     {
         let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        surface.configure(device, config);
+        configure();
         let oom_err = gpui::block_on(oom_scope.pop());
         let val_err = gpui::block_on(validation_scope.pop());
         if let Some(err) = val_err.or(oom_err) {
             return Err(err.to_string());
         }
-        Ok(())
     }
     #[cfg(target_family = "wasm")]
     {
-        surface.configure(device, config);
-        Ok(())
+        let _ = device;
+        configure();
     }
+    if errors.device_lost() {
+        return Err("the GPU device was lost".to_string());
+    }
+    Ok(())
 }
 
 impl WgpuRendererCore {
@@ -1297,6 +1315,20 @@ impl WgpuRenderer {
         self.surface_config.height = clamped_height.max(1);
 
         self.surface_configured = false;
+        self.suboptimal.swapchain_replaced();
+    }
+
+    /// Builds a swapchain for `surface_config`; false when the surface refused, and what follows is decided.
+    ///
+    /// Leaves the suboptimal mark alone, or a driver that stays suboptimal would be rebuilt every frame.
+    fn rebuild_swapchain(&mut self) -> bool {
+        match self.configure_swapchain() {
+            Ok(()) => true,
+            Err(error) => {
+                self.configure_refused(&error);
+                false
+            }
+        }
     }
 
     /// Configures the surface to `surface_config`, asking the driver what it supports only when it refuses a guess.
@@ -1305,10 +1337,16 @@ impl WgpuRenderer {
             return Err("the renderer has no surface".to_string());
         };
         #[allow(unused_mut)]
-        let mut result =
-            configure_surface_checked(surface, &core.resources.device, &self.surface_config);
+        let mut result = configure_surface_checked(
+            surface,
+            &core.resources.device,
+            &self.device_errors,
+            &self.surface_config,
+        );
         #[cfg(not(target_family = "wasm"))]
+        // A lost device refuses every configuration, so what the surface supports no longer matters.
         if let Err(refused) = &result
+            && !self.device_errors.device_lost()
             && std::mem::take(&mut self.surface_config_provisional)
             && let Some(context) = &self.context
             && let Some(context) = context.borrow().as_ref()
@@ -1337,16 +1375,16 @@ impl WgpuRenderer {
                     result = configure_surface_checked(
                         surface,
                         &core.resources.device,
+                        &self.device_errors,
                         &self.surface_config,
                     );
                 }
                 Err(error) => result = Err(error.to_string()),
             }
         }
-        if result.is_ok() {
-            self.surface_configured = true;
+        self.surface_configured = result.is_ok();
+        if self.surface_configured {
             self.configure_refusals.accepted();
-            self.suboptimal.swapchain_replaced();
         }
         result
     }
@@ -1393,6 +1431,7 @@ impl WgpuRenderer {
         };
         core.rebuild_pipelines(format, new_alpha_mode);
         self.surface_configured = false;
+        self.suboptimal.swapchain_replaced();
     }
 
     #[allow(dead_code)]
@@ -1446,10 +1485,7 @@ impl WgpuRenderer {
         if !matches!(self.state, RendererState::Ready { .. }) {
             return false;
         }
-        if !self.surface_configured
-            && let Err(error) = self.configure_swapchain()
-        {
-            self.configure_refused(&error);
+        if !self.surface_configured && !self.rebuild_swapchain() {
             return false;
         }
         let RendererState::Ready { surface, core } = &mut self.state else {
@@ -1496,7 +1532,7 @@ impl WgpuRenderer {
         if self.suboptimal.rebuilds(acquired) {
             // Textures must be destroyed before the surface can be reconfigured.
             drop(frame);
-            surface.configure(&core.resources.device, &self.surface_config);
+            self.rebuild_swapchain();
             return false;
         }
         let Some(frame) = frame else {
@@ -4711,12 +4747,10 @@ mod frame_tests {
         assert_eq!(*last, AfterRefusal::GiveUp);
     }
 
-    /// wgpu's no-op backend creates any surface and device but refuses every surface configuration,
-    /// as a broken driver does.
+    /// A renderer on wgpu's no-op backend, which creates any surface and device but refuses every
+    /// surface configuration, as a broken driver does.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_refused_first_configuration_ends_in_gpu_selection_and_never_in_a_blank_window()
-    -> anyhow::Result<()> {
+    fn renderer_whose_surface_refuses() -> anyhow::Result<WgpuRenderer> {
         let context = WgpuContext::new_noop()?;
         // SAFETY: the no-op backend never looks at the handles.
         let surface = unsafe {
@@ -4743,19 +4777,100 @@ mod frame_tests {
         let provisional = WgpuRenderer::provisional_surface_configuration(&context.device, &config);
         let atlas = Arc::new(WgpuAtlas::from_context(&context));
         let shared: GpuContext = Rc::new(RefCell::new(Some(context)));
-        let mut renderer = {
-            let context = shared.borrow();
-            WgpuRenderer::new_internal(
-                Some(Rc::clone(&shared)),
-                context.as_ref().unwrap(),
-                surface,
-                config,
-                false,
-                Some(provisional),
-                None,
-                atlas,
-            )?
-        };
+        let context = shared.borrow();
+        WgpuRenderer::new_internal(
+            Some(Rc::clone(&shared)),
+            context.as_ref().unwrap(),
+            surface,
+            config,
+            false,
+            Some(provisional),
+            None,
+            atlas,
+        )
+    }
+
+    /// wgpu reports a lost device to no error scope, so a configure that loses it looks accepted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_configure_that_loses_the_device_is_refused() -> anyhow::Result<()> {
+        let context = WgpuContext::new_noop()?;
+        let (device, errors) = (&context.device, context.errors());
+        assert_eq!(check_configure(device, errors, || {}), Ok(()));
+        assert!(
+            check_configure(device, errors, || errors.mark_lost()).is_err(),
+            "the loss passed for a configured surface"
+        );
+        assert!(
+            check_configure(device, errors, || {}).is_err(),
+            "a device that was lost already configures nothing"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_first_draw_on_a_lost_device_asks_for_recovery() -> anyhow::Result<()> {
+        let mut renderer = renderer_whose_surface_refuses()?;
+        renderer.device_errors.mark_lost();
+
+        assert!(!renderer.draw(&Scene::default()));
+        assert!(!renderer.surface_configured);
+        assert!(renderer.device_lost());
+        assert!(renderer.needs_redraw(), "nothing asks for another attempt");
+        assert!(
+            renderer.surface_config_provisional,
+            "a lost device was asked what its surface supports"
+        );
+        Ok(())
+    }
+
+    /// The rebuild after a lost, outdated or suboptimal acquire, on a surface that worked until then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_rebuild_is_retried_then_selects_a_gpu_and_keeps_the_suboptimal_mark()
+    -> anyhow::Result<()> {
+        let mut renderer = renderer_whose_surface_refuses()?;
+        renderer.surface_configured = true;
+        renderer.configure_refusals.accepted();
+        assert!(renderer.suboptimal.rebuilds(Acquired::Suboptimal));
+
+        assert!(!renderer.rebuild_swapchain());
+        assert!(
+            !renderer.surface_configured,
+            "the next draw would acquire from a surface without a swapchain"
+        );
+        assert!(renderer.needs_redraw());
+        assert!(!renderer.device_lost(), "a working GPU is retried first");
+        assert!(
+            !renderer.suboptimal.rebuilds(Acquired::Suboptimal),
+            "a driver that stays suboptimal is rebuilt every frame"
+        );
+
+        for _ in 0..ConfigureRefusals::RETRIES_ON_A_WORKING_GPU {
+            assert!(!renderer.draw(&Scene::default()));
+        }
+        assert!(
+            renderer.device_lost(),
+            "the platform is not told to recover"
+        );
+
+        renderer.update_drawable_size(Size {
+            width: DevicePixels(65),
+            height: DevicePixels(32),
+        });
+        assert!(
+            renderer.suboptimal.rebuilds(Acquired::Suboptimal),
+            "a swapchain of another size earns its own rebuild"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_first_configuration_ends_in_gpu_selection_and_never_in_a_blank_window()
+    -> anyhow::Result<()> {
+        let mut renderer = renderer_whose_surface_refuses()?;
         assert!(!renderer.device_lost());
 
         assert!(!renderer.draw(&Scene::default()));

@@ -108,9 +108,10 @@ use super::{
 #[cfg(feature = "xdg-portal")]
 use crate::linux::xdg_desktop_portal::{Event as XDPEvent, XDPEventSource};
 use crate::linux::{
-    LinuxCommon, XkbKeyboardLayout, capslock_from_xkb, composes, cursor_style_to_icon_names,
-    get_xkb_compose_state, keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb,
-    new_xkb_context, open_uri_internal, prefers_character_input, reveal_path_internal,
+    CancelledCompose, LinuxCommon, XkbKeyboardLayout, cancelled_compose, capslock_from_xkb,
+    composes, cursor_style_to_icon_names, get_xkb_compose_state, keystroke_from_xkb,
+    keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    prefers_character_input, reveal_path_internal,
     wayland::{
         clipboard::{Clipboard, DataOffer, DataSourceKind, ReadCompletion, SourceData},
         cursor::Cursor,
@@ -2688,18 +2689,31 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 }
                                 xkb::Status::Cancelled => {
                                     let pre_edit = state.pre_edit_text.take();
-                                    let new_pre_edit = keystroke_underlying_dead_key(keysym);
-                                    state.pre_edit_text = new_pre_edit.clone();
-                                    drop(state);
-                                    if let Some(pre_edit) = pre_edit {
-                                        focused_window.handle_ime(ImeInput::InsertText(pre_edit));
+                                    match cancelled_compose(&mut compose, keysym, pre_edit) {
+                                        CancelledCompose::Discarded => {
+                                            state.compose_state = Some(compose);
+                                            // Like any press, Escape ends the repeat of the key before it.
+                                            state.repeat.current_id += 1;
+                                            state.repeat.current_keycode = None;
+                                            drop(state);
+                                            focused_window.handle_ime(ImeInput::DeleteText);
+                                            return;
+                                        }
+                                        CancelledCompose::Committed { commit, preedit } => {
+                                            state.pre_edit_text = preedit.clone();
+                                            drop(state);
+                                            if let Some(commit) = commit {
+                                                focused_window
+                                                    .handle_ime(ImeInput::InsertText(commit));
+                                            }
+                                            if let Some(preedit) = preedit {
+                                                focused_window.handle_ime(ImeInput::SetMarkedText(
+                                                    preedit, None,
+                                                ));
+                                            }
+                                            state = client.borrow_mut();
+                                        }
                                     }
-                                    if let Some(current_key) = new_pre_edit {
-                                        focused_window
-                                            .handle_ime(ImeInput::SetMarkedText(current_key, None));
-                                    }
-                                    compose.feed(keysym);
-                                    state = client.borrow_mut();
                                 }
                                 _ => {}
                             }

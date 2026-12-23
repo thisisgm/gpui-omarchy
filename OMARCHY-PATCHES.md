@@ -269,10 +269,22 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   configure and scale events, opens at the scale its outputs agree on, and does not query
   surface capabilities before the first configure unless the driver refuses it. A refused
   configuration selects a GPU again, software renderers last, and panics after eight
-  refusals in a row. FIFO saves one swapchain image where Mesa and the compositor both
-  support `wp_fifo_v1`; other setups keep Mesa's minimum of four. No timing was measured
-  for this entry.
+  refusals in a row. A GPU that configured the surface before is retried twice first. The
+  rebuild after a lost, outdated or suboptimal acquire follows the same path. Losing the
+  device during a configure counts as a refusal, also while GPUs are being tested, because
+  wgpu reports a lost device to its callback and to no error scope. FIFO saves one
+  swapchain image where Mesa and the compositor both support `wp_fifo_v1`; other setups
+  keep Mesa's minimum of four. No timing was measured for this entry.
 - Pipeline cache. The file records which pipelines it holds, so a launch that finds them
-  all builds on one thread and never reads the driver's cache back. A saved cache removes
-  older files of the same GPU. The Wayland compose table is compiled at the first key press.
+  all builds on one thread and never reads the driver's cache back. Files are named
+  `pipeline-v2-`, so builds with the older format keep their own, and a save keeps the
+  four newest files of the same GPU, so builds with different shaders stay warm. The
+  Wayland compose table is compiled at the first key press.
 - `FLEA_GPUI_BACKEND=opengl` renders with OpenGL and never loads Vulkan.
+- An operator's `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` is honored even when it names only
+  Lavapipe: software Vulkan is then accepted before hardware OpenGL is tried. An empty
+  value counts as unset, and so does a list Flea wrote itself, which it marks with
+  `FLEA_VK_PIN`.
+- Escape on a pending dead key, on Wayland and X11, deletes the marked accent and is not
+  sent to the window. Any other key that does not compose still commits the accent and is
+  then handled itself.

@@ -1977,6 +1977,37 @@ pub(super) fn composes(modifiers: gpui::Modifiers) -> bool {
     !(modifiers.control || modifiers.alt || modifiers.platform)
 }
 
+/// What a key that cancels a dead-key composition leads to.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CancelledCompose {
+    /// Escape took the pending accent back: its marked text is deleted and the window never sees the key.
+    Discarded,
+    /// The pending accent is inserted, `preedit` marks one the key itself starts, and the key goes to the window.
+    Committed {
+        commit: Option<String>,
+        preedit: Option<String>,
+    },
+}
+
+/// Leaves `compose` ready for the next key after `keysym` cancelled the composition that showed `pre_edit`.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn cancelled_compose(
+    compose: &mut xkb::compose::State,
+    keysym: Keysym,
+    pre_edit: Option<String>,
+) -> CancelledCompose {
+    if keysym == Keysym::Escape && pre_edit.is_some() {
+        compose.reset();
+        return CancelledCompose::Discarded;
+    }
+    compose.feed(keysym);
+    CancelledCompose::Committed {
+        commit: pre_edit,
+        preedit: keystroke_underlying_dead_key(keysym),
+    }
+}
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 static NEXT_KEYBOARD_LAYOUT_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
@@ -3481,6 +3512,75 @@ xkb_symbols "(unnamed)" { key <K1> {[ Escape ]}; key <K2> {[ space ]}; };
             raw_samples(&layout, Modifiers::control(), false)
                 .contains(&(command, Modifiers::control()))
         );
+    }
+
+    /// A composition holding a dead acute, then cancelled by `keysym`.
+    fn cancelled_by(keysym: Keysym) -> (xkb::compose::State, CancelledCompose) {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let table = xkb::compose::Table::new_from_buffer(
+            &context,
+            "<dead_acute> <e> : \"\u{e9}\" eacute\n<dead_grave> <e> : \"\u{e8}\" egrave\n",
+            "C.UTF-8",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("a compose table");
+        let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        compose.feed(Keysym::dead_acute);
+        assert_eq!(compose.status(), xkb::Status::Composing);
+        let pre_edit = keystroke_underlying_dead_key(Keysym::dead_acute);
+        assert!(pre_edit.is_some());
+        compose.feed(keysym);
+        assert_eq!(compose.status(), xkb::Status::Cancelled);
+        let outcome = cancelled_compose(&mut compose, keysym, pre_edit);
+        (compose, outcome)
+    }
+
+    #[test]
+    fn escape_discards_a_pending_dead_key_and_goes_no_further() {
+        let (mut compose, outcome) = cancelled_by(Keysym::Escape);
+        assert_eq!(outcome, CancelledCompose::Discarded);
+        assert_eq!(compose.status(), xkb::Status::Nothing);
+        compose.feed(Keysym::e);
+        assert_eq!(
+            compose.status(),
+            xkb::Status::Nothing,
+            "the accent outlived Escape"
+        );
+
+        // With nothing pending on screen, Escape is an ordinary key again.
+        assert_eq!(
+            cancelled_compose(&mut compose, Keysym::Escape, None),
+            CancelledCompose::Committed {
+                commit: None,
+                preedit: None
+            }
+        );
+    }
+
+    #[test]
+    fn any_other_key_commits_a_pending_dead_key_and_is_handled_itself() {
+        let accent = keystroke_underlying_dead_key(Keysym::dead_acute);
+        let (compose, outcome) = cancelled_by(Keysym::x);
+        assert_eq!(
+            outcome,
+            CancelledCompose::Committed {
+                commit: accent.clone(),
+                preedit: None
+            }
+        );
+        assert_eq!(compose.status(), xkb::Status::Nothing);
+
+        let (mut compose, outcome) = cancelled_by(Keysym::dead_grave);
+        assert_eq!(
+            outcome,
+            CancelledCompose::Committed {
+                commit: accent,
+                preedit: keystroke_underlying_dead_key(Keysym::dead_grave)
+            }
+        );
+        compose.feed(Keysym::e);
+        assert_eq!(compose.utf8().as_deref(), Some("\u{e8}"));
     }
 
     #[test]

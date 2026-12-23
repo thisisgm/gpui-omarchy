@@ -3315,15 +3315,6 @@ impl PlatformWindow for WaylandWindow {
         }
 
         let state = self.borrow();
-
-        if let Some(layer_surface) = state.surface_state.layer_surface() {
-            let size = layer_shell_protocol_size(size);
-            layer_surface.set_size(size.width, size.height);
-            // Wait for configure before changing the drawable size.
-            state.surface.commit();
-            return;
-        }
-
         let state_ptr = self.0.clone();
 
         // A popup's placement is the compositor's, so a resize re-runs the positioner and the

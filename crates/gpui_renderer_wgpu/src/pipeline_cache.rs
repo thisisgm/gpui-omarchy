@@ -14,6 +14,10 @@ const ENVELOPE_HEADER_BYTES: usize = 20;
 const ENVELOPE_VARIANTS_AT: usize = 16;
 const MAX_ENVELOPE_BYTES: u64 = MAX_CACHE_BYTES + ENVELOPE_HEADER_BYTES as u64;
 const CACHE_SUBDIR: &str = "gpui-wgpu";
+/// Changes with `ENVELOPE_MAGIC`, so builds of either format never discard each other's file.
+const FILE_PREFIX: &str = "pipeline-v2-";
+/// Caches kept per GPU, so builds with different shaders used side by side all start warm.
+const CACHES_PER_GPU: usize = 4;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -236,7 +240,7 @@ impl DiskPipelineCache {
                 }
                 if write_atomic(&path, &envelope).is_ok() {
                     *this.saved_checksum.lock() = Some(checksum);
-                    remove_stale_siblings(&path);
+                    remove_oldest_siblings(&path);
                 }
             });
         if spawned.is_err() {
@@ -306,11 +310,11 @@ fn cache_path(info: &wgpu::AdapterInfo, shader_source: &str) -> Option<PathBuf> 
 }
 
 fn cache_file_name(vendor: u32, device: u32, digest: u64) -> String {
-    format!("pipeline-v1-{vendor:04x}-{device:04x}-{digest:016x}.bin")
+    format!("{FILE_PREFIX}{vendor:04x}-{device:04x}-{digest:016x}.bin")
 }
 
-/// Removes caches an older driver or shader set left for the same GPU; other GPUs and temp files stay.
-fn remove_stale_siblings(current: &Path) {
+/// Keeps `current` and the newest other caches of the same GPU; other GPUs and temp files stay.
+fn remove_oldest_siblings(current: &Path) {
     let (Some(dir), Some(name)) = (
         current.parent(),
         current.file_name().and_then(|n| n.to_str()),
@@ -323,23 +327,33 @@ fn remove_stale_siblings(current: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let sibling = entry.file_name();
-        let is_stale = sibling.to_str().is_some_and(|sibling| {
-            sibling != name
-                && split_cache_file_name(sibling).is_some_and(|(prefix, _)| prefix == device_prefix)
-        });
+    let mut siblings: Vec<_> = entries
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|sibling| {
+                sibling != name
+                    && split_cache_file_name(sibling)
+                        .is_some_and(|(prefix, _)| prefix == device_prefix)
+            })
+        })
         // The entry's own type, so a symlink or a directory is never followed or removed.
-        if is_stale && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            let _ = fs::remove_file(entry.path());
-        }
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| {
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+            (modified, entry.path())
+        })
+        .collect();
+    // Newest first; a file whose time cannot be read counts as the oldest.
+    siblings.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in siblings.iter().skip(CACHES_PER_GPU - 1) {
+        let _ = fs::remove_file(path);
     }
 }
 
-/// Splits `pipeline-v1-8086-7d55-0123456789abcdef.bin` into `pipeline-v1-8086-7d55` and its digest.
+/// Splits `pipeline-v2-8086-7d55-0123456789abcdef.bin` into `pipeline-v2-8086-7d55` and its digest.
 fn split_cache_file_name(name: &str) -> Option<(&str, &str)> {
     let (prefix, digest) = name.strip_suffix(".bin")?.rsplit_once('-')?;
-    (prefix.starts_with("pipeline-v1-")
+    (prefix.starts_with(FILE_PREFIX)
         && digest.len() == 16
         && digest.bytes().all(|b| b.is_ascii_hexdigit()))
     .then_some((prefix, digest))
@@ -615,42 +629,71 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_cache_removes_only_older_caches_of_the_same_gpu() {
+    fn a_saved_cache_keeps_the_four_newest_caches_of_its_gpu_and_touches_nothing_else() {
+        use std::time::{Duration, SystemTime};
+
         let dir = std::env::temp_dir().join(format!(
             "gpui-pipeline-stale-test-{}-{}",
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).unwrap();
-        let current = cache_file_name(0x8086, 0x7d55, 3);
-        let stale = [
-            cache_file_name(0x8086, 0x7d55, 1),
-            cache_file_name(0x8086, 0x7d55, 2),
-        ];
-        let kept = [
-            current.clone(),
+        let write = |name: &str, age_minutes: u64| {
+            let file = fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age_minutes * 60))
+                .unwrap();
+        };
+        // The digests run against the ages, so an order by name keeps the wrong files.
+        let sibling = |digest| cache_file_name(0x8086, 0x7d55, digest);
+        let newest = [(0x10, 1), (0x0f, 2), (0x0e, 3)].map(|(digest, age)| (sibling(digest), age));
+        let stale = [(0xf0, 4), (0xf1, 5)].map(|(digest, age)| (sibling(digest), age));
+        // Just written, yet the oldest by its time: a clock that stepped back must not cost it.
+        let current = sibling(0x01);
+        let unrelated = [
             cache_file_name(0x8086, 0x7d56, 1),
             cache_file_name(0x1002, 0x7d55, 1),
-            format!("{}.tmp.1.1", stale[0]),
-            "pipeline-v1-8086-7d55-notes.bin".to_owned(),
-            "pipeline-v1-8086-7d55.bin".to_owned(),
+            format!("{}.tmp.1.1", stale[0].0),
+            "pipeline-v1-8086-7d55-0123456789abcdef.bin".to_owned(),
+            "pipeline-v2-8086-7d55-notes.bin".to_owned(),
+            "pipeline-v2-8086-7d55.bin".to_owned(),
         ];
-        for name in stale.iter().chain(&kept) {
-            fs::write(dir.join(name), b"cache").unwrap();
+        for (name, age) in newest.iter().chain(&stale) {
+            write(name, *age);
         }
-        let directory = cache_file_name(0x8086, 0x7d55, 4);
+        for name in unrelated.iter().chain([&current]) {
+            write(name, 60);
+        }
+        let directory = sibling(0xd0);
         fs::create_dir(dir.join(&directory)).unwrap();
+        #[cfg(unix)]
+        let link = sibling(0xe0);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join(&current), dir.join(&link)).unwrap();
 
-        remove_stale_siblings(&dir.join(&current));
+        remove_oldest_siblings(&dir.join(&current));
 
-        for name in &stale {
-            assert!(!dir.join(name).exists(), "{name} is stale");
+        for (name, _) in &stale {
+            assert!(!dir.join(name).exists(), "{name} is past the newest four");
         }
-        for name in kept.iter().chain([&directory]) {
-            assert!(dir.join(name).exists(), "{name} is not a stale sibling");
+        let kept: Vec<_> = newest
+            .iter()
+            .map(|(name, _)| name)
+            .chain(&unrelated)
+            .chain([&current])
+            .collect();
+        for name in kept.iter().copied().chain([&directory]) {
+            assert!(dir.join(name).exists(), "{name} was removed");
+        }
+        #[cfg(unix)]
+        {
+            assert!(
+                dir.join(&link).is_symlink(),
+                "a symlink is no cache of ours"
+            );
+            let _ = fs::remove_file(dir.join(&link));
         }
 
-        for name in &kept {
+        for name in kept {
             let _ = fs::remove_file(dir.join(name));
         }
         let _ = fs::remove_dir(dir.join(&directory));

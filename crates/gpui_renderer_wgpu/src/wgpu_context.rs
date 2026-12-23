@@ -1,6 +1,8 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::pipeline_cache::DiskPipelineCache;
 #[cfg(not(target_family = "wasm"))]
+use crate::wgpu_renderer::configure_surface_checked;
+#[cfg(not(target_family = "wasm"))]
 use crate::{WgpuRenderer, WgpuSurfaceConfig};
 #[cfg(not(target_family = "wasm"))]
 use anyhow::Context as _;
@@ -79,7 +81,7 @@ impl DeviceErrorState {
             move |reason, message| {
                 // Stored before the log line, so a frame ending on another thread reads the loss as early as it can.
                 if reason != wgpu::DeviceLostReason::Destroyed {
-                    errors.lost.store(true, Ordering::Relaxed);
+                    errors.mark_lost();
                 }
                 log::error!("wgpu device lost: reason={reason:?}, message={message}");
             }
@@ -94,6 +96,10 @@ impl DeviceErrorState {
     /// Returns true if the GPU device was lost (e.g., due to driver crash, suspend/resume).
     pub fn device_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Relaxed);
     }
 
     fn record(&self, error: String) {
@@ -200,7 +206,7 @@ impl WgpuContext {
 
         // Select an adapter by actually testing surface configuration with the real device.
         // This is the only reliable way to determine compatibility on hybrid GPU systems.
-        let (adapter, device, queue, dual_source_blending, color_texture_format) =
+        let (adapter, device, queue, dual_source_blending, color_texture_format, errors) =
             gpui::block_on(Self::select_adapter_and_device(
                 &instance,
                 device_id_filter,
@@ -217,6 +223,7 @@ impl WgpuContext {
             queue,
             dual_source_blending,
             color_texture_format,
+            errors,
         ))
     }
 
@@ -244,6 +251,7 @@ impl WgpuContext {
             required_limits: wgpu::Limits::downlevel_defaults(),
             ..Default::default()
         }))?;
+        let errors = DeviceErrorState::install(&device);
         Ok(Self::from_native_adapter_and_device(
             instance,
             adapter,
@@ -251,6 +259,7 @@ impl WgpuContext {
             queue,
             false,
             TextureFormat::Bgra8Unorm,
+            errors,
         ))
     }
 
@@ -329,6 +338,7 @@ impl WgpuContext {
                 anyhow::bail!("No usable headless GPU adapter found")
             })?;
 
+        let errors = DeviceErrorState::install(&device);
         Ok((
             Self::from_native_adapter_and_device(
                 instance,
@@ -337,6 +347,7 @@ impl WgpuContext {
                 queue,
                 dual_source_blending,
                 color_texture_format,
+                errors,
             ),
             target_format,
         ))
@@ -373,9 +384,8 @@ impl WgpuContext {
         queue: wgpu::Queue,
         dual_source_blending: bool,
         color_texture_format: TextureFormat,
+        errors: Arc<DeviceErrorState>,
     ) -> Self {
-        let errors = DeviceErrorState::install(&device);
-
         let info = adapter.get_info();
         log::info!("Selected GPU adapter: {:?} ({:?})", info.name, info.backend);
         let backend = WgpuBackend::Native(info.backend);
@@ -484,6 +494,7 @@ impl WgpuContext {
             match gpui::block_on(Self::configure_existing_device_with_surface(
                 &ready.adapter,
                 &ready.device,
+                &ready.errors,
                 surface,
                 config,
             )) {
@@ -526,6 +537,7 @@ impl WgpuContext {
     async fn configure_existing_device_with_surface(
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
+        errors: &DeviceErrorState,
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
     ) -> anyhow::Result<(
@@ -535,14 +547,8 @@ impl WgpuContext {
     )> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             WgpuRenderer::surface_configuration(surface, adapter, device, config)?;
-        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        surface.configure(device, &surface_config);
-        let out_of_memory_error = out_of_memory_scope.pop().await;
-        let error = error_scope.pop().await.or(out_of_memory_error);
-        if let Some(e) = error {
-            anyhow::bail!("surface configuration failed: {e}");
-        }
+        configure_surface_checked(surface, device, errors, &surface_config)
+            .map_err(|error| anyhow::anyhow!("surface configuration failed: {error}"))?;
         Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
     }
 
@@ -878,6 +884,7 @@ impl WgpuContext {
         wgpu::Queue,
         bool,
         TextureFormat,
+        Arc<DeviceErrorState>,
     )> {
         let mut adapters: Vec<_> = instance.enumerate_adapters(wgpu::Backends::all()).await;
 
@@ -921,7 +928,7 @@ impl WgpuContext {
             log::info!("Testing adapter: {} ({:?})...", info.name, info.backend);
 
             match Self::try_adapter_with_surface(&adapter, surface, config).await {
-                Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
+                Ok((device, queue, dual_source_blending, color_atlas_texture_format, errors)) => {
                     log::info!(
                         "Selected GPU (passed configuration test): {} ({:?})",
                         info.name,
@@ -933,6 +940,7 @@ impl WgpuContext {
                         queue,
                         dual_source_blending,
                         color_atlas_texture_format,
+                        errors,
                     ));
                 }
                 Err(e) => {
@@ -1009,7 +1017,13 @@ impl WgpuContext {
         adapter: &wgpu::Adapter,
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
-    ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
+    ) -> anyhow::Result<(
+        wgpu::Device,
+        wgpu::Queue,
+        bool,
+        TextureFormat,
+        Arc<DeviceErrorState>,
+    )> {
         let caps = surface.get_capabilities(adapter);
         if caps.formats.is_empty() {
             anyhow::bail!("no compatible surface formats");
@@ -1020,26 +1034,21 @@ impl WgpuContext {
 
         let (device, queue, dual_source_blending, color_atlas_texture_format) =
             Self::create_device(adapter).await?;
+        // Installed before the test, because a device the driver loses there is reported nowhere else.
+        let errors = DeviceErrorState::install(&device);
         // Test with the configuration the renderer will use, so that it doesn't need to
         // configure the surface a second time.
         let (surface_config, _, _) =
             WgpuRenderer::surface_configuration(surface, adapter, &device, config)?;
-        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-
-        surface.configure(&device, &surface_config);
-
-        let out_of_memory_error = out_of_memory_scope.pop().await;
-        let error = error_scope.pop().await.or(out_of_memory_error);
-        if let Some(e) = error {
-            anyhow::bail!("surface configuration failed: {e}");
-        }
+        configure_surface_checked(surface, &device, &errors, &surface_config)
+            .map_err(|error| anyhow::anyhow!("surface configuration failed: {error}"))?;
 
         Ok((
             device,
             queue,
             dual_source_blending,
             color_atlas_texture_format,
+            errors,
         ))
     }
 
@@ -1148,12 +1157,30 @@ fn names_opengl(backend: &str) -> bool {
     backend.eq_ignore_ascii_case("opengl") || backend.eq_ignore_ascii_case("gl")
 }
 
+/// Whether the operator chose the Vulkan drivers to load, which may well be Lavapipe alone.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn vulkan_drivers_named() -> bool {
+    names_vulkan_drivers(|name| std::env::var_os(name))
+}
+
+/// An empty variable counts as unset. Flea pins hybrid GPUs through the same variables and then sets
+/// `FLEA_VK_PIN`, so its own list is not an operator's choice.
+#[cfg(not(target_family = "wasm"))]
+fn names_vulkan_drivers(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let is_set = |name| var(name).is_some_and(|value| !value.is_empty());
+    !is_set("FLEA_VK_PIN") && (is_set("VK_DRIVER_FILES") || is_set("VK_ICD_FILENAMES"))
+}
+
 /// The backends to try for a window in order, and whether a software renderer is refused there.
 ///
 /// Every hardware GPU is tried before any software renderer: a machine whose only Vulkan driver is
-/// llvmpipe still has a hardware OpenGL driver more often than not.
+/// llvmpipe still has a hardware OpenGL driver more often than not. Vulkan drivers the operator
+/// named are all accepted at once, software or not.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn backend_attempts(opengl_forced: bool) -> &'static [(wgpu::Backends, bool)] {
+pub(crate) fn backend_attempts(
+    opengl_forced: bool,
+    vulkan_drivers_named: bool,
+) -> &'static [(wgpu::Backends, bool)] {
     const ATTEMPTS: &[(wgpu::Backends, bool)] = &[
         (wgpu::Backends::VULKAN, true),
         (wgpu::Backends::GL, true),
@@ -1162,8 +1189,15 @@ pub(crate) fn backend_attempts(opengl_forced: bool) -> &'static [(wgpu::Backends
     ];
     const OPENGL_ATTEMPTS: &[(wgpu::Backends, bool)] =
         &[(wgpu::Backends::GL, true), (wgpu::Backends::GL, false)];
+    const NAMED_DRIVER_ATTEMPTS: &[(wgpu::Backends, bool)] = &[
+        (wgpu::Backends::VULKAN, false),
+        (wgpu::Backends::GL, true),
+        (wgpu::Backends::GL, false),
+    ];
     if opengl_forced {
         OPENGL_ATTEMPTS
+    } else if vulkan_drivers_named {
+        NAMED_DRIVER_ATTEMPTS
     } else {
         ATTEMPTS
     }
@@ -1187,7 +1221,9 @@ fn should_defer_initial_configure(
 mod tests {
     use super::{CompositorGpuHint, DeviceErrorState, parse_pci_id};
     #[cfg(not(target_family = "wasm"))]
-    use super::{backend_attempts, names_opengl, should_defer_initial_configure};
+    use super::{
+        backend_attempts, names_opengl, names_vulkan_drivers, should_defer_initial_configure,
+    };
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
@@ -1205,7 +1241,7 @@ mod tests {
     fn every_hardware_backend_is_tried_before_a_software_renderer() {
         use wgpu::Backends;
         assert_eq!(
-            backend_attempts(false),
+            backend_attempts(false, false),
             [
                 (Backends::VULKAN, true),
                 (Backends::GL, true),
@@ -1213,9 +1249,39 @@ mod tests {
                 (Backends::GL, false),
             ]
         );
+        for vulkan_drivers_named in [false, true] {
+            assert_eq!(
+                backend_attempts(true, vulkan_drivers_named),
+                [(Backends::GL, true), (Backends::GL, false)]
+            );
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_vulkan_driver_the_operator_named_is_used_even_when_it_is_software() {
+        let named = |vars: &[(&str, &str)]| {
+            names_vulkan_drivers(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.into())
+            })
+        };
+        let lavapipe = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json";
+        assert!(named(&[("VK_DRIVER_FILES", lavapipe)]));
+        assert!(named(&[("VK_ICD_FILENAMES", lavapipe)]));
+        assert!(named(&[("VK_DRIVER_FILES", lavapipe), ("FLEA_VK_PIN", "")]));
+        assert!(!named(&[]));
+        assert!(!named(&[("VK_DRIVER_FILES", ""), ("VK_ICD_FILENAMES", "")]));
+        assert!(
+            !named(&[("VK_DRIVER_FILES", lavapipe), ("FLEA_VK_PIN", "1")]),
+            "Flea's own pin for a hybrid GPU is not the operator's choice"
+        );
+
         assert_eq!(
-            backend_attempts(true),
-            [(Backends::GL, true), (Backends::GL, false)]
+            backend_attempts(false, true)[0],
+            (wgpu::Backends::VULKAN, false),
+            "hardware OpenGL replaced the driver the operator named"
         );
     }
 
