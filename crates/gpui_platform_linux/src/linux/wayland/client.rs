@@ -108,9 +108,10 @@ use super::{
 #[cfg(feature = "xdg-portal")]
 use crate::linux::xdg_desktop_portal::{Event as XDPEvent, XDPEventSource};
 use crate::linux::{
-    LinuxCommon, XkbKeyboardLayout, capslock_from_xkb, composes, cursor_style_to_icon_names,
-    get_xkb_compose_state, keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb,
-    new_xkb_context, open_uri_internal, prefers_character_input, reveal_path_internal,
+    CancelledCompose, LinuxCommon, XkbKeyboardLayout, cancelled_compose, capslock_from_xkb,
+    composes, cursor_style_to_icon_names, get_xkb_compose_state, keystroke_from_xkb,
+    keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    prefers_character_input, reveal_path_internal,
     wayland::{
         clipboard::{Clipboard, DataOffer, DataSourceKind, ReadCompletion, SourceData},
         cursor::Cursor,
@@ -461,6 +462,8 @@ pub(crate) struct WaylandClientState {
     keyboard_layout: XkbKeyboardLayout,
     keymap_state: Option<xkb::State>,
     compose_state: Option<xkb::compose::State>,
+    /// The compose table is read when the first key needs it, as compiling it would delay the first frame.
+    compose_pending: bool,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
     pending_drag_end: Rc<Cell<bool>>,
@@ -568,6 +571,14 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
+    fn load_pending_compose_table(&mut self) {
+        if std::mem::take(&mut self.compose_pending) {
+            self.compose_state = new_xkb_context()
+                .log_err()
+                .and_then(|context| get_xkb_compose_state(&context));
+        }
+    }
+
     fn clear_keyboard_composition(&mut self) {
         if let Some(compose) = self.compose_state.as_mut() {
             compose.reset();
@@ -584,6 +595,13 @@ impl WaylandClientState {
         };
         activation.activate(startup_activation_token, surface);
     }
+}
+
+/// The scale every output has, or `None` when there is no output or they differ.
+fn agreed_scale(scales: impl IntoIterator<Item = i32>) -> Option<i32> {
+    let mut scales = scales.into_iter();
+    let first = scales.next()?;
+    scales.all(|scale| scale == first).then_some(first)
 }
 
 /// This struct is required to conform to Rust's orphan rules, so we can dispatch on the state but hand the
@@ -1347,6 +1365,7 @@ impl WaylandConnection {
             keyboard_layout: XkbKeyboardLayout::unknown(),
             keymap_state: None,
             compose_state: None,
+            compose_pending: false,
             drag: DragState::new(hyprland),
             external_drag: None,
             pending_drag_end: Rc::new(Cell::new(false)),
@@ -1602,6 +1621,10 @@ impl WaylandConnection {
                 .find(|(id, _)| id.protocol_id() as u64 == target_protocol_id)
                 .map(|(_, output)| output.clone())
         });
+        // An output that is still being described could have any scale.
+        let output_scale = (state.outputs.len() == state.wl_outputs.len())
+            .then(|| agreed_scale(state.outputs.values().map(|output| output.scale)))
+            .flatten();
 
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
@@ -1617,6 +1640,7 @@ impl WaylandConnection {
             parent,
             popup_grab,
             target_output,
+            output_scale,
         )?;
 
         if window.0.toplevel().is_some() {
@@ -2177,7 +2201,7 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, FrameFeedbackDat
 impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
     fn event(
         state: &mut WaylandClientStatePtr,
-        _: &wl_callback::WlCallback,
+        callback: &wl_callback::WlCallback,
         event: wl_callback::Event,
         surface_id: &ObjectId,
         _: &Connection,
@@ -2193,7 +2217,7 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
         // The callback's timestamp uses a clock the protocol leaves unspecified,
         // so frame timing measures from receipt, as the other platforms do.
         if let wl_callback::Event::Done { .. } = event {
-            window.frame_callback_fired(PlatformFrameSignal::capture(Instant::now));
+            window.frame_callback_done(callback, PlatformFrameSignal::capture(Instant::now));
         }
     }
 }
@@ -2537,7 +2561,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     .expect("Failed to create keymap")
                 };
                 state.keymap_state = Some(xkb::State::new(&keymap));
-                state.compose_state = get_xkb_compose_state(&xkb_context);
+                state.compose_state = None;
+                state.compose_pending = true;
                 drop(state);
 
                 this.handle_keyboard_layout_change();
@@ -2635,6 +2660,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
                         let mut prefer_character_input = prefers_character_input(keymap_state);
+                        state.load_pending_compose_table();
                         if composes(state.modifiers)
                             && let Some(mut compose) = state.compose_state.take()
                         {
@@ -2663,18 +2689,31 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 }
                                 xkb::Status::Cancelled => {
                                     let pre_edit = state.pre_edit_text.take();
-                                    let new_pre_edit = keystroke_underlying_dead_key(keysym);
-                                    state.pre_edit_text = new_pre_edit.clone();
-                                    drop(state);
-                                    if let Some(pre_edit) = pre_edit {
-                                        focused_window.handle_ime(ImeInput::InsertText(pre_edit));
+                                    match cancelled_compose(&mut compose, keysym, pre_edit) {
+                                        CancelledCompose::Discarded => {
+                                            state.compose_state = Some(compose);
+                                            // Like any press, Escape ends the repeat of the key before it.
+                                            state.repeat.current_id += 1;
+                                            state.repeat.current_keycode = None;
+                                            drop(state);
+                                            focused_window.handle_ime(ImeInput::DeleteText);
+                                            return;
+                                        }
+                                        CancelledCompose::Committed { commit, preedit } => {
+                                            state.pre_edit_text = preedit.clone();
+                                            drop(state);
+                                            if let Some(commit) = commit {
+                                                focused_window
+                                                    .handle_ime(ImeInput::InsertText(commit));
+                                            }
+                                            if let Some(preedit) = preedit {
+                                                focused_window.handle_ime(ImeInput::SetMarkedText(
+                                                    preedit, None,
+                                                ));
+                                            }
+                                            state = client.borrow_mut();
+                                        }
                                     }
-                                    if let Some(current_key) = new_pre_edit {
-                                        focused_window
-                                            .handle_ime(ImeInput::SetMarkedText(current_key, None));
-                                    }
-                                    compose.feed(keysym);
-                                    state = client.borrow_mut();
                                 }
                                 _ => {}
                             }
@@ -3728,6 +3767,14 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outputs_agree_on_a_scale_only_when_all_have_it() {
+        assert_eq!(agreed_scale([2]), Some(2));
+        assert_eq!(agreed_scale([2, 2, 2]), Some(2));
+        assert_eq!(agreed_scale([2, 1]), None);
+        assert_eq!(agreed_scale([]), None);
+    }
 
     #[test]
     fn latest_hover_motion_is_dispatched_before_button_input() {

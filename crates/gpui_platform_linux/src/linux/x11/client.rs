@@ -54,10 +54,10 @@ use super::{
 #[cfg(feature = "xdg-portal")]
 use crate::linux::xdg_desktop_portal::{Event as XDPEvent, XDPEventSource};
 use crate::linux::{
-    DEFAULT_CURSOR_ICON_NAME, XkbKeyboardLayout, capslock_from_xkb, composes,
-    cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
-    keystroke_from_xkb, keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb,
-    new_xkb_context, open_uri_internal,
+    CancelledCompose, DEFAULT_CURSOR_ICON_NAME, XkbKeyboardLayout, cancelled_compose,
+    capslock_from_xkb, composes, cursor_style_to_icon_names, get_xkb_compose_state,
+    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
+    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     prefers_character_input, reveal_path_internal,
 };
@@ -1305,15 +1305,25 @@ impl X11Client {
                             }
                             xkbc::Status::Cancelled => {
                                 let pre_edit = state.pre_edit_text.take();
-                                drop(state);
-                                if let Some(pre_edit) = pre_edit {
-                                    window.handle_ime_commit(pre_edit);
+                                match cancelled_compose(&mut compose_state, keysym, pre_edit) {
+                                    CancelledCompose::Discarded => {
+                                        state.compose_state = Some(compose_state);
+                                        drop(state);
+                                        window.handle_ime_delete();
+                                        return Some(());
+                                    }
+                                    CancelledCompose::Committed { commit, preedit } => {
+                                        state.pre_edit_text = preedit.clone();
+                                        drop(state);
+                                        if let Some(commit) = commit {
+                                            window.handle_ime_commit(commit);
+                                        }
+                                        if let Some(preedit) = preedit {
+                                            window.handle_ime_preedit(preedit);
+                                        }
+                                        state = self.0.borrow_mut();
+                                    }
                                 }
-                                if let Some(current_key) = keystroke_underlying_dead_key(keysym) {
-                                    window.handle_ime_preedit(current_key);
-                                }
-                                state = self.0.borrow_mut();
-                                compose_state.feed(keysym);
                             }
                             _ => {}
                         }

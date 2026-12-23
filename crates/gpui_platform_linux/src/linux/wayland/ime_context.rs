@@ -445,6 +445,18 @@ mod tests {
     }
 
     #[test]
+    fn a_discarded_dead_key_leaves_the_field_as_it_was() {
+        let mut field = FakeField::new("ab", 1..1);
+        handle(&mut field, ImeInput::SetMarkedText("\u{b4}".into(), None));
+        assert_eq!(field.text, "a\u{b4}b");
+
+        handle(&mut field, ImeInput::DeleteText);
+        assert_eq!(field.text, "ab");
+        assert_eq!(field.marked, None);
+        assert_eq!(field.selection, 1..1);
+    }
+
+    #[test]
     fn fix1_a4_refused_deletion_warning_names_lengths_and_context() {
         struct Capture(std::sync::Mutex<Vec<String>>);
         impl log::Log for Capture {

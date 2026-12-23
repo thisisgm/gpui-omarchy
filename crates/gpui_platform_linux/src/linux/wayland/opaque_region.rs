@@ -41,7 +41,9 @@ fn rectangle(
     })
 }
 
+/// Declares the surface's opaque region unless `declared`, which a new surface starts without, is it already.
 pub(super) fn refresh<State>(
+    declared: &mut Option<Bounds<i32>>,
     surface: &wl_surface::WlSurface,
     compositor: &wl_compositor::WlCompositor,
     qh: &QueueHandle<State>,
@@ -51,7 +53,12 @@ pub(super) fn refresh<State>(
 ) where
     State: Dispatch<wl_region::WlRegion, ()> + 'static,
 {
-    let Some(area) = rectangle(surface_size, appearance, decorations) else {
+    let area = rectangle(surface_size, appearance, decorations);
+    if area == *declared {
+        return;
+    }
+    *declared = area;
+    let Some(area) = area else {
         surface.set_opaque_region(None);
         return;
     };

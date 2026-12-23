@@ -15,6 +15,7 @@ struct Wire {
     server: UnixStream,
     compositor: wl_compositor::WlCompositor,
     surface: wl_surface::WlSurface,
+    declared: Option<Bounds<i32>>,
 }
 
 impl Wire {
@@ -33,6 +34,7 @@ impl Wire {
             server,
             compositor,
             surface,
+            declared: None,
         };
         wire.requests();
         wire
@@ -78,6 +80,7 @@ impl Wire {
         decorations: WindowDecorations,
     ) {
         refresh(
+            &mut self.declared,
             &self.surface,
             &self.compositor,
             &self.queue.handle(),
@@ -138,14 +141,12 @@ fn opaque_region_uses_surface_coordinates_with_fractional_buffer_scale() {
         logical.to_device_pixels(1.25),
         size(gpui::DevicePixels(1127), gpui::DevicePixels(752))
     );
-    for _scale in [1.0, 1.25, 1.5, 2.0] {
-        wire.refresh(
-            logical,
-            WindowBackgroundAppearance::Opaque,
-            WindowDecorations::Server,
-        );
-        wire.assert_opaque(901, 601);
-    }
+    wire.refresh(
+        logical,
+        WindowBackgroundAppearance::Opaque,
+        WindowDecorations::Server,
+    );
+    wire.assert_opaque(901, 601);
 }
 
 #[test]
@@ -156,10 +157,35 @@ fn opaque_region_never_promises_translucent_or_blurred_pixels() {
             WindowBackgroundAppearance::Transparent,
             WindowBackgroundAppearance::Blurred,
         ] {
-            wire.refresh(size(px(900.0), px(600.0)), appearance, decorations);
+            let logical = size(px(900.0), px(600.0));
+            wire.refresh(
+                logical,
+                WindowBackgroundAppearance::Opaque,
+                WindowDecorations::Server,
+            );
+            wire.assert_opaque(900, 600);
+            wire.refresh(logical, appearance, decorations);
             wire.assert_clear();
         }
     }
+}
+
+#[test]
+fn opaque_region_is_declared_only_when_it_changes() {
+    let mut wire = Wire::new();
+    let logical = size(px(900.0), px(600.0));
+    let opaque = WindowBackgroundAppearance::Opaque;
+    // A new surface has no opaque region, so there is nothing to clear.
+    wire.refresh(logical, opaque, WindowDecorations::Client);
+    assert!(wire.requests().is_empty());
+    wire.refresh(logical, opaque, WindowDecorations::Server);
+    wire.assert_opaque(900, 600);
+    wire.refresh(logical, opaque, WindowDecorations::Server);
+    assert!(wire.requests().is_empty());
+    wire.refresh(logical, opaque, WindowDecorations::Client);
+    wire.assert_clear();
+    wire.refresh(logical, opaque, WindowDecorations::Client);
+    assert!(wire.requests().is_empty());
 }
 
 #[test]
@@ -186,13 +212,13 @@ fn opaque_region_clears_for_client_decorations_with_nonzero_rounded_inset() {
             WindowDecorations::Client,
         );
         wire.assert_clear();
+        wire.refresh(
+            outer.size,
+            WindowBackgroundAppearance::Opaque,
+            WindowDecorations::Server,
+        );
+        wire.assert_opaque(900, 600);
     }
-    wire.refresh(
-        outer.size,
-        WindowBackgroundAppearance::Opaque,
-        WindowDecorations::Server,
-    );
-    wire.assert_opaque(900, 600);
 }
 
 #[test]
@@ -265,13 +291,19 @@ fn opaque_region_duplicate_resize_and_scale_declare_nothing() {
 }
 
 #[test]
-fn opaque_region_fractional_scale_change_redeclares_logical_size() {
+fn opaque_region_fractional_scale_change_keeps_the_declared_logical_size() {
     let mut wire = Wire::new();
     let mut bounds = Bounds {
         origin: point(px(0.0), px(0.0)),
         size: size(px(900.0), px(600.0)),
     };
     let mut scale = 1.0;
+    wire.refresh(
+        bounds.size,
+        WindowBackgroundAppearance::Opaque,
+        WindowDecorations::Server,
+    );
+    wire.assert_opaque(900, 600);
     for new_scale in [1.25, 1.5, 2.0, 1.0] {
         assert!(update_size_and_scale(
             &mut bounds,
@@ -287,7 +319,7 @@ fn opaque_region_fractional_scale_change_redeclares_logical_size() {
             }
         ));
         assert_eq!(scale, new_scale);
-        wire.assert_opaque(900, 600);
+        assert!(wire.requests().is_empty());
     }
     assert!(update_size_and_scale(
         &mut bounds,
