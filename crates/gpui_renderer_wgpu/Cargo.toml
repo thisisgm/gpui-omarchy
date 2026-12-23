@@ -65,6 +65,8 @@ naga = { version = "31.0.1", default-features = false, features = ["wgsl-in", "s
 criterion.workspace = true
 gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["bench-support"] }
 image.workspace = true
+# A backend that refuses every surface configuration, for the failure paths.
+wgpu = { workspace = true, features = ["noop"] }
 # Validate shaders with the same Naga version that wgpu uses at runtime.
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 

@@ -1,3 +1,7 @@
+#[cfg(not(target_family = "wasm"))]
+use crate::pipeline_cache::{DiskPipelineCache, PipelineKind, PipelineVariant};
+#[cfg(not(target_family = "wasm"))]
+use crate::wgpu_context::{backend_attempts, opengl_forced};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -234,6 +238,9 @@ pub struct WgpuSurfaceConfig {
     /// Mobile platforms may prefer `Mailbox` (triple-buffering) to avoid
     /// blocking in `get_current_texture()` during lifecycle transitions.
     pub preferred_present_mode: Option<wgpu::PresentMode>,
+    /// Frames the swapchain may queue ahead of the display. Each one is another window-sized image,
+    /// so a platform that paces its own draws asks for 1.
+    pub desired_maximum_frame_latency: u32,
 }
 
 struct WgpuPipelines {
@@ -325,11 +332,12 @@ impl PrewarmedPipelines {
     pub(crate) fn build(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
-        pipeline_cache: Option<&wgpu::PipelineCache>,
+        pipeline_cache: Option<&DiskPipelineCache>,
         target_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) -> Self {
         let bind_group_layouts = WgpuRendererCore::create_bind_group_layouts(device, false);
+        let variant = PipelineVariant::base(target_format, alpha_mode, false);
         let pipelines = WgpuRendererCore::create_pipelines(
             device,
             &bind_group_layouts,
@@ -337,9 +345,13 @@ impl PrewarmedPipelines {
             alpha_mode,
             false,
             false,
-            pipeline_cache,
+            pipeline_cache.map(DiskPipelineCache::raw),
+            pipeline_workers(pipeline_cache, variant),
             Some(shader),
         );
+        if let Some(cache) = pipeline_cache {
+            cache.record(variant);
+        }
         Self {
             target_format,
             alpha_mode,
@@ -420,9 +432,7 @@ struct WgpuRendererCore {
     path_curves: Vec<PathCurve>,
     path_tiles: Vec<PathTile>,
     #[cfg(not(target_family = "wasm"))]
-    pipeline_cache: Option<Arc<crate::pipeline_cache::DiskPipelineCache>>,
-    #[cfg(not(target_family = "wasm"))]
-    pipeline_cache_pending_save: bool,
+    pipeline_cache: Option<Arc<DiskPipelineCache>>,
     #[cfg(not(target_family = "wasm"))]
     storage_shader: Option<Arc<wgpu::ShaderModule>>,
 }
@@ -452,7 +462,13 @@ pub struct WgpuRenderer {
     compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
+    /// Whether the swapchain matches `surface_config`; if not, the next draw configures it once.
     surface_configured: bool,
+    /// `surface_config` was guessed before the driver was asked what the surface supports.
+    surface_config_provisional: bool,
+    configure_refusals: ConfigureRefusals,
+    /// The surface refuses this GPU, so [`Self::recover`] chooses one again as a first window would.
+    select_gpu: bool,
     atlas: Arc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
@@ -526,40 +542,33 @@ impl WgpuRenderer {
             .map(|ctx| ctx.instance.clone());
 
         let mut ctx_ref = gpu_context.borrow_mut();
-        let (
-            context,
-            surface,
-            surface_configured,
-            defer_initial_configure,
-            precomputed_surface_config,
-        ) = match existing_instance {
-            Some(instance) => {
-                let surface = create_surface(&instance, raw_display_handle, raw_window_handle)?;
-                let context = ctx_ref
-                    .as_mut()
-                    .context("GPU context vanished while its instance was in use")?;
-                context.check_compatible_with_surface(&surface)?;
-                (context, surface, false, false, None)
-            }
-            None => {
-                let (context, surface, configured_now, precomputed) =
-                    Self::new_context_vulkan_first(
-                        window,
-                        raw_display_handle,
-                        raw_window_handle,
-                        &config,
-                        compositor_gpu,
-                    )?;
-                let defer = !configured_now && precomputed.is_some();
-                (
-                    ctx_ref.insert(context),
-                    surface,
-                    configured_now,
-                    defer,
-                    precomputed,
-                )
-            }
-        };
+        let (context, surface, surface_configured, precomputed_surface_config) =
+            match existing_instance {
+                Some(instance) => {
+                    let surface = create_surface(&instance, raw_display_handle, raw_window_handle)?;
+                    let context = ctx_ref
+                        .as_mut()
+                        .context("GPU context vanished while its instance was in use")?;
+                    context.check_compatible_with_surface(&surface)?;
+                    (context, surface, false, None)
+                }
+                None => {
+                    let (context, surface, configured_now, precomputed) =
+                        Self::new_context_vulkan_first(
+                            window,
+                            raw_display_handle,
+                            raw_window_handle,
+                            &config,
+                            compositor_gpu,
+                        )?;
+                    (
+                        ctx_ref.insert(context),
+                        surface,
+                        configured_now,
+                        precomputed,
+                    )
+                }
+            };
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
 
@@ -569,7 +578,6 @@ impl WgpuRenderer {
             surface,
             config,
             surface_configured,
-            defer_initial_configure,
             precomputed_surface_config,
             compositor_gpu,
             atlas,
@@ -577,6 +585,7 @@ impl WgpuRenderer {
     }
 
     /// Tries Vulkan alone before GL: an instance listing both brings up EGL on every launch even when Vulkan wins.
+    /// Software renderers wait until no backend has a hardware GPU for this window.
     #[cfg(not(target_family = "wasm"))]
     fn new_context_vulkan_first<W>(
         window: &W,
@@ -598,10 +607,20 @@ impl WgpuRenderer {
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
         let mut last_error = None;
-        for backends in [wgpu::Backends::VULKAN, wgpu::Backends::GL] {
+        // Bringing up a backend loads its driver, so the software pass reuses the instances of the hardware pass.
+        let mut instances: Vec<(wgpu::Backends, wgpu::Instance)> = Vec::new();
+        for &(backends, reject_software) in backend_attempts(opengl_forced()) {
+            let select = |instance: wgpu::Instance, surface: &wgpu::Surface<'static>| {
+                if reject_software {
+                    WgpuContext::new_rejecting_software(instance, surface, config, compositor_gpu)
+                } else {
+                    WgpuContext::new(instance, surface, config, compositor_gpu)
+                }
+            };
             let attempt = if backends == wgpu::Backends::VULKAN
                 && let Some(prewarmed) = WgpuContext::take_prewarmed_vulkan()
             {
+                instances.push((backends, prewarmed.instance.clone()));
                 create_surface(&prewarmed.instance, raw_display_handle, raw_window_handle).and_then(
                     |surface| match WgpuContext::try_from_prewarmed(
                         prewarmed,
@@ -613,25 +632,33 @@ impl WgpuRenderer {
                             Ok((context, surface, configured_now, Some(surface_cfg)))
                         }
                         Err(instance) => {
-                            WgpuContext::new(instance, &surface, config, compositor_gpu)
-                                .map(|context| (context, surface, true, None))
+                            select(instance, &surface).map(|context| (context, surface, true, None))
                         }
                     },
                 )
             } else {
-                let instance =
-                    WgpuContext::instance_with_backends(Some(Box::new(window.clone())), backends);
+                let instance = match instances.iter().find(|(tried, _)| *tried == backends) {
+                    Some((_, instance)) => instance.clone(),
+                    None => {
+                        let instance = WgpuContext::instance_with_backends(
+                            Some(Box::new(window.clone())),
+                            backends,
+                        );
+                        instances.push((backends, instance.clone()));
+                        instance
+                    }
+                };
                 create_surface(&instance, raw_display_handle, raw_window_handle).and_then(
                     |surface| {
-                        WgpuContext::new(instance, &surface, config, compositor_gpu)
-                            .map(|context| (context, surface, true, None))
+                        select(instance, &surface).map(|context| (context, surface, true, None))
                     },
                 )
             };
             match attempt {
                 Ok(created) => return Ok(created),
                 Err(error) => {
-                    warn!("No usable {backends:?} adapter for this window: {error:#}");
+                    let kind = if reject_software { "hardware " } else { "" };
+                    warn!("No usable {kind}{backends:?} adapter for this window: {error:#}");
                     last_error = Some(error);
                 }
             }
@@ -660,9 +687,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
         let atlas = Arc::new(WgpuAtlas::from_context(context));
-        Self::new_internal(
-            None, context, surface, config, false, false, None, None, atlas,
-        )
+        Self::new_internal(None, context, surface, config, false, None, None, atlas)
     }
 
     /// Returns the surface configuration for `config`, along with the transparent and
@@ -732,6 +757,60 @@ impl WgpuRenderer {
             opaque_alpha_mode
         };
 
+        let present_mode = config
+            .preferred_present_mode
+            .filter(|mode| surface_caps.present_modes.contains(mode))
+            .unwrap_or(wgpu::PresentMode::Fifo);
+
+        Ok((
+            Self::surface_configuration_for(
+                device,
+                config,
+                surface_format,
+                present_mode,
+                alpha_mode,
+            ),
+            transparent_alpha_mode,
+            opaque_alpha_mode,
+        ))
+    }
+
+    /// The configuration nearly every Vulkan surface accepts, without asking the driver what it supports.
+    /// [`Self::configure_swapchain`] asks when the surface refuses it.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn provisional_surface_configuration(
+        device: &wgpu::Device,
+        config: &WgpuSurfaceConfig,
+    ) -> (
+        wgpu::SurfaceConfiguration,
+        wgpu::CompositeAlphaMode,
+        wgpu::CompositeAlphaMode,
+    ) {
+        let transparent_alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+        let opaque_alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+        let surface_config = Self::surface_configuration_for(
+            device,
+            config,
+            wgpu::TextureFormat::Bgra8Unorm,
+            config
+                .preferred_present_mode
+                .unwrap_or(wgpu::PresentMode::Fifo),
+            if config.transparent {
+                transparent_alpha_mode
+            } else {
+                opaque_alpha_mode
+            },
+        );
+        (surface_config, transparent_alpha_mode, opaque_alpha_mode)
+    }
+
+    fn surface_configuration_for(
+        device: &wgpu::Device,
+        config: &WgpuSurfaceConfig,
+        format: wgpu::TextureFormat,
+        present_mode: wgpu::PresentMode,
+        alpha_mode: wgpu::CompositeAlphaMode,
+    ) -> wgpu::SurfaceConfiguration {
         let max_texture_size = device.limits().max_texture_dimension_2d;
 
         let requested_width = config.size.width.0 as u32;
@@ -747,22 +826,17 @@ impl WgpuRenderer {
             );
         }
 
-        let surface_config = wgpu::SurfaceConfiguration {
+        wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: surface_format,
+            format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
-            present_mode: config
-                .preferred_present_mode
-                .filter(|mode| surface_caps.present_modes.contains(mode))
-                .unwrap_or(wgpu::PresentMode::Fifo),
-            desired_maximum_frame_latency: 2,
+            present_mode,
+            desired_maximum_frame_latency: config.desired_maximum_frame_latency,
             alpha_mode,
             view_formats: vec![],
-        };
-
-        Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
+        }
     }
 
     fn new_internal(
@@ -770,8 +844,7 @@ impl WgpuRenderer {
         context: &WgpuContext,
         surface: wgpu::Surface<'static>,
         config: WgpuSurfaceConfig,
-        mut surface_configured: bool,
-        defer_initial_configure: bool,
+        surface_configured: bool,
         precomputed_surface_config: Option<(
             wgpu::SurfaceConfiguration,
             wgpu::CompositeAlphaMode,
@@ -780,6 +853,10 @@ impl WgpuRenderer {
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Arc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
+        // Adapter selection configures the surface with this same configuration when it creates the
+        // context. Any other surface is configured by its first draw, at the size it has by then.
+        let surface_config_provisional =
+            !surface_configured && precomputed_surface_config.is_some();
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             match precomputed_surface_config {
                 Some(precomputed) => precomputed,
@@ -790,13 +867,6 @@ impl WgpuRenderer {
                     &config,
                 )?,
             };
-        // Adapter selection configures the surface with this same configuration when it
-        // creates the context; single-GPU prewarm defers the first configure to the real compositor size.
-        if !surface_configured && !defer_initial_configure {
-            surface.configure(&context.device, &surface_config);
-            surface_configured = true;
-        }
-
         let surface_format = surface_config.format;
         let alpha_mode = surface_config.alpha_mode;
         let max_texture_size = context.device.limits().max_texture_dimension_2d;
@@ -808,6 +878,12 @@ impl WgpuRenderer {
             state: RendererState::Ready { surface, core },
             surface_config,
             surface_configured,
+            surface_config_provisional,
+            configure_refusals: ConfigureRefusals {
+                accepted_once: surface_configured,
+                in_a_row: 0,
+            },
+            select_gpu: false,
             atlas,
             transparent_alpha_mode,
             opaque_alpha_mode,
@@ -827,8 +903,8 @@ impl WgpuRenderer {
     }
 }
 
-/// Configures `surface` while checking validation and OOM scopes so a failed deferred
-/// configure never marks the surface configured or falls through into `get_current_texture()`.
+/// Configures `surface` while checking validation and OOM scopes so a failed configure never marks
+/// the surface configured or falls through into `get_current_texture()`.
 fn configure_surface_checked(
     surface: &wgpu::Surface<'_>,
     device: &wgpu::Device,
@@ -1014,6 +1090,7 @@ impl WgpuRendererCore {
         uses_texture_instance_data: bool,
         depth_prepass: bool,
         pipeline_cache: Option<&wgpu::PipelineCache>,
+        workers: usize,
         precompiled_shader: Option<&wgpu::ShaderModule>,
     ) -> WgpuPipelines {
         let owned_shader = if precompiled_shader.is_some() && !uses_texture_instance_data {
@@ -1166,7 +1243,7 @@ impl WgpuRendererCore {
                 )
             }));
         }
-        let mut pipelines = build_in_parallel(jobs).into_iter();
+        let mut pipelines = build_in_parallel(workers, jobs).into_iter();
         let mut next = || pipelines.next().expect("one pipeline per job");
         let quads = next();
         let shadows = next();
@@ -1191,7 +1268,10 @@ impl WgpuRendererCore {
 }
 
 impl WgpuRenderer {
-    /// Records the new drawable size and reconfigures the surface when one is present.
+    /// Records the new drawable size, which the next draw configures the surface to.
+    ///
+    /// A swapchain takes tens of milliseconds to build, so sizes and scales that arrive together
+    /// cost one rebuild, and none runs inside the event handler that reported them.
     /// The size is kept even without GPU resources so that recovery restores it.
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
         let width = size.width.0 as u32;
@@ -1216,22 +1296,75 @@ impl WgpuRenderer {
         self.surface_config.width = clamped_width.max(1);
         self.surface_config.height = clamped_height.max(1);
 
-        self.suboptimal.swapchain_replaced();
-        if let RendererState::Ready { surface, core } = &self.state {
-            if !self.surface_configured {
-                match configure_surface_checked(
-                    surface,
-                    &core.resources.device,
-                    &self.surface_config,
-                ) {
-                    Ok(()) => self.surface_configured = true,
-                    Err(error) => {
-                        log::error!("Initial surface configuration failed on resize: {error}");
-                        self.last_surface_error = Some(error);
+        self.surface_configured = false;
+    }
+
+    /// Configures the surface to `surface_config`, asking the driver what it supports only when it refuses a guess.
+    fn configure_swapchain(&mut self) -> Result<(), String> {
+        let RendererState::Ready { surface, core } = &mut self.state else {
+            return Err("the renderer has no surface".to_string());
+        };
+        #[allow(unused_mut)]
+        let mut result =
+            configure_surface_checked(surface, &core.resources.device, &self.surface_config);
+        #[cfg(not(target_family = "wasm"))]
+        if let Err(refused) = &result
+            && std::mem::take(&mut self.surface_config_provisional)
+            && let Some(context) = &self.context
+            && let Some(context) = context.borrow().as_ref()
+            && Arc::ptr_eq(&context.device, &core.resources.device)
+        {
+            log::info!("Surface refused the default configuration, querying it: {refused}");
+            let config = WgpuSurfaceConfig {
+                size: Size {
+                    width: DevicePixels(self.surface_config.width as i32),
+                    height: DevicePixels(self.surface_config.height as i32),
+                },
+                transparent: self.surface_config.alpha_mode == self.transparent_alpha_mode,
+                preferred_present_mode: Some(self.surface_config.present_mode),
+                desired_maximum_frame_latency: self.surface_config.desired_maximum_frame_latency,
+            };
+            match Self::surface_configuration(surface, &context.adapter, &context.device, &config) {
+                Ok((supported, transparent_alpha_mode, opaque_alpha_mode)) => {
+                    if supported.format != self.surface_config.format
+                        || supported.alpha_mode != self.surface_config.alpha_mode
+                    {
+                        core.rebuild_pipelines(supported.format, supported.alpha_mode);
                     }
+                    self.surface_config = supported;
+                    self.transparent_alpha_mode = transparent_alpha_mode;
+                    self.opaque_alpha_mode = opaque_alpha_mode;
+                    result = configure_surface_checked(
+                        surface,
+                        &core.resources.device,
+                        &self.surface_config,
+                    );
                 }
-            } else {
-                surface.configure(&core.resources.device, &self.surface_config);
+                Err(error) => result = Err(error.to_string()),
+            }
+        }
+        if result.is_ok() {
+            self.surface_configured = true;
+            self.configure_refusals.accepted();
+            self.suboptimal.swapchain_replaced();
+        }
+        result
+    }
+
+    /// Decides what follows a refused configuration, so a broken driver ends in another GPU or a crash
+    /// report and never in a process that shows nothing.
+    fn configure_refused(&mut self, error: &str) {
+        self.needs_redraw = true;
+        match self.configure_refusals.refused() {
+            AfterRefusal::Retry => {
+                log::error!("Surface configuration failed, retrying: {error}");
+            }
+            AfterRefusal::SelectGpu => {
+                log::error!("Surface configuration failed, selecting a GPU again: {error}");
+                self.select_gpu = true;
+            }
+            AfterRefusal::GiveUp => {
+                panic!("No GPU can configure the surface of this window. Last error: {error}")
             }
         }
     }
@@ -1259,13 +1392,7 @@ impl WgpuRenderer {
             return;
         };
         core.rebuild_pipelines(format, new_alpha_mode);
-
-        self.suboptimal.swapchain_replaced();
-        if self.surface_configured
-            && let RendererState::Ready { surface, core } = &self.state
-        {
-            surface.configure(&core.resources.device, &self.surface_config);
-        }
+        self.surface_configured = false;
     }
 
     #[allow(dead_code)]
@@ -1316,20 +1443,18 @@ impl WgpuRenderer {
         // Android background/rotation transitions).  Attempting to acquire
         // a texture from an unconfigured surface can block indefinitely on
         // some drivers (Adreno).
+        if !matches!(self.state, RendererState::Ready { .. }) {
+            return false;
+        }
+        if !self.surface_configured
+            && let Err(error) = self.configure_swapchain()
+        {
+            self.configure_refused(&error);
+            return false;
+        }
         let RendererState::Ready { surface, core } = &mut self.state else {
             return false;
         };
-
-        if !self.surface_configured {
-            match configure_surface_checked(surface, &core.resources.device, &self.surface_config) {
-                Ok(()) => self.surface_configured = true,
-                Err(error) => {
-                    log::error!("Initial surface configuration failed before draw: {error}");
-                    self.last_surface_error = Some(error);
-                    return false;
-                }
-            }
-        }
 
         if let Some(error) = self.last_surface_error.take().or_else(|| {
             self.device_errors
@@ -1400,11 +1525,8 @@ impl WgpuRenderer {
             || device_errors.device_lost(),
         );
         #[cfg(not(target_family = "wasm"))]
-        if presented && core.pipeline_cache_pending_save {
-            core.pipeline_cache_pending_save = false;
-            if let Some(cache) = &core.pipeline_cache {
-                cache.save_if_changed_async();
-            }
+        if presented && let Some(cache) = &core.pipeline_cache {
+            cache.save_if_grown_async();
         }
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
@@ -1452,6 +1574,46 @@ fn finish_frame<F: AcquiredFrame>(
     F::take_image(image);
     // A loss on another thread between wgpu's two stores reads as presented; a Wayland window then stalls until a commit.
     !device_lost()
+}
+
+/// Consecutive refusals to configure this window's surface.
+#[derive(Debug, Default)]
+struct ConfigureRefusals {
+    /// Whether the current GPU ever configured the surface, so a refusal may be about this moment only.
+    accepted_once: bool,
+    in_a_row: u32,
+}
+
+/// What a refused surface configuration leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterRefusal {
+    /// Configure again with the next frame.
+    Retry,
+    /// Choose a GPU and backend again, software renderers last.
+    SelectGpu,
+    /// Every GPU was offered the surface several times over.
+    GiveUp,
+}
+
+impl ConfigureRefusals {
+    const RETRIES_ON_A_WORKING_GPU: u32 = 2;
+    const LIMIT: u32 = 8;
+
+    fn accepted(&mut self) {
+        self.accepted_once = true;
+        self.in_a_row = 0;
+    }
+
+    fn refused(&mut self) -> AfterRefusal {
+        self.in_a_row += 1;
+        if self.in_a_row >= Self::LIMIT {
+            AfterRefusal::GiveUp
+        } else if self.accepted_once && self.in_a_row <= Self::RETRIES_ON_A_WORKING_GPU {
+            AfterRefusal::Retry
+        } else {
+            AfterRefusal::SelectGpu
+        }
+    }
 }
 
 /// What an acquire handed back, as far as the swapchain is concerned.
@@ -1573,13 +1735,31 @@ fn create_render_pipeline(
     })
 }
 
-/// Runs independent jobs on a few scoped threads and returns their results in job order.
-fn build_in_parallel<'a, T: Send>(jobs: Vec<Box<dyn FnOnce() -> T + Send + 'a>>) -> Vec<T> {
-    // The slowest shader bounds wall time; each extra thread keeps a malloc arena of driver memory.
-    const MAX_WORKERS: usize = 4;
+/// The slowest shader bounds wall time; each extra thread keeps a malloc arena of driver memory.
+const MAX_PIPELINE_WORKERS: usize = 4;
+
+/// How many threads build `variant`: one when the cache holds it, as reading compiled code back costs
+/// less than starting a thread.
+#[cfg(not(target_family = "wasm"))]
+fn pipeline_workers(cache: Option<&DiskPipelineCache>, variant: PipelineVariant) -> usize {
+    if cache.is_some_and(|cache| cache.holds(variant)) {
+        1
+    } else {
+        MAX_PIPELINE_WORKERS
+    }
+}
+
+/// Runs independent jobs on up to `max_workers` scoped threads and returns their results in job order.
+fn build_in_parallel<'a, T: Send>(
+    max_workers: usize,
+    jobs: Vec<Box<dyn FnOnce() -> T + Send + 'a>>,
+) -> Vec<T> {
+    if max_workers <= 1 {
+        return jobs.into_iter().map(|job| job()).collect();
+    }
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .min(MAX_WORKERS);
+        .min(max_workers);
     run_on_threads(workers, jobs)
 }
 
@@ -1662,9 +1842,16 @@ impl WgpuRendererCore {
                 let bind_group_layouts =
                     Self::create_bind_group_layouts(&device, uses_texture_instance_data);
                 #[cfg(not(target_family = "wasm"))]
-                let pipeline_cache = context.pipeline_cache();
+                let disk_cache = context.pipeline_cache_arc();
+                #[cfg(not(target_family = "wasm"))]
+                let variant = PipelineVariant::base(target_format, alpha_mode, depth_prepass);
+                #[cfg(not(target_family = "wasm"))]
+                let (pipeline_cache, workers) = (
+                    disk_cache.as_deref().map(DiskPipelineCache::raw),
+                    pipeline_workers(disk_cache.as_deref(), variant),
+                );
                 #[cfg(target_family = "wasm")]
-                let pipeline_cache = None;
+                let (pipeline_cache, workers) = (None, MAX_PIPELINE_WORKERS);
                 #[cfg(not(target_family = "wasm"))]
                 let precompiled_shader = context.storage_shader_module();
                 #[cfg(target_family = "wasm")]
@@ -1677,8 +1864,13 @@ impl WgpuRendererCore {
                     uses_texture_instance_data,
                     depth_prepass,
                     pipeline_cache,
+                    workers,
                     precompiled_shader,
                 );
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(cache) = &disk_cache {
+                    cache.record(variant);
+                }
                 (bind_group_layouts, pipelines)
             }
         };
@@ -1800,8 +1992,6 @@ impl WgpuRendererCore {
             #[cfg(not(target_family = "wasm"))]
             pipeline_cache: context.pipeline_cache_arc(),
             #[cfg(not(target_family = "wasm"))]
-            pipeline_cache_pending_save: true,
-            #[cfg(not(target_family = "wasm"))]
             storage_shader: context.storage_shader_arc(),
         }
     }
@@ -1824,12 +2014,14 @@ impl WgpuRendererCore {
             .filter(|_| surface_format == self.target_format);
         self.target_format = surface_format;
         #[cfg(not(target_family = "wasm"))]
-        let pipeline_cache = self
-            .pipeline_cache
-            .as_deref()
-            .map(crate::pipeline_cache::DiskPipelineCache::raw);
+        let variant = PipelineVariant::base(surface_format, alpha_mode, self.depth_prepass());
+        #[cfg(not(target_family = "wasm"))]
+        let (pipeline_cache, workers) = (
+            self.pipeline_cache.as_deref().map(DiskPipelineCache::raw),
+            pipeline_workers(self.pipeline_cache.as_deref(), variant),
+        );
         #[cfg(target_family = "wasm")]
-        let pipeline_cache = None;
+        let (pipeline_cache, workers) = (None, MAX_PIPELINE_WORKERS);
         #[cfg(not(target_family = "wasm"))]
         let precompiled_shader = self.storage_shader.as_deref();
         #[cfg(target_family = "wasm")]
@@ -1842,12 +2034,13 @@ impl WgpuRendererCore {
             self.uses_texture_instance_data,
             self.depth_prepass(),
             pipeline_cache,
+            workers,
             precompiled_shader,
         );
         self.resources.pipelines.subpixel_sprites = subpixel_sprites;
         #[cfg(not(target_family = "wasm"))]
         if let Some(cache) = &self.pipeline_cache {
-            cache.save_if_changed_async();
+            cache.record(variant);
         }
     }
 
@@ -1909,10 +2102,7 @@ impl WgpuRendererCore {
         };
         let layouts = &self.resources.bind_group_layouts;
         #[cfg(not(target_family = "wasm"))]
-        let pipeline_cache = self
-            .pipeline_cache
-            .as_deref()
-            .map(crate::pipeline_cache::DiskPipelineCache::raw);
+        let pipeline_cache = self.pipeline_cache.as_deref().map(DiskPipelineCache::raw);
         #[cfg(target_family = "wasm")]
         let pipeline_cache = None;
         let pipeline = create_render_pipeline(
@@ -1936,7 +2126,11 @@ impl WgpuRendererCore {
         self.resources.pipelines.subpixel_sprites = Some(pipeline);
         #[cfg(not(target_family = "wasm"))]
         if let Some(cache) = &self.pipeline_cache {
-            cache.save_if_changed_async();
+            cache.record(PipelineVariant {
+                target_format: self.target_format,
+                depth_prepass: self.depth_prepass(),
+                kind: PipelineKind::Subpixel,
+            });
         }
     }
 
@@ -2850,6 +3044,7 @@ impl WgpuRenderer {
         if let Some(mode) = config.preferred_present_mode {
             self.surface_config.present_mode = mode;
         }
+        self.surface_config.desired_maximum_frame_latency = config.desired_maximum_frame_latency;
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready {
@@ -2881,9 +3076,10 @@ impl WgpuRenderer {
         self.state = RendererState::Released;
     }
 
-    /// Returns true if the GPU device was lost and recovery is needed.
+    /// Returns true if this window needs [`Self::recover`]: the GPU device was lost, or it can not
+    /// configure the window's surface.
     pub fn device_lost(&self) -> bool {
-        self.device_errors.device_lost()
+        self.select_gpu || self.device_errors.device_lost()
     }
 
     /// Watches the GPU work submitted so far, which includes a frame [`Self::draw`] just presented.
@@ -2935,6 +3131,9 @@ impl WgpuRenderer {
     /// This method coordinates recovery across multiple windows:
     /// - The first window to call this will recreate the shared context
     /// - Subsequent windows will adopt the already-recovered context
+    ///
+    /// A window whose surface the current GPU refuses selects a GPU as the first window did, down to
+    /// software renderers. It panics once that has failed too often, as it could never show anything.
     #[cfg(not(target_family = "wasm"))]
     pub fn recover<W>(&mut self, window: &W) -> anyhow::Result<()>
     where
@@ -2943,10 +3142,11 @@ impl WgpuRenderer {
         let gpu_context = self.context.as_ref().expect("recover requires gpu_context");
 
         // Check if another window already recovered the context
-        let needs_new_context = gpu_context
-            .borrow()
-            .as_ref()
-            .is_none_or(|ctx| ctx.device_lost());
+        let needs_new_context = self.select_gpu
+            || gpu_context
+                .borrow()
+                .as_ref()
+                .is_none_or(|ctx| ctx.device_lost());
 
         let window_handle = window
             .window_handle()
@@ -2963,9 +3163,32 @@ impl WgpuRenderer {
             },
             transparent: self.surface_config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
             preferred_present_mode: Some(self.surface_config.present_mode),
+            desired_maximum_frame_latency: self.surface_config.desired_maximum_frame_latency,
         };
 
-        let surface = if needs_new_context {
+        let (surface, surface_configured) = if self.select_gpu {
+            self.state = RendererState::Released;
+            self.gpu_fence = None;
+            *gpu_context.borrow_mut() = None;
+            match Self::new_context_vulkan_first(
+                window,
+                raw_display_handle,
+                window_handle.as_raw(),
+                &config,
+                self.compositor_gpu,
+            ) {
+                Ok((new_context, surface, configured_now, _)) => {
+                    *gpu_context.borrow_mut() = Some(new_context);
+                    (surface, configured_now)
+                }
+                Err(error) => {
+                    if self.configure_refusals.refused() == AfterRefusal::GiveUp {
+                        panic!("No GPU can draw this window. Last error: {error:#}");
+                    }
+                    return Err(error);
+                }
+            }
+        } else if needs_new_context {
             log::warn!("GPU device lost, recreating context...");
 
             // Drop old resources to release Arc<Device>/Arc<Queue> and GPU resources
@@ -2988,11 +3211,12 @@ impl WgpuRenderer {
                 self.compositor_gpu,
             )?;
             *gpu_context.borrow_mut() = Some(new_context);
-            surface
+            (surface, true)
         } else {
             let ctx_ref = gpu_context.borrow();
             let instance = &ctx_ref.as_ref().unwrap().instance;
-            create_surface(instance, raw_display_handle, window_handle.as_raw())?
+            let surface = create_surface(instance, raw_display_handle, window_handle.as_raw())?;
+            (surface, false)
         };
 
         let gpu_context = Rc::clone(gpu_context);
@@ -3009,8 +3233,7 @@ impl WgpuRenderer {
             context,
             surface,
             config,
-            needs_new_context,
-            false,
+            surface_configured,
             None,
             self.compositor_gpu,
             self.atlas.clone(),
@@ -3687,10 +3910,24 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            build_in_parallel(jobs),
+            build_in_parallel(MAX_PIPELINE_WORKERS, jobs),
             (0..9).map(|index| index * 10).collect::<Vec<_>>()
         );
-        assert!(build_in_parallel::<usize>(Vec::new()).is_empty());
+        assert!(build_in_parallel::<usize>(MAX_PIPELINE_WORKERS, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_cached_pipeline_set_is_built_on_the_calling_thread() {
+        let jobs: Vec<Box<dyn FnOnce() -> std::thread::ThreadId + Send>> = (0..6)
+            .map(|_| {
+                Box::new(|| std::thread::current().id())
+                    as Box<dyn FnOnce() -> std::thread::ThreadId + Send>
+            })
+            .collect();
+        assert_eq!(
+            build_in_parallel(1, jobs),
+            vec![std::thread::current().id(); 6]
+        );
     }
 
     #[test]
@@ -4456,6 +4693,98 @@ mod frame_tests {
                 .iter()
                 .all(|&(acquired, _)| acquired == Acquired::Unusable)
         );
+    }
+
+    #[test]
+    fn a_surface_no_gpu_configures_is_offered_to_every_gpu_and_then_ends_the_process() {
+        let mut refusals = ConfigureRefusals::default();
+        let after: Vec<_> = (0..ConfigureRefusals::LIMIT)
+            .map(|_| refusals.refused())
+            .collect();
+        let (last, earlier) = after.split_last().unwrap();
+        assert!(
+            earlier
+                .iter()
+                .all(|after| *after == AfterRefusal::SelectGpu),
+            "a GPU that never configured the surface is replaced at once: {after:?}"
+        );
+        assert_eq!(*last, AfterRefusal::GiveUp);
+    }
+
+    /// wgpu's no-op backend creates any surface and device but refuses every surface configuration,
+    /// as a broken driver does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_first_configuration_ends_in_gpu_selection_and_never_in_a_blank_window()
+    -> anyhow::Result<()> {
+        let context = WgpuContext::new_noop()?;
+        // SAFETY: the no-op backend never looks at the handles.
+        let surface = unsafe {
+            context
+                .instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Xlib(
+                        raw_window_handle::XlibDisplayHandle::new(None, 0),
+                    )),
+                    raw_window_handle: raw_window_handle::RawWindowHandle::Xlib(
+                        raw_window_handle::XlibWindowHandle::new(1),
+                    ),
+                })?
+        };
+        let config = WgpuSurfaceConfig {
+            size: Size {
+                width: DevicePixels(64),
+                height: DevicePixels(32),
+            },
+            transparent: true,
+            preferred_present_mode: Some(wgpu::PresentMode::Fifo),
+            desired_maximum_frame_latency: 1,
+        };
+        let provisional = WgpuRenderer::provisional_surface_configuration(&context.device, &config);
+        let atlas = Arc::new(WgpuAtlas::from_context(&context));
+        let shared: GpuContext = Rc::new(RefCell::new(Some(context)));
+        let mut renderer = {
+            let context = shared.borrow();
+            WgpuRenderer::new_internal(
+                Some(Rc::clone(&shared)),
+                context.as_ref().unwrap(),
+                surface,
+                config,
+                false,
+                Some(provisional),
+                None,
+                atlas,
+            )?
+        };
+        assert!(!renderer.device_lost());
+
+        assert!(!renderer.draw(&Scene::default()));
+        assert!(!renderer.surface_configured);
+        assert!(
+            renderer.device_lost(),
+            "the platform is not told to recover, so the window stays blank"
+        );
+        assert!(renderer.needs_redraw(), "nothing asks for another attempt");
+
+        for _ in 2..ConfigureRefusals::LIMIT {
+            assert!(!renderer.draw(&Scene::default()));
+        }
+        let last = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            renderer.draw(&Scene::default())
+        }));
+        assert!(last.is_err(), "a surface refused forever never ends");
+        Ok(())
+    }
+
+    #[test]
+    fn a_gpu_that_configured_the_surface_before_is_retried_first() {
+        let mut refusals = ConfigureRefusals::default();
+        refusals.accepted();
+        assert_eq!(refusals.refused(), AfterRefusal::Retry);
+        assert_eq!(refusals.refused(), AfterRefusal::Retry);
+        assert_eq!(refusals.refused(), AfterRefusal::SelectGpu);
+        refusals.accepted();
+        assert_eq!(refusals.refused(), AfterRefusal::Retry);
     }
 
     /// Records what `finish_frame` does with the image; a present may lose the device.

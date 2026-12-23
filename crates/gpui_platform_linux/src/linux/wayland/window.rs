@@ -41,7 +41,7 @@ use crate::linux::wayland::{
 };
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
+    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, ExternalDragPayload,
     FrameRequestSource, FrameTerminal, GpuCompletion, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
     Point, PresentedFrames, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene,
@@ -170,7 +170,9 @@ pub struct WaylandWindowState {
     presentation: PresentationState,
     present_failures: PresentFailures,
     last_present_failure: Option<Instant>,
-    pending_frame_callback: Option<wl_callback::WlCallback>,
+    pending_frame_callback: Option<PendingFrameCallback>,
+    /// The opaque region last sent for `surface`.
+    opaque_region: Option<Bounds<i32>>,
     presented_frames: WindowFrameCounter,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: ResizeThrottle,
@@ -180,6 +182,13 @@ pub struct WaylandWindowState {
     client_inset: Option<Pixels>,
     client_corner_radii: Corners<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+}
+
+/// A requested frame callback that has not fired.
+struct PendingFrameCallback {
+    callback: wl_callback::WlCallback,
+    /// A commit carried it, so it fires for that commit and says nothing about a later present.
+    committed: bool,
 }
 
 #[derive(Default)]
@@ -670,10 +679,26 @@ impl WaylandWindowState {
         compositor_gpu: Option<CompositorGpuHint>,
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
+        output_scale: Option<i32>,
     ) -> anyhow::Result<Self> {
         let mut bounds = options.bounds;
         if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
             bounds.size = layer_shell_drawable_size(bounds.size);
+        }
+        let initial_scale = initial_scale(
+            output_scale,
+            globals.fractional_scale_manager.is_some(),
+            viewport.is_some(),
+        );
+        if initial_scale != 1.0 {
+            // The first configure may keep the size, which then sends neither of these again.
+            if let Some(viewport) = &viewport {
+                let size = bounds.size.map(|value| (f32::from(value) as i32).max(1));
+                viewport.set_destination(size.width, size.height);
+            }
+            if globals.fractional_scale_manager.is_none() {
+                surface.set_buffer_scale(initial_scale as i32);
+            }
         }
         // Start in the alpha mode the decorations and background applied right after opening produce, so neither rebuilds the pipelines.
         let initially_transparent = draws_transparent(
@@ -724,13 +749,13 @@ impl WaylandWindowState {
                     .cast::<c_void>(),
             };
             let config = WgpuSurfaceConfig {
-                size: Size {
-                    width: DevicePixels(f32::from(bounds.size.width) as i32),
-                    height: DevicePixels(f32::from(bounds.size.height) as i32),
-                },
+                size: bounds.to_device_pixels(initial_scale).size,
                 transparent: initially_transparent,
-                // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
-                preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
+                // Mailbox makes Mesa allocate one more window-sized image, for frames this window never
+                // draws: every draw waits for the frame callback of the present before it. That also keeps
+                // FIFO from blocking while the window is occluded, as Mesa waits on the same commit.
+                preferred_present_mode: Some(wgpu::PresentMode::Fifo),
+                desired_maximum_frame_latency: 1,
             };
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
@@ -759,7 +784,7 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             bounds,
-            scale: 1.0,
+            scale: initial_scale,
             input_handler: None,
             decorations: initial_decorations,
             background_appearance: options.window_background,
@@ -781,6 +806,7 @@ impl WaylandWindowState {
             present_failures: PresentFailures::default(),
             last_present_failure: None,
             pending_frame_callback: None,
+            opaque_region: None,
             presented_frames,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
@@ -793,7 +819,31 @@ impl WaylandWindowState {
     /// Commits without a present; feedback a failed present kept rides this commit as frame 0.
     fn commit_surface(&mut self) {
         self.surface.commit();
+        self.frame_callback_committed();
         self.presented_frames.surface_committed();
+    }
+
+    fn frame_callback_committed(&mut self) {
+        if let Some(pending) = &mut self.pending_frame_callback {
+            pending.committed = true;
+        }
+    }
+
+    /// Makes the next present carry a frame callback of its own.
+    ///
+    /// A callback some earlier commit carried can fire while the present is still queued. The draw it
+    /// starts would then block in a FIFO present for as long as the window stays occluded.
+    fn request_frame_callback(&mut self) {
+        if self
+            .pending_frame_callback
+            .as_ref()
+            .is_none_or(|pending| pending.committed)
+        {
+            self.pending_frame_callback = Some(PendingFrameCallback {
+                callback: self.surface.frame(&self.globals.qh, self.surface.id()),
+                committed: false,
+            });
+        }
     }
 
     pub fn is_transparent(&self) -> bool {
@@ -841,8 +891,9 @@ impl WaylandWindowState {
         }
     }
 
-    fn refresh_opaque_region(&self) {
+    fn refresh_opaque_region(&mut self) {
         opaque_region::refresh(
+            &mut self.opaque_region,
             &self.surface,
             &self.globals.compositor,
             &self.globals.qh,
@@ -876,6 +927,18 @@ fn settled_decorations(protocol: bool, requested: WindowDecorations) -> WindowDe
         requested
     } else {
         WindowDecorations::Client
+    }
+}
+
+/// The scale a window draws at until the compositor names one, so its first frame is not redrawn at another scale.
+///
+/// `output_scale` is what every connected output reports. That is a fractional scale rounded up, so
+/// the first frame of a fractionally scaled window is drawn larger and shrunk, never blurred.
+fn initial_scale(output_scale: Option<i32>, fractional: bool, viewport: bool) -> f32 {
+    match output_scale {
+        // Only a viewport can shrink the buffer when the fractional protocol fixes its scale at 1.
+        Some(scale) if scale > 1 && (viewport || !fractional) => scale as f32,
+        _ => 1.0,
     }
 }
 
@@ -1666,7 +1729,11 @@ mod deferred_frame_tests {
                 presentation: PresentationState::Unpresented,
                 present_failures: PresentFailures::default(),
                 last_present_failure: None,
-                pending_frame_callback: Some(wl_callback::WlCallback::inert(backend)),
+                pending_frame_callback: Some(PendingFrameCallback {
+                    callback: wl_callback::WlCallback::inert(backend),
+                    committed: true,
+                }),
+                opaque_region: None,
                 presented_frames: WindowFrameCounter::new(false),
                 in_progress_configure: None,
                 resize_throttle: ResizeThrottle::default(),
@@ -1723,6 +1790,70 @@ mod deferred_frame_tests {
         assert_eq!(draws.get(), 1);
         assert_eq!(window.scheduled_frame_at.get(), None);
         assert_eq!(window.frame_loop.get(), FrameLoop::Parked);
+    }
+
+    #[gpui::test]
+    fn a_present_never_waits_on_a_callback_an_earlier_commit_carried(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _source) = frame_test_window(cx);
+        let mut state = window.state.borrow_mut();
+        let committed = |state: &WaylandWindowState| {
+            state
+                .pending_frame_callback
+                .as_ref()
+                .map(|pending| pending.committed)
+        };
+
+        state.pending_frame_callback = None;
+        state.request_frame_callback();
+        assert_eq!(committed(&state), Some(false));
+        // A failed present commits nothing, so its callback still rides the next present.
+        state.request_frame_callback();
+        assert_eq!(committed(&state), Some(false));
+
+        // An input region commits the surface in between and takes the callback with it.
+        state.commit_surface();
+        assert_eq!(committed(&state), Some(true));
+        state.request_frame_callback();
+        assert_eq!(committed(&state), Some(false));
+    }
+
+    #[test]
+    fn a_window_starts_at_the_scale_its_outputs_agree_on() {
+        assert_eq!(initial_scale(Some(2), true, true), 2.0);
+        assert_eq!(initial_scale(Some(2), false, false), 2.0);
+        assert_eq!(initial_scale(Some(1), true, true), 1.0);
+        assert_eq!(initial_scale(None, true, true), 1.0);
+        assert_eq!(
+            initial_scale(Some(2), true, false),
+            1.0,
+            "nothing would shrink the buffer"
+        );
+    }
+
+    #[gpui::test]
+    fn a_repeated_decoration_configure_changes_nothing(cx: &mut gpui::TestAppContext) {
+        let (window, _source) = frame_test_window(cx);
+        let changes = Rc::new(Cell::new(0));
+        window.callbacks.borrow_mut().appearance_changed = Some(Box::new({
+            let changes = changes.clone();
+            move || changes.set(changes.get() + 1)
+        }));
+        let configure = |mode| {
+            window.handle_toplevel_decoration_event(
+                zxdg_toplevel_decoration_v1::Event::Configure {
+                    mode: WEnum::Value(mode),
+                },
+            );
+            changes.get()
+        };
+        assert_eq!(configure(zxdg_toplevel_decoration_v1::Mode::ClientSide), 0);
+        assert!(!window.state.borrow().redraw_requested);
+        assert_eq!(configure(zxdg_toplevel_decoration_v1::Mode::ServerSide), 1);
+        assert!(window.state.borrow().redraw_requested);
+        assert_eq!(configure(zxdg_toplevel_decoration_v1::Mode::ServerSide), 1);
+        assert_eq!(configure(zxdg_toplevel_decoration_v1::Mode::ClientSide), 2);
     }
 
     #[gpui::test]
@@ -2053,6 +2184,7 @@ impl WaylandWindow {
         parent: Option<WaylandWindowStatePtr>,
         popup_grab: Option<(u32, wl_seat::WlSeat)>,
         target_output: Option<wl_output::WlOutput>,
+        output_scale: Option<i32>,
     ) -> anyhow::Result<(Self, ObjectId)> {
         let surface = globals.compositor.create_surface(&globals.qh, ());
         let surface_state = WaylandSurfaceState::new(
@@ -2087,6 +2219,7 @@ impl WaylandWindow {
                 compositor_gpu,
                 params,
                 parent,
+                output_scale,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             gpu_completion: Rc::new(GpuCompletionCallback::default()),
@@ -2223,8 +2356,7 @@ impl WaylandWindowStatePtr {
             match present_retry(frame_loop, state.presentation, state.present_failures) {
                 PresentRetry::Callback => {
                     if state.pending_frame_callback.is_none() {
-                        let callback = state.surface.frame(&state.globals.qh, state.surface.id());
-                        state.pending_frame_callback = Some(callback);
+                        state.request_frame_callback();
                     }
                     state.commit_surface();
                     self.frame_loop.set(FrameLoop::AwaitingCallback);
@@ -2299,7 +2431,24 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    pub fn frame_callback_fired(&self, signal_at: Option<Instant>) {
+    /// Handles `callback` firing, unless a later present already asked for a callback of its own.
+    pub fn frame_callback_done(
+        &self,
+        callback: &wl_callback::WlCallback,
+        signal_at: Option<Instant>,
+    ) {
+        let superseded = self
+            .state
+            .borrow()
+            .pending_frame_callback
+            .as_ref()
+            .is_some_and(|pending| pending.callback != *callback);
+        if !superseded {
+            self.frame_callback_fired(signal_at);
+        }
+    }
+
+    fn frame_callback_fired(&self, signal_at: Option<Instant>) {
         // A surface commit can carry this callback while a retry timer owns the wakeup.
         self.state.borrow_mut().pending_frame_callback = None;
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
@@ -2546,23 +2695,12 @@ impl WaylandWindowStatePtr {
 
     pub fn handle_toplevel_decoration_event(&self, event: zxdg_toplevel_decoration_v1::Event) {
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
-            match mode {
+            let decorations = match mode {
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => {
-                    self.state.borrow_mut().decorations = WindowDecorations::Server;
-                    let callback = self.callbacks.borrow_mut().appearance_changed.take();
-                    if let Some(mut fun) = callback {
-                        fun();
-                        self.callbacks.borrow_mut().appearance_changed = Some(fun);
-                    }
+                    WindowDecorations::Server
                 }
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => {
-                    self.state.borrow_mut().decorations = WindowDecorations::Client;
-                    // Update background to be transparent
-                    let callback = self.callbacks.borrow_mut().appearance_changed.take();
-                    if let Some(mut fun) = callback {
-                        fun();
-                        self.callbacks.borrow_mut().appearance_changed = Some(fun);
-                    }
+                    WindowDecorations::Client
                 }
                 WEnum::Value(_) => {
                     log::warn!("Unknown decoration mode");
@@ -2572,6 +2710,16 @@ impl WaylandWindowStatePtr {
                     log::warn!("Unknown decoration mode: {}", v);
                     return;
                 }
+            };
+            // The compositor confirms the mode the window asked for, which it was opened with.
+            if self.state.borrow().decorations == decorations {
+                return;
+            }
+            self.state.borrow_mut().decorations = decorations;
+            let callback = self.callbacks.borrow_mut().appearance_changed.take();
+            if let Some(mut fun) = callback {
+                fun();
+                self.callbacks.borrow_mut().appearance_changed = Some(fun);
             }
             update_window(self.state.borrow_mut());
             self.request_redraw();
@@ -2884,6 +3032,7 @@ impl WaylandWindowStatePtr {
                 scale,
                 |surface_size| {
                     opaque_region::refresh(
+                        &mut state.opaque_region,
                         &state.surface,
                         &state.globals.compositor,
                         &state.globals.qh,
@@ -3325,6 +3474,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_app_id(&mut self, app_id: &str) {
         let mut state = self.borrow_mut();
+        // GPUI repeats the ID the window was opened with, which the first commit already carried.
+        if state.app_id.as_deref() == Some(app_id) {
+            return;
+        }
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_app_id(app_id.to_owned());
         }
@@ -3507,10 +3660,10 @@ impl PlatformWindow for WaylandWindow {
 
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
-        if state.pending_frame_callback.is_none() {
-            let callback = state.surface.frame(&state.globals.qh, state.surface.id());
-            state.pending_frame_callback = Some(callback);
-        }
+        state.request_frame_callback();
+        let Some(renderer) = &mut state.renderer else {
+            return None;
+        };
         // The present's commit carries this feedback; it counts only if the present succeeds.
         let frame_feedback = state.globals.presentation.as_ref().map(|presentation| {
             state.presented_frames.feedback_for_present(|| {
@@ -3539,8 +3692,10 @@ impl PlatformWindow for WaylandWindow {
                 Arc::new(move || ping.ping()),
             );
         }
+        let needs_redraw = renderer.needs_redraw();
         let mut recovered = None;
         if presented {
+            state.frame_callback_committed();
             state.presentation = PresentationState::Presented;
             if state.present_failures.presented() {
                 recovered = Some((state.client.clone(), state.surface.id()));
@@ -3554,7 +3709,7 @@ impl PlatformWindow for WaylandWindow {
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
         }
 
-        if renderer.needs_redraw() {
+        if needs_redraw {
             state.redraw_requested = true;
         }
         drop(guard);

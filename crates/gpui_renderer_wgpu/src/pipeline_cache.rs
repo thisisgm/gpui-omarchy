@@ -5,11 +5,13 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
-const ENVELOPE_MAGIC: &[u8; 8] = b"GPUIPC01";
-const ENVELOPE_HEADER_BYTES: usize = 16;
+const ENVELOPE_MAGIC: &[u8; 8] = b"GPUIPC02";
+/// Magic, then a checksum of everything after it, then the pipeline variants the payload holds.
+const ENVELOPE_HEADER_BYTES: usize = 20;
+const ENVELOPE_VARIANTS_AT: usize = 16;
 const MAX_ENVELOPE_BYTES: u64 = MAX_CACHE_BYTES + ENVELOPE_HEADER_BYTES as u64;
 const CACHE_SUBDIR: &str = "gpui-wgpu";
 
@@ -18,8 +20,91 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct DiskPipelineCache {
     cache: wgpu::PipelineCache,
     path: Option<PathBuf>,
-    loaded_hash: Mutex<Option<u64>>,
+    /// Checksum of the envelope on disk, as last loaded or saved.
+    saved_checksum: Mutex<Option<u64>>,
+    variants: BuiltVariants,
     saving: AtomicBool,
+}
+
+/// Which pipeline variants the driver cache holds, and whether the file on disk lacks one of them.
+#[derive(Debug, Default)]
+struct BuiltVariants {
+    held: AtomicU32,
+    unsaved: AtomicBool,
+}
+
+impl BuiltVariants {
+    fn loaded(held: u32) -> Self {
+        Self {
+            held: AtomicU32::new(held),
+            unsaved: AtomicBool::new(false),
+        }
+    }
+
+    fn holds(&self, variant: PipelineVariant) -> bool {
+        variant
+            .bit()
+            .is_some_and(|bit| self.held.load(Ordering::Acquire) & bit != 0)
+    }
+
+    fn record(&self, variant: PipelineVariant) {
+        if !self.holds(variant) {
+            self.held
+                .fetch_or(variant.bit().unwrap_or(0), Ordering::AcqRel);
+            self.unsaved.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// A group of pipelines that is always compiled together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PipelineVariant {
+    pub(crate) target_format: wgpu::TextureFormat,
+    pub(crate) depth_prepass: bool,
+    pub(crate) kind: PipelineKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipelineKind {
+    /// The pipelines every renderer builds, which blend by alpha mode.
+    Base { premultiplied_alpha: bool },
+    /// Subpixel text, which is built when a scene first draws it.
+    Subpixel,
+}
+
+impl PipelineVariant {
+    pub(crate) fn base(
+        target_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+        depth_prepass: bool,
+    ) -> Self {
+        Self {
+            target_format,
+            depth_prepass,
+            kind: PipelineKind::Base {
+                premultiplied_alpha: alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+            },
+        }
+    }
+
+    /// The envelope bit of this variant; `None` for a rare format, whose pipelines always count as new.
+    fn bit(self) -> Option<u32> {
+        let format = match self.target_format {
+            wgpu::TextureFormat::Bgra8Unorm => 0,
+            wgpu::TextureFormat::Rgba8Unorm => 1,
+            _ => return None,
+        };
+        let kind = match self.kind {
+            PipelineKind::Base {
+                premultiplied_alpha: false,
+            } => 0,
+            PipelineKind::Base {
+                premultiplied_alpha: true,
+            } => 1,
+            PipelineKind::Subpixel => 2,
+        };
+        Some(1 << (kind * 4 + format * 2 + u32::from(self.depth_prepass)))
+    }
 }
 
 impl DiskPipelineCache {
@@ -31,11 +116,21 @@ impl DiskPipelineCache {
         if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
             return None;
         }
-        let path = cache_path(adapter_info, shader_source);
+        Some(Self::load_from(
+            device,
+            cache_path(adapter_info, shader_source),
+        ))
+    }
+
+    fn load_from(device: &wgpu::Device, path: Option<PathBuf>) -> Arc<Self> {
         let decoded = path.as_deref().and_then(|p| match read_bounded_regular(p) {
             ReadOutcome::Missing => None,
             ReadOutcome::Bytes(raw) => match decode_envelope(&raw) {
-                Some(payload) => Some(payload.to_vec()),
+                Some(envelope) => Some((
+                    envelope.checksum,
+                    envelope.variants,
+                    envelope.payload.to_vec(),
+                )),
                 None => {
                     // Remove corrupt, truncated, or unversioned files so the next save repairs them.
                     let _ = fs::remove_file(p);
@@ -48,7 +143,7 @@ impl DiskPipelineCache {
             }
         });
 
-        let (cache, loaded_hash) = if let Some(payload) = decoded.as_deref() {
+        let (cache, saved_checksum, held) = if let Some((checksum, held, payload)) = decoded {
             let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             // SAFETY: `payload` was read from a private regular file owned by the current user
@@ -58,8 +153,9 @@ impl DiskPipelineCache {
             let candidate = unsafe {
                 device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
                     label: Some("gpui_pipeline_cache"),
-                    data: Some(payload),
-                    fallback: true,
+                    data: Some(&payload),
+                    // A blob from another driver build is refused here instead of silently emptied.
+                    fallback: false,
                 })
             };
             let oom_err = gpui::block_on(oom_scope.pop());
@@ -69,36 +165,53 @@ impl DiskPipelineCache {
                 if let Some(p) = path.as_deref() {
                     let _ = fs::remove_file(p);
                 }
-                let empty = create_empty_cache(device);
-                (empty, None)
+                (create_empty_cache(device), None, 0)
             } else {
-                (candidate, Some(fnv1a64(payload)))
+                (candidate, Some(checksum), held)
             }
         } else {
-            (create_empty_cache(device), None)
+            (create_empty_cache(device), None, 0)
         };
 
-        Some(Arc::new(Self {
+        Arc::new(Self {
             cache,
             path,
-            loaded_hash: Mutex::new(loaded_hash),
+            saved_checksum: Mutex::new(saved_checksum),
+            variants: BuiltVariants::loaded(held),
             saving: AtomicBool::new(false),
-        }))
+        })
     }
 
     pub(crate) fn raw(&self) -> &wgpu::PipelineCache {
         &self.cache
     }
 
-    /// Persists updated cache bytes off-thread via atomic temp-file + rename whenever
-    /// the driver's cache blob differs from what was last loaded or saved.
-    pub(crate) fn save_if_changed_async(self: &Arc<Self>) {
+    /// Whether building `variant` only reads back pipelines the driver has compiled already.
+    pub(crate) fn holds(&self, variant: PipelineVariant) -> bool {
+        self.variants.holds(variant)
+    }
+
+    /// Notes that `variant` was built through this cache, so a new one is saved after the next present.
+    pub(crate) fn record(&self, variant: PipelineVariant) {
+        self.variants.record(variant);
+    }
+
+    /// Persists the cache off-thread via atomic temp-file + rename when a pipeline was compiled that the file
+    /// lacks. Reading the blob back takes milliseconds of driver time, so a launch that hit the cache never does.
+    pub(crate) fn save_if_grown_async(self: &Arc<Self>) {
+        if !self.variants.unsaved.load(Ordering::Acquire) {
+            return;
+        }
         let Some(path) = self.path.clone() else {
+            self.variants.unsaved.store(false, Ordering::Release);
             return;
         };
         if self.saving.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Cleared before the blob is read, so a pipeline built during the save asks for another one.
+        self.variants.unsaved.store(false, Ordering::Release);
+        let held = self.variants.held.load(Ordering::Acquire);
         let this = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("gpu-pipeline-cache-save".into())
@@ -117,13 +230,13 @@ impl DiskPipelineCache {
                 if data.is_empty() || data.len() as u64 > MAX_CACHE_BYTES {
                     return;
                 }
-                let hash = fnv1a64(&data);
-                if *this.loaded_hash.lock() == Some(hash) {
+                let (checksum, envelope) = encode_envelope(held, &data);
+                if *this.saved_checksum.lock() == Some(checksum) {
                     return;
                 }
-                let envelope = encode_envelope(&data);
                 if write_atomic(&path, &envelope).is_ok() {
-                    *this.loaded_hash.lock() = Some(hash);
+                    *this.saved_checksum.lock() = Some(checksum);
+                    remove_stale_siblings(&path);
                 }
             });
         if spawned.is_err() {
@@ -189,34 +302,90 @@ fn cache_path(info: &wgpu::AdapterInfo, shader_source: &str) -> Option<PathBuf> 
     key_bytes.push(0);
     key_bytes.extend_from_slice(shader_source.as_bytes());
     let digest = fnv1a64(&key_bytes);
-    Some(dir.join(format!(
-        "pipeline-v1-{:04x}-{:04x}-{digest:016x}.bin",
-        info.vendor, info.device
-    )))
+    Some(dir.join(cache_file_name(info.vendor, info.device, digest)))
 }
 
-fn encode_envelope(payload: &[u8]) -> Vec<u8> {
-    let checksum = fnv1a64(payload);
+fn cache_file_name(vendor: u32, device: u32, digest: u64) -> String {
+    format!("pipeline-v1-{vendor:04x}-{device:04x}-{digest:016x}.bin")
+}
+
+/// Removes caches an older driver or shader set left for the same GPU; other GPUs and temp files stay.
+fn remove_stale_siblings(current: &Path) {
+    let (Some(dir), Some(name)) = (
+        current.parent(),
+        current.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return;
+    };
+    let Some((device_prefix, _)) = split_cache_file_name(name) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let sibling = entry.file_name();
+        let is_stale = sibling.to_str().is_some_and(|sibling| {
+            sibling != name
+                && split_cache_file_name(sibling).is_some_and(|(prefix, _)| prefix == device_prefix)
+        });
+        // The entry's own type, so a symlink or a directory is never followed or removed.
+        if is_stale && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Splits `pipeline-v1-8086-7d55-0123456789abcdef.bin` into `pipeline-v1-8086-7d55` and its digest.
+fn split_cache_file_name(name: &str) -> Option<(&str, &str)> {
+    let (prefix, digest) = name.strip_suffix(".bin")?.rsplit_once('-')?;
+    (prefix.starts_with("pipeline-v1-")
+        && digest.len() == 16
+        && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some((prefix, digest))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Envelope<'a> {
+    checksum: u64,
+    variants: u32,
+    payload: &'a [u8],
+}
+
+/// Returns the envelope's checksum along with its bytes.
+fn encode_envelope(variants: u32, payload: &[u8]) -> (u64, Vec<u8>) {
     let mut out = Vec::with_capacity(ENVELOPE_HEADER_BYTES + payload.len());
     out.extend_from_slice(ENVELOPE_MAGIC);
-    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&variants.to_le_bytes());
     out.extend_from_slice(payload);
-    out
+    let checksum = fnv1a64(&out[ENVELOPE_VARIANTS_AT..]);
+    out[ENVELOPE_MAGIC.len()..ENVELOPE_VARIANTS_AT].copy_from_slice(&checksum.to_le_bytes());
+    (checksum, out)
 }
 
-fn decode_envelope(raw: &[u8]) -> Option<&[u8]> {
+fn decode_envelope(raw: &[u8]) -> Option<Envelope<'_>> {
     if raw.len() <= ENVELOPE_HEADER_BYTES {
         return None;
     }
     if &raw[..ENVELOPE_MAGIC.len()] != ENVELOPE_MAGIC {
         return None;
     }
-    let expected = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+    let checksum = u64::from_le_bytes(raw[8..ENVELOPE_VARIANTS_AT].try_into().ok()?);
+    let variants = u32::from_le_bytes(
+        raw[ENVELOPE_VARIANTS_AT..ENVELOPE_HEADER_BYTES]
+            .try_into()
+            .ok()?,
+    );
     let payload = &raw[ENVELOPE_HEADER_BYTES..];
     if payload.len() as u64 > MAX_CACHE_BYTES {
         return None;
     }
-    (fnv1a64(payload) == expected).then_some(payload)
+    (fnv1a64(&raw[ENVELOPE_VARIANTS_AT..]) == checksum).then_some(Envelope {
+        checksum,
+        variants,
+        payload,
+    })
 }
 
 fn read_bounded_regular(path: &Path) -> ReadOutcome {
@@ -308,8 +477,20 @@ mod tests {
     #[test]
     fn envelope_round_trip_and_corruption_rejection() {
         let payload = b"compiled-pipeline-blob-v1";
-        let mut encoded = encode_envelope(payload);
-        assert_eq!(decode_envelope(&encoded), Some(payload.as_slice()));
+        let (checksum, mut encoded) = encode_envelope(0b101, payload);
+        assert_eq!(
+            decode_envelope(&encoded),
+            Some(Envelope {
+                checksum,
+                variants: 0b101,
+                payload,
+            })
+        );
+
+        // Flip a variant bit -> rejected, or the file would claim pipelines it does not hold.
+        let mut bad_variants = encoded.clone();
+        bad_variants[ENVELOPE_VARIANTS_AT] ^= 0x02;
+        assert_eq!(decode_envelope(&bad_variants), None);
 
         // Flip a payload byte -> rejected.
         let mut bad_payload = encoded.clone();
@@ -321,8 +502,159 @@ mod tests {
         assert_eq!(decode_envelope(&encoded), None);
 
         // Truncated or empty payload -> rejected.
-        assert_eq!(decode_envelope(b"GPUIPC01"), None);
-        assert_eq!(decode_envelope(&encode_envelope(b"")), None);
+        assert_eq!(decode_envelope(b"GPUIPC02"), None);
+        assert_eq!(decode_envelope(&encode_envelope(1, b"").1), None);
+    }
+
+    #[test]
+    fn only_a_variant_the_loaded_blob_lacks_asks_for_a_save() {
+        let base = PipelineVariant::base(
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+            false,
+        );
+        let subpixel = PipelineVariant {
+            kind: PipelineKind::Subpixel,
+            ..base
+        };
+        let unsaved = |variants: &BuiltVariants| variants.unsaved.load(Ordering::Acquire);
+
+        let hit = BuiltVariants::loaded(base.bit().unwrap() | subpixel.bit().unwrap());
+        hit.record(base);
+        hit.record(subpixel);
+        assert!(!unsaved(&hit), "a complete blob is never read back");
+
+        let partial = BuiltVariants::loaded(base.bit().unwrap());
+        partial.record(base);
+        assert!(!unsaved(&partial));
+        partial.record(subpixel);
+        assert!(unsaved(&partial), "a lazily compiled pipeline is saved");
+        assert!(partial.holds(subpixel));
+
+        let rare = PipelineVariant {
+            target_format: wgpu::TextureFormat::Rgba16Float,
+            ..base
+        };
+        assert!(!BuiltVariants::loaded(u32::MAX).holds(rare));
+    }
+
+    /// The driver has to accept the blob it wrote itself, or every launch would compile from scratch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_launch_hits_the_cache_the_first_one_saved() -> anyhow::Result<()> {
+        use crate::wgpu_renderer::{PrewarmedPipelines, create_storage_shader_module};
+
+        let (context, _) = crate::WgpuContext::new_headless()?;
+        let device = &context.device;
+        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-pipeline-hit-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir)?;
+        let path = dir.join(cache_file_name(1, 2, 3));
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+        let base = PipelineVariant::base(format, alpha_mode, false);
+        let shader = create_storage_shader_module(device);
+        let launch = || {
+            let cache = DiskPipelineCache::load_from(device, Some(path.clone()));
+            let hit = cache.holds(base);
+            PrewarmedPipelines::build(device, &shader, Some(&cache), format, alpha_mode);
+            let saves = cache.variants.unsaved.load(Ordering::Acquire);
+            cache.save_if_grown_async();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while cache.saving.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            (hit, saves)
+        };
+
+        let first = launch();
+        let written = path.exists();
+        let second = launch();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+        assert_eq!(first, (false, true));
+        assert!(written, "the first launch saved nothing");
+        assert_eq!(second, (true, false));
+        Ok(())
+    }
+
+    #[test]
+    fn every_pipeline_variant_has_its_own_bit() {
+        let mut seen = 0_u32;
+        for target_format in [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ] {
+            for depth_prepass in [false, true] {
+                for kind in [
+                    PipelineKind::Base {
+                        premultiplied_alpha: false,
+                    },
+                    PipelineKind::Base {
+                        premultiplied_alpha: true,
+                    },
+                    PipelineKind::Subpixel,
+                ] {
+                    let variant = PipelineVariant {
+                        target_format,
+                        depth_prepass,
+                        kind,
+                    };
+                    let bit = variant.bit().unwrap();
+                    assert_eq!(seen & bit, 0, "{variant:?} shares a bit");
+                    seen |= bit;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_saved_cache_removes_only_older_caches_of_the_same_gpu() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-pipeline-stale-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let current = cache_file_name(0x8086, 0x7d55, 3);
+        let stale = [
+            cache_file_name(0x8086, 0x7d55, 1),
+            cache_file_name(0x8086, 0x7d55, 2),
+        ];
+        let kept = [
+            current.clone(),
+            cache_file_name(0x8086, 0x7d56, 1),
+            cache_file_name(0x1002, 0x7d55, 1),
+            format!("{}.tmp.1.1", stale[0]),
+            "pipeline-v1-8086-7d55-notes.bin".to_owned(),
+            "pipeline-v1-8086-7d55.bin".to_owned(),
+        ];
+        for name in stale.iter().chain(&kept) {
+            fs::write(dir.join(name), b"cache").unwrap();
+        }
+        let directory = cache_file_name(0x8086, 0x7d55, 4);
+        fs::create_dir(dir.join(&directory)).unwrap();
+
+        remove_stale_siblings(&dir.join(&current));
+
+        for name in &stale {
+            assert!(!dir.join(name).exists(), "{name} is stale");
+        }
+        for name in kept.iter().chain([&directory]) {
+            assert!(dir.join(name).exists(), "{name} is not a stale sibling");
+        }
+
+        for name in &kept {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_dir(dir.join(&directory));
+        let _ = fs::remove_dir(&dir);
     }
 
     #[test]
@@ -351,11 +683,14 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("cache.bin");
-        let payload = encode_envelope(b"hello-pipelines");
+        let (_, payload) = encode_envelope(1, b"hello-pipelines");
         write_atomic(&target, &payload).unwrap();
         match read_bounded_regular(&target) {
             ReadOutcome::Bytes(raw) => {
-                assert_eq!(decode_envelope(&raw), Some(&b"hello-pipelines"[..]))
+                assert_eq!(
+                    decode_envelope(&raw).map(|envelope| envelope.payload),
+                    Some(&b"hello-pipelines"[..])
+                )
             }
             _ => panic!("expected regular cache bytes"),
         }

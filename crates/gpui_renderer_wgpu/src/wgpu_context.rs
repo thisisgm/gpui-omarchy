@@ -220,6 +220,40 @@ impl WgpuContext {
         ))
     }
 
+    /// A context on wgpu's no-op backend, whose surfaces refuse every configuration.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn new_noop() -> anyhow::Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions {
+                    enable: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        });
+        let adapter = gpui::block_on(instance.enumerate_adapters(wgpu::Backends::NOOP))
+            .into_iter()
+            .next()
+            .context("the no-op backend has no adapter")?;
+        let (device, queue) = gpui::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            ..Default::default()
+        }))?;
+        Ok(Self::from_native_adapter_and_device(
+            instance,
+            adapter,
+            device,
+            queue,
+            false,
+            TextureFormat::Bgra8Unorm,
+        ))
+    }
+
     #[cfg(all(
         not(target_family = "wasm"),
         any(test, feature = "bench-support", feature = "test-support")
@@ -367,11 +401,6 @@ impl WgpuContext {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
-        self.pipeline_cache.as_deref().map(DiskPipelineCache::raw)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn pipeline_cache_arc(&self) -> Option<Arc<DiskPipelineCache>> {
         self.pipeline_cache.clone()
     }
@@ -440,27 +469,17 @@ impl WgpuContext {
         // compositor reported a matching PCI vendor/device hint. When the hint is absent (e.g. a
         // hybrid laptop with one Vulkan driver or a compositor without dmabuf v4), configure now
         // inside error scopes so surface failures still fall back to other adapters or GL.
+        // A deferred surface is not even queried: its first configure asks the driver anyway.
         let (surface_cfg, configured_now) = if should_defer_initial_configure(
             ready.single_hardware_gpu,
             compositor_gpu,
             info.vendor,
             info.device,
         ) {
-            match WgpuRenderer::surface_configuration(
-                surface,
-                &ready.adapter,
-                &ready.device,
-                config,
-            ) {
-                Ok(cfg) => (cfg, false),
-                Err(error) => {
-                    log::info!(
-                        "Prewarmed Vulkan device {} failed surface query: {error}; retrying full selection",
-                        info.name
-                    );
-                    return Err(prewarmed.instance);
-                }
-            }
+            (
+                WgpuRenderer::provisional_surface_configuration(&ready.device, config),
+                false,
+            )
         } else {
             match gpui::block_on(Self::configure_existing_device_with_surface(
                 &ready.adapter,
@@ -707,12 +726,21 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
-        Self::instance_with_backends(display, wgpu::Backends::VULKAN | wgpu::Backends::GL)
+        let backends = if opengl_forced() {
+            wgpu::Backends::GL
+        } else {
+            wgpu::Backends::VULKAN | wgpu::Backends::GL
+        };
+        Self::instance_with_backends(display, backends)
     }
 
     /// The first renderer that needs a Vulkan instance takes this one, waiting for it; later calls do nothing.
+    /// Does nothing when `FLEA_GPUI_BACKEND` asks for OpenGL, so no Vulkan driver is ever loaded.
     #[cfg(not(target_family = "wasm"))]
     pub fn prewarm_vulkan_instance() {
+        if opengl_forced() {
+            return;
+        }
         let mut slot = PREWARMED_VULKAN_INSTANCE.lock();
         if slot.is_none() {
             *slot = std::thread::Builder::new()
@@ -768,7 +796,7 @@ impl WgpuContext {
                     crate::wgpu_renderer::PrewarmedPipelines::build(
                         &device,
                         shader,
-                        pipeline_cache.as_deref().map(DiskPipelineCache::raw),
+                        pipeline_cache.as_deref(),
                         wgpu::TextureFormat::Bgra8Unorm,
                         wgpu::CompositeAlphaMode::PreMultiplied,
                     )
@@ -1108,6 +1136,39 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     u32::from_str_radix(id, 16).context("parsing PCI ID as hex")
 }
 
+/// Whether `FLEA_GPUI_BACKEND` asks for OpenGL, the way out for a machine whose Vulkan driver misbehaves.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn opengl_forced() -> bool {
+    std::env::var("FLEA_GPUI_BACKEND").is_ok_and(|value| names_opengl(&value))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn names_opengl(backend: &str) -> bool {
+    let backend = backend.trim();
+    backend.eq_ignore_ascii_case("opengl") || backend.eq_ignore_ascii_case("gl")
+}
+
+/// The backends to try for a window in order, and whether a software renderer is refused there.
+///
+/// Every hardware GPU is tried before any software renderer: a machine whose only Vulkan driver is
+/// llvmpipe still has a hardware OpenGL driver more often than not.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn backend_attempts(opengl_forced: bool) -> &'static [(wgpu::Backends, bool)] {
+    const ATTEMPTS: &[(wgpu::Backends, bool)] = &[
+        (wgpu::Backends::VULKAN, true),
+        (wgpu::Backends::GL, true),
+        (wgpu::Backends::VULKAN, false),
+        (wgpu::Backends::GL, false),
+    ];
+    const OPENGL_ATTEMPTS: &[(wgpu::Backends, bool)] =
+        &[(wgpu::Backends::GL, true), (wgpu::Backends::GL, false)];
+    if opengl_forced {
+        OPENGL_ATTEMPTS
+    } else {
+        ATTEMPTS
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn should_defer_initial_configure(
     single_hardware_gpu: bool,
@@ -1124,9 +1185,39 @@ fn should_defer_initial_configure(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(target_family = "wasm"))]
-    use super::should_defer_initial_configure;
     use super::{CompositorGpuHint, DeviceErrorState, parse_pci_id};
+    #[cfg(not(target_family = "wasm"))]
+    use super::{backend_attempts, names_opengl, should_defer_initial_configure};
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn backend_override_accepts_both_opengl_names_in_any_case() {
+        for name in ["opengl", "gl", "OpenGL", "GL", " gl "] {
+            assert!(names_opengl(name), "{name:?}");
+        }
+        for name in ["", "vulkan", "gles", "opengl4", "auto"] {
+            assert!(!names_opengl(name), "{name:?}");
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn every_hardware_backend_is_tried_before_a_software_renderer() {
+        use wgpu::Backends;
+        assert_eq!(
+            backend_attempts(false),
+            [
+                (Backends::VULKAN, true),
+                (Backends::GL, true),
+                (Backends::VULKAN, false),
+                (Backends::GL, false),
+            ]
+        );
+        assert_eq!(
+            backend_attempts(true),
+            [(Backends::GL, true), (Backends::GL, false)]
+        );
+    }
 
     #[cfg(not(target_family = "wasm"))]
     #[test]

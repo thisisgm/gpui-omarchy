@@ -261,3 +261,18 @@ port. Apart from the parked blur items (`Styled::backdrop_blur`,
 the fork added is present with the same signature. Upstream 0.3.0 signature
 changes the fork did not make, such as `Keystroke::parse(&'static str)`, the
 async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has them.
+
+## After the 0.3.0 port
+
+- Wayland first frame and swapchain rebuilds. A Wayland window presents with FIFO and one
+  frame of latency, configures its surface once per frame from the draw instead of from
+  configure and scale events, opens at the scale its outputs agree on, and does not query
+  surface capabilities before the first configure unless the driver refuses it. A refused
+  configuration selects a GPU again, software renderers last, and panics after eight
+  refusals in a row. FIFO saves one swapchain image where Mesa and the compositor both
+  support `wp_fifo_v1`; other setups keep Mesa's minimum of four. No timing was measured
+  for this entry.
+- Pipeline cache. The file records which pipelines it holds, so a launch that finds them
+  all builds on one thread and never reads the driver's cache back. A saved cache removes
+  older files of the same GPU. The Wayland compose table is compiled at the first key press.
+- `FLEA_GPUI_BACKEND=opengl` renders with OpenGL and never loads Vulkan.
