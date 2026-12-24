@@ -307,3 +307,13 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - The clipboard offer is still read as soon as a selection arrives. A paste returns that
   prefetched content without waiting, and an offer can stop being readable once the window
   loses focus.
+- Wayland multi-seat binding. `WaylandConnection::attach` binds the first supported
+  `wl_seat` global (version 5 or newer) and ignores additional seats instead of rebinding
+  to the last global in the registry, and `wl_registry::Event::Global` keeps the bound
+  seat instead of releasing its pointer, keyboard and touch objects when another seat
+  appears (such as Hyprland plugins or transient seats). `wl_registry::Event::GlobalRemove`
+  tears down the active seat's input, clipboard and dependent objects through `seat_events`
+  when the bound global itself disappears, rejects late capability events on the removed
+  seat, clears `current_seat()` so windows do not send requests on a released seat, and
+  allows a later supported `wl_seat` global to bind. Covered by `seat_binding_tests` in
+  `crates/gpui_platform_linux/src/linux/wayland/seat_binding_tests.rs`.
