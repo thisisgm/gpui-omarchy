@@ -45,9 +45,11 @@ pub(super) fn runnable(
 }
 
 /// Joins every thread a dispatcher started, whose senders must be dropped already.
-pub(super) fn join_all(workers: WorkerPool, timer_thread: thread::JoinHandle<()>) {
-    let threads = workers.threads.into_inner().unwrap();
-    for thread in threads.into_iter().chain([timer_thread]) {
+pub(super) fn join_all(workers: Arc<WorkerPool>, timer_thread: thread::JoinHandle<()>) {
+    // Join the timer thread first so any queued SpawnWorker commands finish pushing into `threads`.
+    timer_thread.join().expect("timer thread stopped normally");
+    let threads = std::mem::take(&mut *workers.threads.lock().unwrap());
+    for thread in threads {
         thread.join().expect("dispatcher thread stopped normally");
     }
 }

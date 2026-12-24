@@ -3348,6 +3348,25 @@ impl Window {
         if !self.focus_enabled {
             return;
         }
+        if !self.has_drawn() {
+            if self.root.is_some() {
+                let window = self.handle;
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        if !window.focus_enabled {
+                            return;
+                        }
+                        window.draw_if_never_drawn(cx);
+                        if let Some(handle) =
+                            window.rendered_frame.tab_stops.next(window.focus.as_ref())
+                        {
+                            window.focus(&handle, cx);
+                        }
+                    });
+                });
+            }
+            return;
+        }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
             self.focus(&handle, cx)
@@ -3357,6 +3376,25 @@ impl Window {
     /// Move focus to previous tab stop.
     pub fn focus_prev(&mut self, cx: &mut App) {
         if !self.focus_enabled {
+            return;
+        }
+        if !self.has_drawn() {
+            if self.root.is_some() {
+                let window = self.handle;
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        if !window.focus_enabled {
+                            return;
+                        }
+                        window.draw_if_never_drawn(cx);
+                        if let Some(handle) =
+                            window.rendered_frame.tab_stops.prev(window.focus.as_ref())
+                        {
+                            window.focus(&handle, cx);
+                        }
+                    });
+                });
+            }
             return;
         }
 

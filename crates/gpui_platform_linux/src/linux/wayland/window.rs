@@ -2383,8 +2383,8 @@ impl WaylandWindowStatePtr {
         let require_presentation = state.presentation.requires_presentation();
         drop(state);
 
-        let mut callbacks = self.callbacks.borrow_mut();
-        let Some(request_frame_callback) = callbacks.request_frame.as_mut() else {
+        let Some(mut request_frame_callback) = self.callbacks.borrow_mut().request_frame.take()
+        else {
             self.frame_loop.set(FrameLoop::Parked);
             return;
         };
@@ -2394,8 +2394,11 @@ impl WaylandWindowStatePtr {
             signal_at: signal_at.and_then(|at| PlatformFrameSignal::capture(|| at)),
             signal_source,
         });
+        self.callbacks
+            .borrow_mut()
+            .request_frame
+            .get_or_insert(request_frame_callback);
         self.update_ime_enabled();
-        drop(callbacks);
 
         self.complete_frame();
     }

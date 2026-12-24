@@ -292,12 +292,15 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   size before its first configure; its first frame request draws it at the size the
   compositor chose. The first buffer still attaches after one empty commit. Dialogs,
   popups, layer surfaces, client-decorated windows and every other platform draw before
-  `open_window` returns, as before. The renderer is created after the root view is built,
-  so the GPU prewarm runs beside that work. A GPU that can't be set up still fails
-  `open_window`, but only after the root view closure has run. No timing was measured for
-  this entry.
-- The Linux dispatcher starts two background workers and adds one whenever more runnables
-  are unfinished than workers exist, up to the old fixed count. Workers are never retired.
+  `open_window` returns, as before. Before the first draw, `dispatch_action`, `focus_next`
+  and `focus_prev` draw first; read-only `&self` queries (`is_action_available`,
+  `available_actions`, `context_stack`) answer empty until a draw has run. The renderer is
+  created after the root view is built, so the GPU prewarm runs beside that work. A GPU
+  that can't be set up still fails `open_window`, but only after the root view closure has
+  run. No timing was measured for this entry.
+- The Linux dispatcher starts two background workers and adds one on the startup-inherited
+  `Timer` thread whenever more runnables are unfinished than workers exist, up to the old
+  fixed count. Workers never inherit caller thread scheduling/affinity and are never retired.
 - `gpui_platform::take_startup_environment()` applies the startup environment edits on
   their own. An application that starts threads before `prewarm_gpu()` calls it first,
   while it has one thread.

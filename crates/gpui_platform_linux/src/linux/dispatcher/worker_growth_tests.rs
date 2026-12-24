@@ -149,9 +149,17 @@ fn concurrent_dispatches_never_pass_the_cap() {
         }
     });
     assert_eq!(live(&dispatcher), CAP);
-    assert_eq!(dispatcher.workers.threads.lock().unwrap().len(), CAP);
     gate.open();
     wait_until_idle(&dispatcher);
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while dispatcher.workers.threads.lock().unwrap().len() < CAP {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "workers never spawned"
+        );
+        thread::yield_now();
+    }
+    assert_eq!(dispatcher.workers.threads.lock().unwrap().len(), CAP);
     shut_down(dispatcher);
 }
 
@@ -218,5 +226,69 @@ fn the_cap_is_never_below_the_minimum() {
     }
     assert_eq!(live(&dispatcher), MIN_THREADS);
     gate.open();
+    shut_down(dispatcher);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lazy_workers_do_not_inherit_caller_cpu_affinity() {
+    fn current_cpus() -> Vec<usize> {
+        let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        assert_eq!(
+            unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) },
+            0
+        );
+        (0..libc::CPU_SETSIZE as usize)
+            .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
+            .collect()
+    }
+
+    let parent_cpus = current_cpus();
+    if parent_cpus.len() < 2 {
+        return;
+    }
+    let dispatcher = Arc::new(dispatcher(MIN_THREADS + 1));
+    let gate = Arc::new(Gate::default());
+    let (started_tx, started_rx) = mpsc::channel();
+    for _ in 0..MIN_THREADS {
+        let gate = gate.clone();
+        let tx = started_tx.clone();
+        dispatch(&dispatcher, move || {
+            tx.send(current_cpus()).unwrap();
+            gate.wait();
+        });
+    }
+    for _ in 0..MIN_THREADS {
+        started_rx.recv_timeout(TIMEOUT).unwrap();
+    }
+    // Pin a caller thread to a single CPU, then dispatch one more runnable to trigger lazy growth.
+    let pinned_cpu = parent_cpus[0];
+    let dispatcher_for_caller = dispatcher.clone();
+    let gate_for_caller = gate.clone();
+    let tx_for_caller = started_tx;
+    thread::spawn(move || {
+        let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        unsafe { libc::CPU_ZERO(&mut set) };
+        unsafe { libc::CPU_SET(pinned_cpu, &mut set) };
+        assert_eq!(
+            unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) },
+            0
+        );
+        assert_eq!(current_cpus(), vec![pinned_cpu]);
+        dispatch(&dispatcher_for_caller, move || {
+            tx_for_caller.send(current_cpus()).unwrap();
+            gate_for_caller.wait();
+        });
+    })
+    .join()
+    .unwrap();
+    let worker_cpus = started_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(
+        worker_cpus, parent_cpus,
+        "lazy worker must inherit startup affinity, not the pinned caller's"
+    );
+    gate.open();
+    wait_until_idle(&dispatcher);
+    let dispatcher = Arc::try_unwrap(dispatcher).ok().expect("sole owner");
     shut_down(dispatcher);
 }

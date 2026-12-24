@@ -326,3 +326,53 @@ fn a_failure_to_finish_opening_is_the_result_of_open_window(cx: &mut TestAppCont
     opened.request_frame(cx);
     assert_eq!(opened.presents(cx), 1);
 }
+
+#[gpui::test]
+fn focus_next_and_focus_prev_draw_an_undrawn_window_for_tab_stops(cx: &mut TestAppContext) {
+    struct TwoStops {
+        first: FocusHandle,
+        second: FocusHandle,
+    }
+    impl Render for TwoStops {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            crate::div()
+                .child(crate::div().track_focus(&self.first))
+                .child(crate::div().track_focus(&self.second))
+        }
+    }
+
+    for forward in [true, false] {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        cx.test_platform().defers_first_draw.set(true);
+        let window = cx
+            .update(|cx| {
+                cx.open_window_sync(options(), |_window, cx| {
+                    cx.new(|cx| TwoStops {
+                        first: cx.focus_handle().tab_stop(true).tab_index(0),
+                        second: cx.focus_handle().tab_stop(true).tab_index(1),
+                    })
+                })
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                assert!(!window.has_drawn());
+                if forward {
+                    window.focus_next(cx);
+                } else {
+                    window.focus_prev(cx);
+                }
+            })
+            .unwrap();
+        window
+            .update(cx, |root, window, _| {
+                assert!(window.has_drawn());
+                if forward {
+                    assert!(root.first.is_focused(window));
+                } else {
+                    assert!(root.second.is_focused(window));
+                }
+            })
+            .unwrap();
+    }
+}

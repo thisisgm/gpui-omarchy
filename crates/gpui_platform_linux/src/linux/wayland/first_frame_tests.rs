@@ -326,3 +326,31 @@ fn a_renderer_failure_met_early_is_reported_when_opening_finishes(cx: &mut TestA
         "no usable GPU"
     );
 }
+
+#[gpui::test]
+fn registering_window_callbacks_during_the_first_frame_does_not_panic(cx: &mut TestAppContext) {
+    let opened = open(
+        cx,
+        params(WindowKind::Normal, WindowDecorations::Server),
+        true,
+    );
+    let registered = Rc::new(Cell::new(0usize));
+    let window = ManuallyDrop::new(WaylandWindow(opened.window.0.clone()));
+    opened.window.on_request_frame(Box::new({
+        let registered = registered.clone();
+        move |_| {
+            window.on_should_close(Box::new(|| true));
+            window.on_frame_presented(Box::new(|| {}));
+            window.on_frame_terminal(Box::new(|_| {}));
+            registered.set(registered.get() + 1);
+        }
+    }));
+    opened.configure(1280, 720, &[]);
+    opened.window.0.scheduled_frame_fired();
+    assert_eq!(registered.get(), 1);
+    let callbacks = opened.window.0.callbacks.borrow();
+    assert!(callbacks.request_frame.is_some());
+    assert!(callbacks.should_close.is_some());
+    assert!(callbacks.frame_presented.is_some());
+    assert!(callbacks.frame_terminal.is_some());
+}
