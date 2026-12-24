@@ -55,6 +55,20 @@ pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::new(allowed_modes))
 }
 
+/// Takes the variables a launcher hands to this process alone out of its environment, and keeps
+/// them for the platform: `XDG_ACTIVATION_TOKEN` and `WAYLAND_SOCKET`. Does nothing when headless.
+///
+/// Call it on the main thread before any other thread exists, because editing the environment
+/// races every thread that reads it. Child processes started afterwards don't inherit the
+/// variables. Later calls, [`prewarm_gpu`] and the platform find the work done.
+pub fn take_startup_environment() {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    if !headless_env_set() {
+        take_startup_environment_before_threads();
+    }
+}
+
 /// Prewarms Vulkan, Wayland dmabuf GPU detection, and fontconfig off-thread on Wayland/X11 unless headless.
 pub fn prewarm_gpu() {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]

@@ -365,7 +365,7 @@ impl StartupEnvironment {
     }
 }
 
-// Filled by `prewarm_gpu` or the first platform, whichever runs first; later platforms find it empty.
+// Filled by `take_startup_environment`, `prewarm_gpu` or the first platform, whichever runs first; later platforms find it empty.
 static PROCESS_STARTUP_ENVIRONMENT: std::sync::OnceLock<
     std::sync::Mutex<Option<StartupEnvironment>>,
 > = std::sync::OnceLock::new();
@@ -4357,6 +4357,35 @@ mod startup_environment_tests {
     }
 
     #[test]
+    fn taking_the_startup_environment_before_prewarm_is_idempotent() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            crate::take_startup_environment();
+            assert_eq!(std::env::var_os("XDG_ACTIVATION_TOKEN"), None);
+            assert!(
+                !gpui_renderer_wgpu::fontconfig_prewarm_started(),
+                "taking the environment must not start a prewarm thread"
+            );
+            // The variable is gone now, so taking it again would replace the token with nothing.
+            crate::take_startup_environment();
+            crate::prewarm_gpu();
+            assert!(gpui_renderer_wgpu::fontconfig_prewarm_started());
+            assert_eq!(std::env::var_os("XDG_ACTIVATION_TOKEN"), None);
+            let startup = super::process_startup_environment()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("the first call filled the startup environment");
+            assert_eq!(startup.activation_token.as_deref(), Some(TOKEN));
+            return;
+        }
+
+        run_child(
+            "taking_the_startup_environment_before_prewarm_is_idempotent",
+            None,
+        );
+    }
+
+    #[test]
     fn headless_aliases_skip_prewarm_and_disable_windowing() {
         use futures::FutureExt as _;
         use gpui::{GraphicalEnvironment, WindowingRequest};
@@ -4365,6 +4394,7 @@ mod startup_environment_tests {
             let environment = GraphicalEnvironment::detect();
             assert_eq!(environment.guess_compositor(), "Wayland");
             assert_eq!(gpui::guess_compositor(), "Headless");
+            crate::take_startup_environment();
             crate::linux::prewarm_gpu();
             assert_eq!(std::env::var("XDG_ACTIVATION_TOKEN").as_deref(), Ok(TOKEN));
             assert!(
