@@ -288,3 +288,19 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - Escape on a pending dead key, on Wayland and X11, deletes the marked accent and is not
   sent to the window. Any other key that does not compose still commits the accent and is
   then handled itself.
+- Wayland startup. An ordinary server-decorated window no longer draws at a placeholder
+  size before its first configure; its first frame request draws it at the size the
+  compositor chose. The first buffer still attaches after one empty commit. Dialogs,
+  popups, layer surfaces, client-decorated windows and every other platform draw before
+  `open_window` returns, as before. The renderer is created after the root view is built,
+  so the GPU prewarm runs beside that work. A GPU that can't be set up still fails
+  `open_window`, but only after the root view closure has run. No timing was measured for
+  this entry.
+- The Linux dispatcher starts two background workers and adds one whenever more runnables
+  are unfinished than workers exist, up to the old fixed count. Workers are never retired.
+- `gpui_platform::take_startup_environment()` applies the startup environment edits on
+  their own. An application that starts threads before `prewarm_gpu()` calls it first,
+  while it has one thread.
+- The clipboard offer is still read as soon as a selection arrives. A paste returns that
+  prefetched content without waiting, and an offer can stop being readable once the window
+  loses focus.
