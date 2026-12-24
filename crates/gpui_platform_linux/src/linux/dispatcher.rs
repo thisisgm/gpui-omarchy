@@ -5,53 +5,189 @@ use calloop::{
 };
 use gpui_util::ResultExt;
 
-use std::{mem::MaybeUninit, thread, time::Duration};
+use std::{
+    mem::MaybeUninit,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
     profiler,
 };
 
-struct TimerAfter {
-    duration: Duration,
-    runnable: RunnableVariant,
+enum TimerCommand {
+    After {
+        duration: Duration,
+        runnable: RunnableVariant,
+    },
+    SpawnWorker(usize),
 }
 
 pub(crate) struct LinuxDispatcher {
     main_sender: PriorityQueueCalloopSender<RunnableVariant>,
-    timer_sender: Sender<TimerAfter>,
+    timer_sender: Sender<TimerCommand>,
     background_sender: PriorityQueueSender<RunnableVariant>,
-    _background_threads: Vec<thread::JoinHandle<()>>,
+    workers: Arc<WorkerPool>,
+    _timer_thread: thread::JoinHandle<()>,
     main_thread_id: thread::ThreadId,
 }
 
+/// The workers every dispatcher starts with, and the least it is ever capped at.
 const MIN_THREADS: usize = 2;
+
+#[derive(Default)]
+struct WorkerCounts {
+    /// Runnables dispatched and not finished yet, queued or running.
+    outstanding: AtomicUsize,
+    /// Worker threads started and not exited.
+    live: AtomicUsize,
+    /// Monotonic worker name counter so panic replacements never collide with live names.
+    next_id: AtomicUsize,
+}
+
+impl WorkerCounts {
+    /// Claims the slot of one more worker while unfinished runnables outnumber the workers.
+    fn claim_worker(&self, max_workers: usize) -> Option<usize> {
+        self.live
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
+                (live < max_workers && self.outstanding.load(Ordering::SeqCst) > live)
+                    .then_some(live + 1)
+            })
+            .ok()
+            .map(|_| self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Decrements its counter when dropped, so a runnable that panics is counted out too.
+struct CountOut<'a>(&'a AtomicUsize);
+
+impl Drop for CountOut<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Releases `live` before `outstanding` when a runnable unwinds, so concurrent dispatches never skip growth.
+struct LiveOnPanic<'a>(&'a AtomicUsize);
+
+impl Drop for LiveOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Releases `live` on normal worker exit; panic exits are released earlier by [`LiveOnPanic`].
+struct LiveOnExit<'a>(&'a AtomicUsize);
+
+impl Drop for LiveOnExit<'_> {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Background workers that start with [`MIN_THREADS`] and grow on demand up to a cap.
+///
+/// Every dispatch leaves at least as many workers as there are unfinished runnables, up to the
+/// cap, so a runnable waits for a worker only when a pool started at the cap would make it wait.
+struct WorkerPool {
+    counts: Arc<WorkerCounts>,
+    max_workers: usize,
+    /// Cloned for each worker. Workers end when the sender is dropped, whether or not this is.
+    receiver: Mutex<PriorityQueueReceiver<RunnableVariant>>,
+    threads: Mutex<Vec<thread::JoinHandle<()>>>,
+}
+
+impl WorkerPool {
+    fn new(receiver: PriorityQueueReceiver<RunnableVariant>, max_workers: usize) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            counts: Arc::default(),
+            max_workers: max_workers.max(MIN_THREADS),
+            receiver: Mutex::new(receiver),
+            threads: Mutex::default(),
+        });
+        for _ in 0..MIN_THREADS {
+            pool.counts.live.fetch_add(1, Ordering::SeqCst);
+            let index = pool.counts.next_id.fetch_add(1, Ordering::Relaxed);
+            pool.start_worker(index)
+                .expect("failed to start a background worker");
+        }
+        pool
+    }
+
+    /// Counts a runnable in before it is queued, so no worker can count it out first.
+    fn runnable_dispatched(&self) {
+        self.counts.outstanding.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Claims a worker slot if the runnable just queued would otherwise wait for a busy one.
+    fn claim_worker(&self) -> Option<usize> {
+        // The common case, once the pool has the size its load needs, takes no lock.
+        self.counts.claim_worker(self.max_workers)
+    }
+
+    /// Returns a claimed worker slot when spawning could not be scheduled.
+    fn release_worker(&self) {
+        self.counts.live.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Starts the worker whose slot in `live` the caller has claimed; a failure gives it back.
+    fn start_worker(&self, index: usize) -> std::io::Result<()> {
+        let receiver = self
+            .receiver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let counts = self.counts.clone();
+        let thread = thread::Builder::new()
+            .name(format!("Worker-{index}"))
+            .spawn(move || {
+                let _live = LiveOnExit(&counts.live);
+                for runnable in receiver.iter() {
+                    let _outstanding = CountOut(&counts.outstanding);
+                    let _panic_live = LiveOnPanic(&counts.live);
+                    let location = runnable.metadata().location;
+                    let spawned = runnable.metadata().spawned;
+                    profiler::update_running_task(spawned, location);
+                    runnable.run();
+                    profiler::save_task_timing();
+                }
+            })
+            .inspect_err(|_| {
+                self.counts.live.fetch_sub(1, Ordering::SeqCst);
+            })?;
+        self.threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(thread);
+        Ok(())
+    }
+}
 
 impl LinuxDispatcher {
     pub fn new(main_sender: PriorityQueueCalloopSender<RunnableVariant>) -> Self {
+        let max_workers =
+            thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
+        Self::with_max_workers(main_sender, max_workers)
+    }
+
+    fn with_max_workers(
+        main_sender: PriorityQueueCalloopSender<RunnableVariant>,
+        max_workers: usize,
+    ) -> Self {
         let (background_sender, background_receiver) = PriorityQueueReceiver::new();
-        let thread_count =
-            std::thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
+        let workers = WorkerPool::new(background_receiver, max_workers);
+        let timer_workers = workers.clone();
 
-        let mut background_threads = (0..thread_count)
-            .map(|i| {
-                let receiver: PriorityQueueReceiver<RunnableVariant> = background_receiver.clone();
-                std::thread::Builder::new()
-                    .name(format!("Worker-{i}"))
-                    .spawn(move || {
-                        for runnable in receiver.iter() {
-                            let location = runnable.metadata().location;
-                            let spawned = runnable.metadata().spawned;
-                            profiler::update_running_task(spawned, location);
-                            runnable.run();
-                            profiler::save_task_timing();
-                        }
-                    })
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-
-        let (timer_sender, timer_channel) = calloop::channel::channel::<TimerAfter>();
+        let (timer_sender, timer_channel) = calloop::channel::channel::<TimerCommand>();
         let timer_thread = std::thread::Builder::new()
             .name("Timer".to_owned())
             .spawn(move || {
@@ -68,23 +204,38 @@ impl LinuxDispatcher {
                         if let channel::Event::Closed = e {
                             signal.stop();
                         }
-                        if let channel::Event::Msg(timer) = e {
-                            let mut runnable = Some(timer.runnable);
-                            timer_handle
-                                .insert_source(
-                                    calloop::timer::Timer::from_duration(timer.duration),
-                                    move |_, _, _| {
-                                        if let Some(runnable) = runnable.take() {
-                                            let location = runnable.metadata().location;
-                                            let spawned = runnable.metadata().spawned;
-                                            profiler::update_running_task(spawned, location);
-                                            runnable.run();
-                                            profiler::save_task_timing();
-                                        }
-                                        TimeoutAction::Drop
-                                    },
-                                )
-                                .expect("Failed to start timer");
+                        if let channel::Event::Msg(command) = e {
+                            match command {
+                                TimerCommand::After { duration, runnable } => {
+                                    let mut runnable = Some(runnable);
+                                    timer_handle
+                                        .insert_source(
+                                            calloop::timer::Timer::from_duration(duration),
+                                            move |_, _, _| {
+                                                if let Some(runnable) = runnable.take() {
+                                                    let location = runnable.metadata().location;
+                                                    let spawned = runnable.metadata().spawned;
+                                                    profiler::update_running_task(
+                                                        spawned, location,
+                                                    );
+                                                    runnable.run();
+                                                    profiler::save_task_timing();
+                                                }
+                                                TimeoutAction::Drop
+                                            },
+                                        )
+                                        .expect("Failed to start timer");
+                                }
+                                TimerCommand::SpawnWorker(index) => {
+                                    // Spawning from the startup-inherited Timer thread keeps lazy workers
+                                    // from inheriting caller scheduling policy, nice value, affinity or signals.
+                                    if let Err(error) = timer_workers.start_worker(index) {
+                                        log::error!(
+                                            "failed to start background worker {index}: {error}"
+                                        );
+                                    }
+                                }
+                            }
                         }
                     })
                     .expect("Failed to start timer thread");
@@ -93,13 +244,12 @@ impl LinuxDispatcher {
             })
             .unwrap();
 
-        background_threads.push(timer_thread);
-
         Self {
             main_sender,
             timer_sender,
             background_sender,
-            _background_threads: background_threads,
+            workers,
+            _timer_thread: timer_thread,
             main_thread_id: thread::current().id(),
         }
     }
@@ -111,9 +261,18 @@ impl PlatformDispatcher for LinuxDispatcher {
     }
 
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
+        self.workers.runnable_dispatched();
         self.background_sender
             .send(priority, runnable)
             .unwrap_or_else(|_| panic!("blocking sender returned without value"));
+        if let Some(index) = self.workers.claim_worker()
+            && self
+                .timer_sender
+                .send(TimerCommand::SpawnWorker(index))
+                .is_err()
+        {
+            self.workers.release_worker();
+        }
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
@@ -133,7 +292,10 @@ impl PlatformDispatcher for LinuxDispatcher {
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
-        if let Err(err) = self.timer_sender.send(TimerAfter { duration, runnable }) {
+        if let Err(err) = self
+            .timer_sender
+            .send(TimerCommand::After { duration, runnable })
+        {
             // The timer thread has shut down. Dropping a scheduled runnable cancels its task
             // and makes the next poll of any awaiter panic. Leaking leaves the task pending,
             // which is acceptable during shutdown.
@@ -371,3 +533,7 @@ mod tests {
 #[cfg(test)]
 #[path = "dispatcher/fd_lifetime_tests.rs"]
 mod fd_lifetime_tests;
+
+#[cfg(test)]
+#[path = "dispatcher/worker_growth_tests.rs"]
+mod worker_growth_tests;

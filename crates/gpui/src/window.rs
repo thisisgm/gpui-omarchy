@@ -73,6 +73,8 @@ use uuid::Uuid;
 
 pub(crate) mod a11y;
 #[cfg(test)]
+mod first_draw_tests;
+#[cfg(test)]
 mod glyph_run_tests;
 mod mirror;
 mod mirror_coordinates;
@@ -1613,6 +1615,8 @@ pub struct Window {
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
     next_draw_id: u64,
+    /// The app asked for another size, which the platform may apply later.
+    resize_requested: bool,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: u64,
@@ -2268,6 +2272,17 @@ impl Window {
                 .detach();
             }
         }));
+        platform_window.on_first_draw_needed(Box::new({
+            let mut cx = cx.to_async();
+            move || {
+                handle
+                    .update(&mut cx, |_, window, cx| window.draw_if_never_drawn(cx))
+                    .with_context(|| {
+                        format!("drawing window {:?} for the first time", handle.window_id())
+                    })
+                    .log_err();
+            }
+        }));
         platform_window.on_request_frame(Box::new({
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
@@ -2320,7 +2335,21 @@ impl Window {
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
                 let power_state = handle
-                    .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
+                    .update(&mut cx, |_, window, cx| {
+                        // `open_window` left the first draw to this request. As there, the draw
+                        // comes before the next-frame callbacks and isn't presented by itself:
+                        // whatever it asks for is still served below before the window is shown.
+                        let first_draw = !window.has_drawn();
+                        if first_draw {
+                            #[cfg(feature = "profiler")]
+                            window
+                                .window_profiler
+                                .record_frame_signal(request_frame_options.signal_at);
+                            window.resize_requested = false;
+                            window.draw_if_never_drawn(cx);
+                        }
+                        (first_draw, cx.thermal_state(), cx.power_mode())
+                    })
                     .with_context(|| {
                         format!(
                             "reading power state for frame request for window {:?}",
@@ -2328,6 +2357,37 @@ impl Window {
                         )
                     })
                     .log_err();
+
+                let (first_draw, thermal_state, power_mode) = power_state.unwrap_or((
+                    false,
+                    ThermalState::Nominal,
+                    crate::PowerMode::Unknown,
+                ));
+                // Nothing that first draw painted can be stale yet.
+                let force_render = force_render && !first_draw;
+                if first_draw {
+                    let resized = handle
+                        .update(&mut cx, |_, window, _| {
+                            let resized = mem::take(&mut window.resize_requested);
+                            if resized {
+                                window.platform_window.schedule_frame();
+                            }
+                            resized
+                        })
+                        .with_context(|| {
+                            format!(
+                                "finishing the first draw of window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
+                    // A window that sizes itself to its content is first shown at that size, which
+                    // the platform applies after this turn.
+                    if resized == Some(true) {
+                        invalidator.wake_platform();
+                        return;
+                    }
+                }
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
@@ -2345,8 +2405,6 @@ impl Window {
                 let should_throttle = !request_frame_options.require_presentation;
                 let inactive_without_high_rate_input =
                     should_throttle && !active.get() && !high_rate_input;
-                let (thermal_state, power_mode) =
-                    power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
                     should_throttle,
                     inactive_without_high_rate_input,
@@ -2502,7 +2560,7 @@ impl Window {
                     invalidator.wake_platform();
                 }
                 #[cfg(feature = "profiler")]
-                if !should_draw {
+                if !should_draw && !first_draw {
                     profiler::journal::record_frame_skipped(
                         window_id,
                         Instant::now(),
@@ -2842,6 +2900,7 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_draw_id: 0,
+            resize_requested: false,
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
             native_views: Vec::new(),
@@ -3289,6 +3348,25 @@ impl Window {
         if !self.focus_enabled {
             return;
         }
+        if !self.has_drawn() {
+            if self.root.is_some() {
+                let window = self.handle;
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        if !window.focus_enabled {
+                            return;
+                        }
+                        window.draw_if_never_drawn(cx);
+                        if let Some(handle) =
+                            window.rendered_frame.tab_stops.next(window.focus.as_ref())
+                        {
+                            window.focus(&handle, cx);
+                        }
+                    });
+                });
+            }
+            return;
+        }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
             self.focus(&handle, cx)
@@ -3298,6 +3376,25 @@ impl Window {
     /// Move focus to previous tab stop.
     pub fn focus_prev(&mut self, cx: &mut App) {
         if !self.focus_enabled {
+            return;
+        }
+        if !self.has_drawn() {
+            if self.root.is_some() {
+                let window = self.handle;
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        if !window.focus_enabled {
+                            return;
+                        }
+                        window.draw_if_never_drawn(cx);
+                        if let Some(handle) =
+                            window.rendered_frame.tab_stops.prev(window.focus.as_ref())
+                        {
+                            window.focus(&handle, cx);
+                        }
+                    });
+                });
+            }
             return;
         }
 
@@ -3402,6 +3499,7 @@ impl Window {
         cx.defer(move |cx| {
             window
                 .update(cx, |_, window, cx| {
+                    window.draw_if_never_drawn(cx);
                     let node_id = window.focus_node_id_in_rendered_frame(focus_id);
                     window.dispatch_action_on_node(node_id, action.as_ref(), cx);
                 })
@@ -3771,6 +3869,7 @@ impl Window {
 
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
+        self.resize_requested |= size != self.viewport_size;
         self.platform_window.resize(size);
     }
 
@@ -4664,6 +4763,35 @@ impl Window {
     /// Returns the device time in wrapping milliseconds during a timestamped wheel event.
     pub fn scroll_event_timestamp_ms(&self) -> Option<u32> {
         self.scroll_event_timestamp_ms
+    }
+
+    /// Completes the platform's part of opening this window, once its root view is built.
+    pub(crate) fn finish_opening(&mut self) -> Result<()> {
+        self.platform_window.finish_opening()?;
+        self.sprite_atlas = self.platform_window.sprite_atlas();
+        Ok(())
+    }
+
+    /// Leaves the first draw to the first frame request if the platform can't show one before it.
+    pub(crate) fn defer_first_draw(&mut self) -> bool {
+        if !self.platform_window.defers_first_draw() {
+            return false;
+        }
+        // Until then the window answers dispatch queries as one with an empty element tree does.
+        self.rendered_frame.dispatch_tree.push_node();
+        self.rendered_frame.dispatch_tree.pop_node();
+        true
+    }
+
+    fn has_drawn(&self) -> bool {
+        self.next_draw_id != 0
+    }
+
+    /// Draws the frame `open_window` left out, for work that needs an element tree now.
+    fn draw_if_never_drawn(&mut self, cx: &mut App) {
+        if !self.has_drawn() {
+            self.draw(cx).clear(cx);
+        }
     }
 
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show

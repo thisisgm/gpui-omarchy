@@ -58,7 +58,23 @@ pub fn web_init() {
     gpui_platform_web::init_logging();
 }
 
+/// Takes `XDG_ACTIVATION_TOKEN` and `WAYLAND_SOCKET` out of the environment for the platform to use.
+///
+/// Callers must uphold the single-thread precondition: call on the main thread before starting any
+/// thread. Skips work only when `GPUI_HEADLESS` or `ZED_HEADLESS` is set; callers that construct a
+/// headless platform via `current_platform(true)` without those variables should not call it. An
+/// app that starts threads before [`prewarm_gpu`] needs it; otherwise [`prewarm_gpu`] or the
+/// platform does this work.
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos")
+))]
+pub fn take_startup_environment() {
+    gpui_platform_linux::take_startup_environment();
+}
+
 /// Call at the top of `main` so Vulkan and fontconfig setup overlap the app's own startup work.
+/// Call [`take_startup_environment`] first if the app starts threads before this.
 #[cfg(all(
     any(target_os = "linux", target_os = "freebsd"),
     not(target_env = "ohos")

@@ -32,7 +32,9 @@ impl PlatformDispatcher for RunnableQueue {
     }
 }
 
-fn runnable(future: impl Future<Output = ()> + Send + 'static) -> (RunnableVariant, Task<()>) {
+pub(super) fn runnable(
+    future: impl Future<Output = ()> + Send + 'static,
+) -> (RunnableVariant, Task<()>) {
     let (sender, receiver) = mpsc::channel();
     let executor = BackgroundExecutor::new(Arc::new(RunnableQueue(sender)));
     let task = executor.spawn(future);
@@ -40,6 +42,16 @@ fn runnable(future: impl Future<Output = ()> + Send + 'static) -> (RunnableVaria
         receiver.recv().expect("executor scheduled the future"),
         task,
     )
+}
+
+/// Joins every thread a dispatcher started, whose senders must be dropped already.
+pub(super) fn join_all(workers: Arc<WorkerPool>, timer_thread: thread::JoinHandle<()>) {
+    // Join the timer thread first so any queued SpawnWorker commands finish pushing into `threads`.
+    timer_thread.join().expect("timer thread stopped normally");
+    let threads = std::mem::take(&mut *workers.threads.lock().unwrap());
+    for thread in threads {
+        thread.join().expect("dispatcher thread stopped normally");
+    }
 }
 
 fn live_timer_barrier(dispatcher: &LinuxDispatcher) {
@@ -73,15 +85,14 @@ fn fd_lifetime_timer_loop_releases_pending_runnables_after_sender_close() {
         main_sender,
         timer_sender,
         background_sender,
-        _background_threads: threads,
+        workers,
+        _timer_thread: timer_thread,
         ..
     } = dispatcher;
     drop(main_sender);
     drop(timer_sender);
     drop(background_sender);
-    for thread in threads {
-        thread.join().expect("dispatcher worker stopped normally");
-    }
+    join_all(workers, timer_thread);
 
     assert!(
         weak_lifetime.upgrade().is_none(),
@@ -99,13 +110,12 @@ fn fd_lifetime_live_timer_dispatches_before_shutdown() {
         main_sender,
         timer_sender,
         background_sender,
-        _background_threads: threads,
+        workers,
+        _timer_thread: timer_thread,
         ..
     } = dispatcher;
     drop(main_sender);
     drop(timer_sender);
     drop(background_sender);
-    for thread in threads {
-        thread.join().expect("dispatcher worker stopped normally");
-    }
+    join_all(workers, timer_thread);
 }

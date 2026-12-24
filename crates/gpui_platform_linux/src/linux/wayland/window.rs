@@ -42,11 +42,12 @@ use crate::linux::wayland::{
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, ExternalDragPayload,
-    FrameRequestSource, FrameTerminal, GpuCompletion, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PresentedFrames, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene,
-    Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowControls, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    FrameRequestSource, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas, Modifiers, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PresentedFrames, PromptButton, PromptLevel, RequestFrameOptions,
+    ResizeEdge, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowControls, WindowDecorations, WindowKind, WindowParams,
+    WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -69,6 +70,7 @@ pub(crate) struct Callbacks {
     button_layout_changed: Option<Box<dyn FnMut()>>,
     frame_presented: Option<Box<dyn FnMut()>>,
     frame_terminal: Option<Rc<RefCell<Box<dyn FnMut(FrameTerminal)>>>>,
+    first_draw_needed: Option<Box<dyn FnMut()>>,
 }
 
 #[derive(Default)]
@@ -151,6 +153,10 @@ pub struct WaylandWindowState {
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
     /// mustn't outlive the window, which a display mode switch relies on.
     renderer: Option<WgpuRenderer>,
+    renderer_setup: RendererSetup,
+    /// The kind most applications open. Dialogs and floating children keep drawing before their
+    /// first configure, since they often take their size from that draw.
+    is_normal: bool,
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
@@ -182,6 +188,20 @@ pub struct WaylandWindowState {
     client_inset: Option<Pixels>,
     client_corner_radii: Corners<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+}
+
+/// Creating the renderer waits for the GPU prewarm thread, so a window opens without one and
+/// `finish_opening` creates it, after the application has built the root view.
+#[derive(Default)]
+enum RendererSetup {
+    #[default]
+    Done,
+    Pending {
+        gpu_context: gpui_renderer_wgpu::GpuContext,
+        compositor_gpu: Option<CompositorGpuHint>,
+    },
+    /// Kept for `finish_opening` when something else asked for the renderer first.
+    Failed(anyhow::Error),
 }
 
 /// A requested frame callback that has not fired.
@@ -680,7 +700,7 @@ impl WaylandWindowState {
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
         output_scale: Option<i32>,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         let mut bounds = options.bounds;
         if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
             bounds.size = layer_shell_drawable_size(bounds.size);
@@ -700,17 +720,10 @@ impl WaylandWindowState {
                 surface.set_buffer_scale(initial_scale as i32);
             }
         }
-        // Start in the alpha mode the decorations and background applied right after opening produce, so neither rebuilds the pipelines.
-        let initially_transparent = draws_transparent(
-            settled_decorations(
-                surface_state.decoration().is_some(),
-                options.window_decorations,
-            ),
-            options.window_background,
-        );
-        // Send title, app_id, decoration mode and the initial empty commit before WgpuRenderer::new
-        // so the compositor computes and delivers xdg_surface.configure in parallel with GPU setup,
-        // with all pre-map window metadata committed atomically in one shot.
+        // Send title, app_id, decoration mode and the initial empty commit before the renderer is
+        // created and the application builds its root view, so the compositor computes and delivers
+        // xdg_surface.configure in parallel with both, with all pre-map window metadata committed
+        // atomically in one shot.
         let initial_decorations = if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
             if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
                 xdg_state.toplevel.set_title(title.to_string());
@@ -738,39 +751,8 @@ impl WaylandWindowState {
             let _ = wayland_client::Connection::from_backend(backend).flush();
         }
 
-        let renderer = {
-            let raw_window = RawWindow {
-                window: surface.id().as_ptr().cast::<c_void>(),
-                display: surface
-                    .backend()
-                    .upgrade()
-                    .unwrap()
-                    .display_ptr()
-                    .cast::<c_void>(),
-            };
-            let config = WgpuSurfaceConfig {
-                size: bounds.to_device_pixels(initial_scale).size,
-                transparent: initially_transparent,
-                // Mailbox makes Mesa allocate one more window-sized image, for frames this window never
-                // draws: every draw waits for the frame callback of the present before it. That also keeps
-                // FIFO from blocking while the window is occluded, as Mesa waits on the same commit.
-                preferred_present_mode: Some(wgpu::PresentMode::Fifo),
-                desired_maximum_frame_latency: 1,
-            };
-            WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
-        };
-
-        if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            // Set max window size based on the GPU's maximum texture dimension.
-            // This prevents the window from being resized larger than what the GPU can render.
-            let max_texture_size = renderer.max_texture_size() as i32;
-            xdg_state
-                .toplevel
-                .set_max_size(max_texture_size, max_texture_size);
-        }
-
         let presented_frames = WindowFrameCounter::new(globals.presentation.is_some());
-        Ok(Self {
+        Self {
             surface_state,
             parent,
             children: FxHashMap::default(),
@@ -782,7 +764,12 @@ impl WaylandWindowState {
             globals,
             outputs: FxHashMap::default(),
             display: None,
-            renderer: Some(renderer),
+            renderer: None,
+            renderer_setup: RendererSetup::Pending {
+                gpu_context,
+                compositor_gpu,
+            },
+            is_normal: options.kind == WindowKind::Normal,
             bounds,
             scale: initial_scale,
             input_handler: None,
@@ -813,7 +800,70 @@ impl WaylandWindowState {
             client_inset: None,
             client_corner_radii: Corners::default(),
             accesskit_adapter: None,
-        })
+        }
+    }
+
+    /// Creates the renderer if that is still to be done, in the state the window has by now.
+    fn finish_renderer(&mut self) -> anyhow::Result<()> {
+        let (gpu_context, compositor_gpu) = match std::mem::take(&mut self.renderer_setup) {
+            RendererSetup::Done => return Ok(()),
+            RendererSetup::Failed(error) => return Err(error),
+            RendererSetup::Pending {
+                gpu_context,
+                compositor_gpu,
+            } => (gpu_context, compositor_gpu),
+        };
+        let raw_window = RawWindow {
+            window: self.surface.id().as_ptr().cast::<c_void>(),
+            display: self
+                .surface
+                .backend()
+                .upgrade()
+                .unwrap()
+                .display_ptr()
+                .cast::<c_void>(),
+        };
+        let config = WgpuSurfaceConfig {
+            size: self.bounds.to_device_pixels(self.scale).size,
+            // The decorations and background requested on opening are applied already, so the
+            // pipelines are built for the alpha mode the window settles in.
+            transparent: self.is_transparent(),
+            // Mailbox makes Mesa allocate one more window-sized image, for frames this window never
+            // draws: every draw waits for the frame callback of the present before it. That also keeps
+            // FIFO from blocking while the window is occluded, as Mesa waits on the same commit.
+            preferred_present_mode: Some(wgpu::PresentMode::Fifo),
+            desired_maximum_frame_latency: 1,
+        };
+        let renderer = WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?;
+
+        if let WaylandSurfaceState::Xdg(xdg_state) = &self.surface_state {
+            // Set max window size based on the GPU's maximum texture dimension.
+            // This prevents the window from being resized larger than what the GPU can render.
+            let max_texture_size = renderer.max_texture_size() as i32;
+            xdg_state
+                .toplevel
+                .set_max_size(max_texture_size, max_texture_size);
+        }
+        self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    /// As [`Self::finish_renderer`], for callers with no error to return: `finish_opening` reports it.
+    fn renderer_for_query(&mut self) -> Option<&WgpuRenderer> {
+        if let Err(error) = self.finish_renderer() {
+            self.renderer_setup = RendererSetup::Failed(error);
+        }
+        self.renderer.as_ref()
+    }
+
+    /// Whether a frame drawn before the first configure would only be thrown away.
+    ///
+    /// Everything but a server-decorated toplevel keeps that draw. A window that draws its own
+    /// decorations sets its inset there, which the first configure adds to the size it is given.
+    fn first_draw_can_wait(&self) -> bool {
+        self.is_normal
+            && self.surface_state.toplevel().is_some()
+            && self.decorations == WindowDecorations::Server
     }
 
     /// Commits without a present; feedback a failed present kept rides this commit as frame 0.
@@ -1012,6 +1062,10 @@ mod initial_alpha_mode_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "first_frame_tests.rs"]
+mod first_frame_tests;
 
 #[cfg(test)]
 #[path = "gpu_completion_tests.rs"]
@@ -1711,6 +1765,8 @@ mod deferred_frame_tests {
                 display: None,
                 globals,
                 renderer: None,
+                renderer_setup: RendererSetup::Done,
+                is_normal: true,
                 bounds,
                 scale: 1.0,
                 input_handler: None,
@@ -2220,7 +2276,7 @@ impl WaylandWindow {
                 params,
                 parent,
                 output_scale,
-            )?)),
+            ))),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             gpu_completion: Rc::new(GpuCompletionCallback::default()),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
@@ -2230,7 +2286,7 @@ impl WaylandWindow {
             retry_wait: Rc::new(Cell::new(Duration::ZERO)),
         });
 
-        // Initial empty commit already flushed inside WaylandWindowState::new before WgpuRenderer::new.
+        // WaylandWindowState::new already flushed the initial empty commit.
 
         Ok((this, surface.id()))
     }
@@ -2327,8 +2383,8 @@ impl WaylandWindowStatePtr {
         let require_presentation = state.presentation.requires_presentation();
         drop(state);
 
-        let mut callbacks = self.callbacks.borrow_mut();
-        let Some(request_frame_callback) = callbacks.request_frame.as_mut() else {
+        let Some(mut request_frame_callback) = self.callbacks.borrow_mut().request_frame.take()
+        else {
             self.frame_loop.set(FrameLoop::Parked);
             return;
         };
@@ -2338,8 +2394,11 @@ impl WaylandWindowStatePtr {
             signal_at: signal_at.and_then(|at| PlatformFrameSignal::capture(|| at)),
             signal_source,
         });
+        self.callbacks
+            .borrow_mut()
+            .request_frame
+            .get_or_insert(request_frame_callback);
         self.update_ime_enabled();
-        drop(callbacks);
 
         self.complete_frame();
     }
@@ -2715,7 +2774,17 @@ impl WaylandWindowStatePtr {
             if self.state.borrow().decorations == decorations {
                 return;
             }
+            let first_draw_waits =
+                !self.is_configured() && self.state.borrow().first_draw_can_wait();
             self.state.borrow_mut().decorations = decorations;
+            if first_draw_waits {
+                // The first configure needs the inset that draw sets, now that it isn't zero.
+                let callback = self.callbacks.borrow_mut().first_draw_needed.take();
+                if let Some(mut fun) = callback {
+                    fun();
+                    self.callbacks.borrow_mut().first_draw_needed = Some(fun);
+                }
+            }
             let callback = self.callbacks.borrow_mut().appearance_changed.take();
             if let Some(mut fun) = callback {
                 fun();
@@ -3535,6 +3604,18 @@ impl PlatformWindow for WaylandWindow {
         matches!(self.borrow().surface_state, WaylandSurfaceState::Xdg(_))
     }
 
+    fn finish_opening(&self) -> anyhow::Result<()> {
+        self.borrow_mut().finish_renderer()
+    }
+
+    fn defers_first_draw(&self) -> bool {
+        !self.0.is_configured() && self.borrow().first_draw_can_wait()
+    }
+
+    fn on_first_draw_needed(&self, callback: Box<dyn FnMut()>) {
+        self.0.callbacks.borrow_mut().first_draw_needed = Some(callback);
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.callbacks.borrow_mut().request_frame = Some(callback);
     }
@@ -3723,12 +3804,11 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.borrow()
-            .renderer
-            .as_ref()
-            .expect("the renderer is only taken when the window is dropped")
-            .sprite_atlas()
-            .clone()
+        match &self.borrow().renderer {
+            Some(renderer) => renderer.sprite_atlas().clone(),
+            // GPUI asks again after `finish_opening`, and paints nothing before it.
+            None => Arc::new(HeadlessAtlas::default()),
+        }
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {
@@ -3905,7 +3985,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.borrow().renderer.as_ref()?.gpu_specs()
+        self.borrow_mut().renderer_for_query()?.gpu_specs()
     }
 
     fn play_system_bell(&self) {

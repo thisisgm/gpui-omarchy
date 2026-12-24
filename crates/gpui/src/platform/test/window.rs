@@ -56,6 +56,7 @@ pub(crate) struct TestWindowState {
     display_changed_callback: Option<Box<dyn FnMut()>>,
     appearance_change_callback: Option<Box<dyn FnMut()>>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
+    first_draw_needed_callback: Option<Box<dyn FnMut()>>,
     frame_wake_count: Rc<Cell<usize>>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
@@ -169,6 +170,7 @@ impl TestWindow {
             native_view_focused_callback: None,
             key_down_before_native_view_callback: None,
             request_frame_callback: None,
+            first_draw_needed_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
             frame_scheduled: false,
             frame_callback_pending: false,
@@ -467,6 +469,16 @@ impl TestWindow {
         self.0.lock().frame_wake_count.get()
     }
 
+    /// Asks for the first draw before any frame request, as Wayland does on a decoration change.
+    #[cfg(test)]
+    pub(crate) fn simulate_first_draw_needed(&self) {
+        let callback = self.0.lock().first_draw_needed_callback.take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().first_draw_needed_callback = Some(callback);
+        }
+    }
+
     /// Delivers a frame request to the window, as the platform's frame source
     /// would.
     pub fn simulate_frame_request(&self, options: RequestFrameOptions) {
@@ -738,6 +750,31 @@ impl PlatformWindow for TestWindow {
                 TestWindow(window).schedule_frame();
             }
         }))
+    }
+
+    fn finish_opening(&self) -> anyhow::Result<()> {
+        let mut state = self.0.lock();
+        let platform = state.platform.upgrade();
+        if platform
+            .as_ref()
+            .is_some_and(|platform| platform.defers_first_draw.get())
+        {
+            // The atlas a window opened with is only a stand-in there.
+            state.sprite_atlas = Arc::new(HeadlessAtlas::default());
+        }
+        match platform.and_then(|platform| platform.finish_opening_error.get()) {
+            Some(message) => anyhow::bail!(message),
+            None => Ok(()),
+        }
+    }
+
+    fn defers_first_draw(&self) -> bool {
+        let platform = self.0.lock().platform.upgrade();
+        platform.is_some_and(|platform| platform.defers_first_draw.get())
+    }
+
+    fn on_first_draw_needed(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().first_draw_needed_callback = Some(callback);
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
