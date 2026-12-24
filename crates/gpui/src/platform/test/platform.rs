@@ -52,6 +52,10 @@ pub(crate) struct TestPlatform {
     idle_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
+    /// Windows wait for a size from the compositor, as Wayland toplevels do.
+    pub(crate) defers_first_draw: Cell<bool>,
+    /// The message windows fail to finish opening with.
+    pub(crate) finish_opening_error: Cell<Option<&'static str>>,
     headless_renderer_factory:
         Option<Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
     weak: Weak<Self>,
@@ -259,6 +263,8 @@ impl TestPlatform {
             idle_sleep_prevention_count: Arc::new(AtomicUsize::new(0)),
             idle_sleep_prevention_delay: Cell::new(Duration::ZERO),
             idle_sleep_prevention_fails: Cell::new(false),
+            defers_first_draw: Cell::new(false),
+            finish_opening_error: Cell::new(None),
             weak: weak.clone(),
             opened_url: Default::default(),
             opened_path: Default::default(),

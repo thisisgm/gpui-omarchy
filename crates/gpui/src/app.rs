@@ -1806,6 +1806,10 @@ impl App {
                             window.drop_image(image).log_err();
                         }
                     }
+                    if let Err(error) = window.finish_opening() {
+                        cx.windows.remove(id);
+                        return Err(error);
+                    }
                     window.root.replace(root_view.into());
                     window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
 
@@ -1813,8 +1817,12 @@ impl App {
                     // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
                     // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
                     // where DispatchTree::root_node_id asserts on empty nodes
-                    let clear = window.draw(cx);
-                    clear.clear(cx);
+                    //
+                    // A window whose size the compositor still has to choose would never show that
+                    // frame. Its first frame request draws it instead, at the size it is shown at.
+                    if !window.defer_first_draw() {
+                        window.draw(cx).clear(cx);
+                    }
 
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));

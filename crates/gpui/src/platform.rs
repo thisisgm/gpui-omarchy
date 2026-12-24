@@ -1456,6 +1456,20 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn applies_initial_window_bounds(&self) -> bool {
         false
     }
+    /// Completes setup the platform left running while the app built the window's root view.
+    /// Called once, after that and before the first draw; an error fails `open_window`.
+    /// [`Self::sprite_atlas`] is only final once this returns.
+    fn finish_opening(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Reports whether the window's size is still to be chosen, so a frame drawn now is never shown.
+    /// `open_window` then leaves the first draw to the first frame request.
+    fn defers_first_draw(&self) -> bool {
+        false
+    }
+    /// Registers the callback a platform that deferred the first draw invokes, outside its state
+    /// borrows, when it needs what that draw sets before it requests a frame.
+    fn on_first_draw_needed(&self, _callback: Box<dyn FnMut()>) {}
     /// Platform-specific diagnostic state, for [`App::debug_state`].
     fn debug_state(&self) -> serde_json::Value {
         serde_json::Value::Null
