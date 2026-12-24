@@ -5,7 +5,15 @@ use calloop::{
 };
 use gpui_util::ResultExt;
 
-use std::{mem::MaybeUninit, thread, time::Duration};
+use std::{
+    mem::MaybeUninit,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
@@ -21,35 +29,132 @@ pub(crate) struct LinuxDispatcher {
     main_sender: PriorityQueueCalloopSender<RunnableVariant>,
     timer_sender: Sender<TimerAfter>,
     background_sender: PriorityQueueSender<RunnableVariant>,
-    _background_threads: Vec<thread::JoinHandle<()>>,
+    workers: WorkerPool,
+    _timer_thread: thread::JoinHandle<()>,
     main_thread_id: thread::ThreadId,
 }
 
+/// The workers every dispatcher starts with, and the least it is ever capped at.
 const MIN_THREADS: usize = 2;
+
+#[derive(Default)]
+struct WorkerCounts {
+    /// Runnables dispatched and not finished yet, queued or running.
+    outstanding: AtomicUsize,
+    /// Worker threads started and not exited.
+    live: AtomicUsize,
+}
+
+impl WorkerCounts {
+    /// Claims the slot of one more worker while unfinished runnables outnumber the workers.
+    fn claim_worker(&self, max_workers: usize) -> Option<usize> {
+        self.live
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
+                (live < max_workers && self.outstanding.load(Ordering::SeqCst) > live)
+                    .then_some(live + 1)
+            })
+            .ok()
+    }
+}
+
+/// Decrements its counter when dropped, so a runnable that panics is counted out too.
+struct CountOut<'a>(&'a AtomicUsize);
+
+impl Drop for CountOut<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Background workers that start with [`MIN_THREADS`] and grow on demand up to a cap.
+///
+/// Every dispatch leaves at least as many workers as there are unfinished runnables, up to the
+/// cap, so a runnable waits for a worker only when a pool started at the cap would make it wait.
+struct WorkerPool {
+    counts: Arc<WorkerCounts>,
+    max_workers: usize,
+    /// Cloned for each worker. Workers end when the sender is dropped, whether or not this is.
+    receiver: Mutex<PriorityQueueReceiver<RunnableVariant>>,
+    threads: Mutex<Vec<thread::JoinHandle<()>>>,
+}
+
+impl WorkerPool {
+    fn new(receiver: PriorityQueueReceiver<RunnableVariant>, max_workers: usize) -> Self {
+        let pool = Self {
+            counts: Arc::default(),
+            max_workers: max_workers.max(MIN_THREADS),
+            receiver: Mutex::new(receiver),
+            threads: Mutex::default(),
+        };
+        for index in 0..MIN_THREADS {
+            pool.counts.live.fetch_add(1, Ordering::SeqCst);
+            pool.start_worker(index)
+                .expect("failed to start a background worker");
+        }
+        pool
+    }
+
+    /// Counts a runnable in before it is queued, so no worker can count it out first.
+    fn runnable_dispatched(&self) {
+        self.counts.outstanding.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Starts a worker if the runnable just queued would otherwise wait for a busy one.
+    fn grow(&self) {
+        // The common case, once the pool has the size its load needs, takes no lock.
+        if let Some(index) = self.counts.claim_worker(self.max_workers)
+            && let Err(error) = self.start_worker(index)
+        {
+            // The runnable is queued and the running workers still reach it.
+            log::error!("failed to start background worker {index}: {error}");
+        }
+    }
+
+    /// Starts the worker whose slot in `live` the caller has claimed; a failure gives it back.
+    fn start_worker(&self, index: usize) -> std::io::Result<()> {
+        let receiver = self
+            .receiver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let counts = self.counts.clone();
+        let thread = thread::Builder::new()
+            .name(format!("Worker-{index}"))
+            .spawn(move || {
+                let _live = CountOut(&counts.live);
+                for runnable in receiver.iter() {
+                    let _outstanding = CountOut(&counts.outstanding);
+                    let location = runnable.metadata().location;
+                    let spawned = runnable.metadata().spawned;
+                    profiler::update_running_task(spawned, location);
+                    runnable.run();
+                    profiler::save_task_timing();
+                }
+            })
+            .inspect_err(|_| {
+                self.counts.live.fetch_sub(1, Ordering::SeqCst);
+            })?;
+        self.threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(thread);
+        Ok(())
+    }
+}
 
 impl LinuxDispatcher {
     pub fn new(main_sender: PriorityQueueCalloopSender<RunnableVariant>) -> Self {
-        let (background_sender, background_receiver) = PriorityQueueReceiver::new();
-        let thread_count =
-            std::thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
+        let max_workers =
+            thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
+        Self::with_max_workers(main_sender, max_workers)
+    }
 
-        let mut background_threads = (0..thread_count)
-            .map(|i| {
-                let receiver: PriorityQueueReceiver<RunnableVariant> = background_receiver.clone();
-                std::thread::Builder::new()
-                    .name(format!("Worker-{i}"))
-                    .spawn(move || {
-                        for runnable in receiver.iter() {
-                            let location = runnable.metadata().location;
-                            let spawned = runnable.metadata().spawned;
-                            profiler::update_running_task(spawned, location);
-                            runnable.run();
-                            profiler::save_task_timing();
-                        }
-                    })
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
+    fn with_max_workers(
+        main_sender: PriorityQueueCalloopSender<RunnableVariant>,
+        max_workers: usize,
+    ) -> Self {
+        let (background_sender, background_receiver) = PriorityQueueReceiver::new();
+        let workers = WorkerPool::new(background_receiver, max_workers);
 
         let (timer_sender, timer_channel) = calloop::channel::channel::<TimerAfter>();
         let timer_thread = std::thread::Builder::new()
@@ -93,13 +198,12 @@ impl LinuxDispatcher {
             })
             .unwrap();
 
-        background_threads.push(timer_thread);
-
         Self {
             main_sender,
             timer_sender,
             background_sender,
-            _background_threads: background_threads,
+            workers,
+            _timer_thread: timer_thread,
             main_thread_id: thread::current().id(),
         }
     }
@@ -111,9 +215,11 @@ impl PlatformDispatcher for LinuxDispatcher {
     }
 
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
+        self.workers.runnable_dispatched();
         self.background_sender
             .send(priority, runnable)
             .unwrap_or_else(|_| panic!("blocking sender returned without value"));
+        self.workers.grow();
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
@@ -371,3 +477,7 @@ mod tests {
 #[cfg(test)]
 #[path = "dispatcher/fd_lifetime_tests.rs"]
 mod fd_lifetime_tests;
+
+#[cfg(test)]
+#[path = "dispatcher/worker_growth_tests.rs"]
+mod worker_growth_tests;
