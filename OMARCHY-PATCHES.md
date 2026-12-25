@@ -307,3 +307,7 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - The clipboard offer is still read as soon as a selection arrives. A paste returns that
   prefetched content without waiting, and an offer can stop being readable once the window
   loses focus.
+- `WindowOptions::sustain_high_rate_presents` (default `true`) controls whether GPUI keeps
+  re-presenting an unchanged scene during the 1 s `InputRateTracker` sustain window. Setting
+  it to `false` stops redundant idle presents after fast input bursts while preserving active
+  redraws, animations, and the unfocused high-rate throttle exemption.

@@ -1768,19 +1768,22 @@ fn minimum_frame_interval(
 
 impl Default for InputRateTracker {
     fn default() -> Self {
-        Self {
-            timestamps: Vec::new(),
-            window: Duration::from_millis(100),
-            inputs_per_second: 60,
-            sustain_until: Instant::now(),
-            sustain_duration: Duration::from_secs(1),
-        }
+        Self::new(Instant::now())
     }
 }
 
 impl InputRateTracker {
-    pub fn record_input(&mut self) {
-        let now = Instant::now();
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            timestamps: Vec::new(),
+            window: Duration::from_millis(100),
+            inputs_per_second: 60,
+            sustain_until: now,
+            sustain_duration: Duration::from_secs(1),
+        }
+    }
+
+    pub fn record_input(&mut self, now: Instant) {
         self.timestamps.push(now);
         self.prune_old_timestamps(now);
 
@@ -1790,13 +1793,13 @@ impl InputRateTracker {
         }
     }
 
-    pub fn is_high_rate(&self) -> bool {
-        Instant::now() < self.sustain_until
+    pub fn is_high_rate(&self, now: Instant) -> bool {
+        now < self.sustain_until
     }
 
     fn prune_old_timestamps(&mut self, now: Instant) {
         self.timestamps
-            .retain(|&t| now.duration_since(t) <= self.window);
+            .retain(|&t| now.saturating_duration_since(t) <= self.window);
     }
 }
 
@@ -2020,6 +2023,7 @@ impl Window {
             inactive_frame_interval,
             low_power_frame_interval,
             thermal_frame_interval,
+            sustain_high_rate_presents,
             is_resizable,
             is_minimizable,
             display_id,
@@ -2112,7 +2116,9 @@ impl Window {
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
-        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
+        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::new(
+            cx.background_executor().now(),
+        )));
 
         platform_window.request_decorations(window_decorations);
         platform_window.set_background_appearance(window_background);
@@ -2291,6 +2297,7 @@ impl Window {
             let scene_animation_interval = scene_animation_interval.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
+            let background_executor = cx.background_executor().clone();
             let mut deferred_force_render = false;
             let mut frame_pacer = FramePacer::default();
             move |request_frame_options| {
@@ -2391,14 +2398,17 @@ impl Window {
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
-                let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
+                let high_rate_input = input_rate_tracker
+                    .borrow()
+                    .is_high_rate(background_executor.now());
+                let sustain_present = high_rate_input && sustain_high_rate_presents;
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
                     || has_next_frame_callbacks
                     || request_frame_options.require_presentation
                     || needs_present.get()
-                    || high_rate_input;
+                    || sustain_present;
                 let has_frame_demand =
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
@@ -2492,7 +2502,7 @@ impl Window {
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
-                    || high_rate_input;
+                    || sustain_present;
                 if should_draw {
                     measure("frame duration", || {
                         handle
@@ -7756,7 +7766,9 @@ impl Window {
 
         let caused_invalidation = self.invalidator.update_count() > update_count_before;
         if caused_invalidation {
-            self.input_rate_tracker.borrow_mut().record_input();
+            self.input_rate_tracker
+                .borrow_mut()
+                .record_input(cx.background_executor().now());
         }
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
@@ -11317,6 +11329,152 @@ mod tests {
         cx.simulate_window_resize(handle, resized_size);
         cx.run_until_parked();
         assert_eq!(window_state(cx), (false, resized_size, resized_size));
+    }
+
+    #[gpui::test]
+    fn high_rate_input_sustain_presents_option(cx: &mut TestAppContext) {
+        use crate::PlatformWindow as _;
+
+        struct NotifyOnMove;
+        impl Render for NotifyOnMove {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
+            }
+        }
+
+        let move_burst = |platform_window: &mut crate::TestWindow, count: usize| {
+            for i in 0..count {
+                platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(10. + i as f32), px(10.)),
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }));
+            }
+        };
+
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+
+        // With sustain_high_rate_presents disabled, a still window stops presenting once clean.
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(
+                WindowOptions {
+                    sustain_high_rate_presents: false,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| NotifyOnMove),
+            )
+            .expect("open window with sustain disabled");
+        let mut platform_window = cx.test_window(window.into());
+        platform_window.enable_frame_feedback();
+        platform_window.simulate_active_status_change(true);
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+
+        move_burst(&mut platform_window, 6);
+        assert!(platform_window.simulate_scheduled_frame());
+        let committed_after_burst = platform_window.presented_frames().unwrap().committed;
+
+        // Clean follow-up frame must not re-present or re-arm the frame loop.
+        assert!(platform_window.simulate_scheduled_frame());
+        assert_eq!(
+            platform_window.presented_frames().unwrap().committed,
+            committed_after_burst,
+            "sustain_high_rate_presents = false must not re-present a still window"
+        );
+        assert!(!platform_window.frame_scheduled());
+
+        // Real frame demand (animations and dirty inputs) still draws and presents.
+        let ran = Rc::new(Cell::new(false));
+        window
+            .update(cx, {
+                let ran = ran.clone();
+                move |_, window, cx| {
+                    window.on_next_frame(move |_, _| ran.set(true));
+                    cx.notify();
+                }
+            })
+            .unwrap();
+        assert!(platform_window.simulate_scheduled_frame());
+        assert!(ran.get());
+        assert_eq!(
+            platform_window.presented_frames().unwrap().committed,
+            committed_after_burst + 1
+        );
+        assert!(platform_window.simulate_scheduled_frame());
+        assert_eq!(
+            platform_window.presented_frames().unwrap().committed,
+            committed_after_burst + 1
+        );
+        assert!(!platform_window.frame_scheduled());
+
+        // High-rate input on an inactive window still bypasses the inactive throttle for dirty draws.
+        let inactive = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(
+                WindowOptions {
+                    inactive_frame_interval: Some(Duration::from_secs(3600)),
+                    sustain_high_rate_presents: false,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| NotifyOnMove),
+            )
+            .expect("open inactive window");
+        let mut inactive_pw = cx.test_window(inactive.into());
+        inactive_pw.enable_frame_feedback();
+        inactive_pw.simulate_active_status_change(false);
+        inactive_pw.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+        let inactive_before = inactive_pw.presented_frames().unwrap().committed;
+        move_burst(&mut inactive_pw, 6);
+        assert!(inactive_pw.simulate_scheduled_frame());
+        assert_eq!(
+            inactive_pw.presented_frames().unwrap().committed,
+            inactive_before + 1,
+            "high-rate dirty draws on an inactive window must stay unthrottled"
+        );
+        assert!(inactive_pw.simulate_scheduled_frame());
+        assert_eq!(
+            inactive_pw.presented_frames().unwrap().committed,
+            inactive_before + 1
+        );
+        assert!(!inactive_pw.frame_scheduled());
+
+        // Default (sustain_high_rate_presents: true) keeps presenting until the sustain window elapses.
+        let default_win = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(WindowOptions::default(), |_, cx| cx.new(|_| NotifyOnMove))
+            .expect("open default window");
+        let mut default_pw = cx.test_window(default_win.into());
+        default_pw.enable_frame_feedback();
+        default_pw.simulate_active_status_change(true);
+        default_pw.simulate_frame_request(RequestFrameOptions::default());
+
+        move_burst(&mut default_pw, 6);
+        assert!(default_pw.simulate_scheduled_frame());
+        let default_after_burst = default_pw.presented_frames().unwrap().committed;
+        assert!(default_pw.simulate_scheduled_frame());
+        assert_eq!(
+            default_pw.presented_frames().unwrap().committed,
+            default_after_burst + 1,
+            "default sustain_high_rate_presents = true keeps presenting during the sustain window"
+        );
+        assert!(default_pw.frame_scheduled());
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        assert!(default_pw.simulate_scheduled_frame());
+        assert_eq!(
+            default_pw.presented_frames().unwrap().committed,
+            default_after_burst + 1,
+            "sustain must stop once the simulated sustain window expires"
+        );
+        assert!(!default_pw.frame_scheduled());
     }
 
     /// Platforms that stop requesting frames for idle windows (currently web)
