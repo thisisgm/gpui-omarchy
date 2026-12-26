@@ -2,6 +2,9 @@
 mod drag_icon;
 #[path = "input_host.rs"]
 mod input_host;
+#[cfg(test)]
+#[path = "seat_binding_tests.rs"]
+mod seat_binding_tests;
 #[path = "seat_host.rs"]
 mod seat_host;
 use drag_icon::DragIcon;
@@ -436,6 +439,7 @@ pub(crate) struct WaylandClientState {
     pub gpu_context: GpuContext,
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
+    wl_seat_global: Option<u32>,
     wl_pointer: Option<wl_pointer::WlPointer>,
     wl_touch: Option<wl_touch::WlTouch>,
     touch: TouchState<ObjectId>,
@@ -640,6 +644,13 @@ impl WaylandClientStatePtr {
     /// Returns the client, or `None` if it was dropped, for example by a switch to headless mode.
     pub fn try_get_client(&self) -> Option<Rc<RefCell<WaylandClientState>>> {
         self.0.upgrade()
+    }
+
+    /// Returns the currently bound `wl_seat`, or `None` if it has been removed.
+    pub fn current_seat(&self) -> Option<wl_seat::WlSeat> {
+        let client = self.try_get_client()?;
+        let state = client.try_borrow().ok()?;
+        state.wl_seat_global.map(|_| state.wl_seat.clone())
     }
 
     /// The only output, when exactly one is connected.
@@ -1067,10 +1078,6 @@ impl WaylandClientStatePtr {
     pub(super) fn cancel_touch_for_surface(&self, surface: &ObjectId) {
         super::touch_events::focus_lost(self, surface);
     }
-
-    fn dispatch_touch(&self, events: Vec<super::touch::Input<ObjectId>>) {
-        super::touch_events::dispatch(self, events);
-    }
 }
 
 impl WaylandClientState {
@@ -1271,7 +1278,8 @@ impl WaylandConnection {
             .context("failed to initialize Wayland registry")?;
         let qh = event_queue.handle();
 
-        let mut seat: Option<wl_seat::WlSeat> = None;
+        let mut seat: Option<(u32, wl_seat::WlSeat)> = None;
+        let mut seat_version_error: Option<anyhow::Error> = None;
         #[allow(clippy::mutable_key_type)]
         let mut in_progress_outputs = FxHashMap::default();
         #[allow(clippy::mutable_key_type)]
@@ -1282,12 +1290,32 @@ impl WaylandConnection {
             for global in list {
                 match &global.interface[..] {
                     "wl_seat" => {
-                        seat = Some(globals.registry().bind::<wl_seat::WlSeat, _, _>(
-                            global.name,
-                            wl_seat_version(global.version)?,
-                            &qh,
-                            (),
-                        ));
+                        if let Some((bound_name, _)) = &seat {
+                            log::debug!(
+                                "ignoring additional wl_seat global {} (version {}) while bound to global {}",
+                                global.name,
+                                global.version,
+                                bound_name
+                            );
+                        } else {
+                            match wl_seat_version(global.version) {
+                                Ok(version) => {
+                                    seat = Some((
+                                        global.name,
+                                        globals.registry().bind::<wl_seat::WlSeat, _, _>(
+                                            global.name,
+                                            version,
+                                            &qh,
+                                            (),
+                                        ),
+                                    ));
+                                }
+                                Err(error) => {
+                                    log::warn!("ignoring wl_seat global {}: {error}", global.name);
+                                    seat_version_error.get_or_insert(error);
+                                }
+                            }
+                        }
                     }
                     "wl_output" => {
                         let output = globals.registry().bind::<wl_output::WlOutput, _, _>(
@@ -1312,7 +1340,13 @@ impl WaylandConnection {
 
         let (frame_ping, frame_ping_source) =
             calloop::ping::make_ping().context("failed to create Wayland frame ping")?;
-        let seat = seat.context("Wayland compositor does not provide wl_seat")?;
+        let (seat_global, seat) = match seat {
+            Some(seat) => seat,
+            None => match seat_version_error {
+                Some(error) => return Err(error),
+                None => anyhow::bail!("Wayland compositor does not provide wl_seat"),
+            },
+        };
         let foreground_executor = common.borrow().foreground_executor.clone();
         #[cfg(feature = "xdg-portal")]
         let background_executor = common.borrow().background_executor.clone();
@@ -1343,6 +1377,7 @@ impl WaylandConnection {
             gpu_context,
             compositor_gpu,
             wl_seat: seat,
+            wl_seat_global: Some(seat_global),
             wl_pointer: None,
             wl_touch: None,
             touch: TouchState::default(),
@@ -1606,7 +1641,13 @@ impl WaylandConnection {
                         .get(SerialKind::MousePress)
                         .as_raw()
                         .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw());
-                    (serial != 0).then(|| (serial, state.wl_seat.clone()))
+                    (serial != 0)
+                        .then(|| {
+                            state
+                                .wl_seat_global
+                                .map(|_| (serial, state.wl_seat.clone()))
+                        })
+                        .flatten()
                 });
                 (Some(parent), popup_grab.flatten())
             }
@@ -1701,9 +1742,10 @@ impl WaylandConnection {
 
     pub(crate) fn open_uri(&self, uri: &str) {
         let state = self.0.borrow();
-        if let (Some(activation), Some(context)) = (
+        if let (Some(activation), Some(context), Some(_)) = (
             state.globals.activation.clone(),
             state.serial_tracker.activation_context(),
+            state.wl_seat_global,
         ) {
             let token = activation
                 .get_activation_token(&state.globals.qh, PendingActivation::Uri(uri.to_string()));
@@ -1718,9 +1760,10 @@ impl WaylandConnection {
 
     pub(crate) fn reveal_path(&self, path: PathBuf) {
         let state = self.0.borrow();
-        if let (Some(activation), Some(context)) = (
+        if let (Some(activation), Some(context), Some(_)) = (
             state.globals.activation.clone(),
             state.serial_tracker.activation_context(),
+            state.wl_seat_global,
         ) {
             let token =
                 activation.get_activation_token(&state.globals.qh, PendingActivation::Path(path));
@@ -2043,26 +2086,39 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 version,
             } => match &interface[..] {
                 "wl_seat" => {
+                    if let Some(bound_name) = state.wl_seat_global {
+                        log::debug!(
+                            "ignoring additional wl_seat global {} (version {}) while bound to global {}",
+                            name,
+                            version,
+                            bound_name
+                        );
+                        return;
+                    }
                     let Ok(version) = wl_seat_version(version) else {
                         log::error!("ignoring wl_seat below the required version");
                         return;
                     };
-                    if let Some(wl_pointer) = state.wl_pointer.take() {
-                        wl_pointer.release();
+                    let seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    state.wl_seat = seat.clone();
+                    state.wl_seat_global = Some(name);
+                    state.globals.seat = seat.clone();
+                    if let Some(data_device) = state.data_device.take() {
+                        data_device.release();
                     }
-                    if let Some(touch) = state.wl_touch.take() {
-                        touch.release();
+                    state.data_device = state
+                        .globals
+                        .data_device_manager
+                        .as_ref()
+                        .map(|manager| manager.get_data_device(&seat, qh, ()));
+                    if let Some(primary_selection) = state.primary_selection.take() {
+                        primary_selection.destroy();
                     }
-                    let modifiers = state.modifiers;
-                    let (_, events) = state.touch.capability(false, modifiers);
-                    drop(state);
-                    this.dispatch_touch(events);
-                    state = client.borrow_mut();
-                    if let Some(wl_keyboard) = state.wl_keyboard.take() {
-                        wl_keyboard.release();
-                    }
-                    state.wl_seat.release();
-                    state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    state.primary_selection = state
+                        .globals
+                        .primary_selection_manager
+                        .as_ref()
+                        .map(|manager| manager.get_device(&seat, qh, ()));
                 }
                 "wl_output" => {
                     let Ok(version) = wl_output_version(version) else {
@@ -2080,6 +2136,29 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if state.wl_seat_global == Some(name) {
+                    let removed_seat = state.wl_seat.clone();
+                    drop(state);
+                    super::seat_events::capabilities(
+                        this,
+                        &removed_seat,
+                        qh,
+                        wl_seat::Capability::empty(),
+                    );
+                    let mut state = client.borrow_mut();
+                    if state.wl_seat_global == Some(name) && state.wl_seat == removed_seat {
+                        state.wl_seat_global = None;
+                        state.serial_tracker = SerialTracker::new();
+                        if let Some(data_device) = state.data_device.take() {
+                            data_device.release();
+                        }
+                        if let Some(primary_selection) = state.primary_selection.take() {
+                            primary_selection.destroy();
+                        }
+                        state.wl_seat.release();
+                    }
+                    return;
+                }
                 let Some(id) = state.output_globals.remove(&name) else {
                     return;
                 };

@@ -1,0 +1,755 @@
+//! Drives `WaylandConnection::attach` and `wl_registry` dispatch against a mock Wayland
+//! compositor over a `UnixStream::pair()` so seat selection, runtime announcements, and
+//! removal are tested on the real protocol path without a live compositor.
+
+use super::*;
+use std::{
+    collections::HashMap,
+    io::{Read as _, Write as _},
+    os::unix::net::UnixStream,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+use wayland_client::protocol::{
+    wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_display, wl_keyboard,
+    wl_pointer, wl_registry, wl_seat, wl_shm, wl_touch,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1;
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1;
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
+};
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3;
+use wayland_protocols::xdg::shell::client::xdg_wm_base;
+
+#[derive(Clone, Debug)]
+struct GlobalSpec {
+    name: u32,
+    interface: &'static str,
+    version: u32,
+    /// Capabilities advertised immediately after the client binds this `wl_seat`.
+    seat_capabilities: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Trace {
+    seat_binds: Vec<(u32, u32)>,
+    pointer_binds: Vec<u32>,
+    keyboard_binds: Vec<u32>,
+    touch_binds: Vec<u32>,
+    data_device_binds: Vec<u32>,
+    primary_device_binds: Vec<u32>,
+    released_seats: Vec<u32>,
+    released_pointers: Vec<u32>,
+    released_keyboards: Vec<u32>,
+    released_touches: Vec<u32>,
+    released_data_devices: Vec<u32>,
+    destroyed_primary_devices: Vec<u32>,
+}
+
+enum ServerCommand {
+    SendGlobal {
+        spec: GlobalSpec,
+        ack: mpsc::Sender<()>,
+    },
+    SendGlobalRemove {
+        name: u32,
+        ack: mpsc::Sender<()>,
+    },
+    SendSeatCapabilities {
+        global_name: u32,
+        capabilities: u32,
+        ack: mpsc::Sender<()>,
+    },
+    Snapshot(mpsc::Sender<Trace>),
+    Stop,
+}
+
+struct MockCompositor {
+    commands: mpsc::Sender<ServerCommand>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl MockCompositor {
+    fn start(globals: Vec<GlobalSpec>) -> (Self, UnixStream) {
+        let (client_stream, server_stream) = UnixStream::pair().expect("UnixStream::pair");
+        server_stream
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .expect("set_read_timeout");
+        let (tx, rx) = mpsc::channel();
+        let thread = thread::spawn(move || run_mock_compositor(server_stream, globals, rx));
+        (
+            Self {
+                commands: tx,
+                thread: Some(thread),
+            },
+            client_stream,
+        )
+    }
+
+    fn send_global(&self, spec: GlobalSpec) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.commands
+            .send(ServerCommand::SendGlobal { spec, ack: ack_tx })
+            .expect("send global command");
+        ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mock compositor ack");
+    }
+
+    fn send_global_remove(&self, name: u32) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.commands
+            .send(ServerCommand::SendGlobalRemove { name, ack: ack_tx })
+            .expect("send global_remove command");
+        ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mock compositor ack");
+    }
+
+    fn send_seat_capabilities(&self, global_name: u32, capabilities: u32) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.commands
+            .send(ServerCommand::SendSeatCapabilities {
+                global_name,
+                capabilities,
+                ack: ack_tx,
+            })
+            .expect("send seat capabilities command");
+        ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mock compositor ack");
+    }
+
+    fn snapshot(&self) -> Trace {
+        let (tx, rx) = mpsc::channel();
+        self.commands
+            .send(ServerCommand::Snapshot(tx))
+            .expect("send snapshot command");
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("mock compositor snapshot")
+    }
+}
+
+impl Drop for MockCompositor {
+    fn drop(&mut self) {
+        let _ = self.commands.send(ServerCommand::Stop);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn push_message(out: &mut Vec<u8>, object_id: u32, opcode: u16, payload: &[u8]) {
+    let size = (8 + payload.len()) as u32;
+    out.extend_from_slice(&object_id.to_ne_bytes());
+    out.extend_from_slice(&((size << 16) | (opcode as u32)).to_ne_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn push_wl_string(out: &mut Vec<u8>, text: &str) {
+    let bytes = text.as_bytes();
+    let len_with_nul = (bytes.len() + 1) as u32;
+    out.extend_from_slice(&len_with_nul.to_ne_bytes());
+    out.extend_from_slice(bytes);
+    out.push(0);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+}
+
+fn encode_global(registry_id: u32, spec: &GlobalSpec) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&spec.name.to_ne_bytes());
+    push_wl_string(&mut payload, spec.interface);
+    payload.extend_from_slice(&spec.version.to_ne_bytes());
+    let mut msg = Vec::new();
+    push_message(
+        &mut msg,
+        registry_id,
+        wl_registry::EVT_GLOBAL_OPCODE,
+        &payload,
+    );
+    msg
+}
+
+fn encode_global_remove(registry_id: u32, name: u32) -> Vec<u8> {
+    let mut msg = Vec::new();
+    push_message(
+        &mut msg,
+        registry_id,
+        wl_registry::EVT_GLOBAL_REMOVE_OPCODE,
+        &name.to_ne_bytes(),
+    );
+    msg
+}
+
+fn encode_seat_capabilities(seat_oid: u32, capabilities: u32) -> Vec<u8> {
+    let mut msg = Vec::new();
+    push_message(
+        &mut msg,
+        seat_oid,
+        wl_seat::EVT_CAPABILITIES_OPCODE,
+        &capabilities.to_ne_bytes(),
+    );
+    msg
+}
+
+fn encode_callback_done_and_delete(callback_id: u32) -> Vec<u8> {
+    let mut msg = Vec::new();
+    push_message(
+        &mut msg,
+        callback_id,
+        wl_callback::EVT_DONE_OPCODE,
+        &0u32.to_ne_bytes(),
+    );
+    push_message(
+        &mut msg,
+        1,
+        wl_display::EVT_DELETE_ID_OPCODE,
+        &callback_id.to_ne_bytes(),
+    );
+    msg
+}
+
+fn encode_delete_id(object_id: u32) -> Vec<u8> {
+    let mut msg = Vec::new();
+    push_message(
+        &mut msg,
+        1,
+        wl_display::EVT_DELETE_ID_OPCODE,
+        &object_id.to_ne_bytes(),
+    );
+    msg
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_ne_bytes(bytes[offset..offset + 4].try_into().expect("u32"))
+}
+
+fn run_mock_compositor(
+    mut stream: UnixStream,
+    initial_globals: Vec<GlobalSpec>,
+    commands: mpsc::Receiver<ServerCommand>,
+) {
+    let mut globals_by_name: HashMap<u32, GlobalSpec> = initial_globals
+        .iter()
+        .cloned()
+        .map(|spec| (spec.name, spec))
+        .collect();
+    let mut registry_ids: Vec<u32> = Vec::new();
+    let mut seat_objects: HashMap<u32, u32> = HashMap::new();
+    let mut seat_oid_by_global: HashMap<u32, u32> = HashMap::new();
+    let mut pointer_objects: HashMap<u32, u32> = HashMap::new();
+    let mut keyboard_objects: HashMap<u32, u32> = HashMap::new();
+    let mut touch_objects: HashMap<u32, u32> = HashMap::new();
+    let mut data_device_manager_ids: Vec<u32> = Vec::new();
+    let mut data_device_objects: HashMap<u32, u32> = HashMap::new();
+    let mut primary_manager_ids: Vec<u32> = Vec::new();
+    let mut primary_device_objects: HashMap<u32, u32> = HashMap::new();
+    let mut trace = Trace::default();
+    let mut read_buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                ServerCommand::SendGlobal { spec, ack } => {
+                    globals_by_name.insert(spec.name, spec.clone());
+                    for &registry_id in &registry_ids {
+                        let _ = stream.write_all(&encode_global(registry_id, &spec));
+                    }
+                    let _ = stream.flush();
+                    let _ = ack.send(());
+                }
+                ServerCommand::SendGlobalRemove { name, ack } => {
+                    globals_by_name.remove(&name);
+                    for &registry_id in &registry_ids {
+                        let _ = stream.write_all(&encode_global_remove(registry_id, name));
+                    }
+                    let _ = stream.flush();
+                    let _ = ack.send(());
+                }
+                ServerCommand::SendSeatCapabilities {
+                    global_name,
+                    capabilities,
+                    ack,
+                } => {
+                    if let Some(&seat_oid) = seat_oid_by_global.get(&global_name) {
+                        let _ = stream.write_all(&encode_seat_capabilities(seat_oid, capabilities));
+                        let _ = stream.flush();
+                    }
+                    let _ = ack.send(());
+                }
+                ServerCommand::Snapshot(reply) => {
+                    let _ = reply.send(trace.clone());
+                }
+                ServerCommand::Stop => return,
+            }
+        }
+
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => read_buf.extend_from_slice(&chunk[..n]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        }
+
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        while read_buf.len().saturating_sub(cursor) >= 8 {
+            let object_id = read_u32(&read_buf, cursor);
+            let header = read_u32(&read_buf, cursor + 4);
+            let size = (header >> 16) as usize;
+            let opcode = (header & 0xffff) as u16;
+            if size < 8 || read_buf.len() - cursor < size {
+                break;
+            }
+            let payload = &read_buf[cursor + 8..cursor + size];
+            cursor += size;
+
+            if object_id == 1 {
+                match opcode {
+                    wl_display::REQ_SYNC_OPCODE => {
+                        let callback_id = read_u32(payload, 0);
+                        out.extend_from_slice(&encode_callback_done_and_delete(callback_id));
+                    }
+                    wl_display::REQ_GET_REGISTRY_OPCODE => {
+                        let registry_id = read_u32(payload, 0);
+                        registry_ids.push(registry_id);
+                        for spec in &initial_globals {
+                            out.extend_from_slice(&encode_global(registry_id, spec));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if registry_ids.contains(&object_id) && opcode == wl_registry::REQ_BIND_OPCODE {
+                let name = read_u32(payload, 0);
+                let str_len = read_u32(payload, 4) as usize;
+                let iface = std::str::from_utf8(&payload[8..8 + str_len.saturating_sub(1)])
+                    .unwrap_or_default();
+                let padded = (str_len + 3) & !3;
+                let version = read_u32(payload, 8 + padded);
+                let new_id = read_u32(payload, 12 + padded);
+                match iface {
+                    "wl_seat" => {
+                        trace.seat_binds.push((name, version));
+                        seat_objects.insert(new_id, name);
+                        seat_oid_by_global.insert(name, new_id);
+                        if let Some(caps) = globals_by_name
+                            .get(&name)
+                            .and_then(|spec| spec.seat_capabilities)
+                        {
+                            out.extend_from_slice(&encode_seat_capabilities(new_id, caps));
+                        }
+                    }
+                    "wl_data_device_manager" => {
+                        data_device_manager_ids.push(new_id);
+                    }
+                    "zwp_primary_selection_device_manager_v1" => {
+                        primary_manager_ids.push(new_id);
+                    }
+                    _ => {}
+                }
+            } else if let Some(&global_name) = seat_objects.get(&object_id) {
+                match opcode {
+                    wl_seat::REQ_GET_POINTER_OPCODE => {
+                        let new_id = read_u32(payload, 0);
+                        pointer_objects.insert(new_id, global_name);
+                        trace.pointer_binds.push(global_name);
+                    }
+                    wl_seat::REQ_GET_KEYBOARD_OPCODE => {
+                        let new_id = read_u32(payload, 0);
+                        keyboard_objects.insert(new_id, global_name);
+                        trace.keyboard_binds.push(global_name);
+                    }
+                    wl_seat::REQ_GET_TOUCH_OPCODE => {
+                        let new_id = read_u32(payload, 0);
+                        touch_objects.insert(new_id, global_name);
+                        trace.touch_binds.push(global_name);
+                    }
+                    wl_seat::REQ_RELEASE_OPCODE => {
+                        trace.released_seats.push(global_name);
+                        seat_objects.remove(&object_id);
+                        out.extend_from_slice(&encode_delete_id(object_id));
+                    }
+                    _ => {}
+                }
+            } else if let Some(&global_name) = pointer_objects.get(&object_id) {
+                if opcode == wl_pointer::REQ_RELEASE_OPCODE {
+                    trace.released_pointers.push(global_name);
+                    pointer_objects.remove(&object_id);
+                    out.extend_from_slice(&encode_delete_id(object_id));
+                }
+            } else if let Some(&global_name) = keyboard_objects.get(&object_id) {
+                if opcode == wl_keyboard::REQ_RELEASE_OPCODE {
+                    trace.released_keyboards.push(global_name);
+                    keyboard_objects.remove(&object_id);
+                    out.extend_from_slice(&encode_delete_id(object_id));
+                }
+            } else if let Some(&global_name) = touch_objects.get(&object_id) {
+                if opcode == wl_touch::REQ_RELEASE_OPCODE {
+                    trace.released_touches.push(global_name);
+                    touch_objects.remove(&object_id);
+                    out.extend_from_slice(&encode_delete_id(object_id));
+                }
+            } else if data_device_manager_ids.contains(&object_id)
+                && opcode == wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE
+            {
+                let new_id = read_u32(payload, 0);
+                let seat_oid = read_u32(payload, 4);
+                if let Some(&global_name) = seat_objects.get(&seat_oid) {
+                    data_device_objects.insert(new_id, global_name);
+                    trace.data_device_binds.push(global_name);
+                }
+            } else if let Some(&global_name) = data_device_objects.get(&object_id) {
+                if opcode == wl_data_device::REQ_RELEASE_OPCODE {
+                    trace.released_data_devices.push(global_name);
+                    data_device_objects.remove(&object_id);
+                    out.extend_from_slice(&encode_delete_id(object_id));
+                }
+            } else if primary_manager_ids.contains(&object_id)
+                && opcode == zwp_primary_selection_device_manager_v1::REQ_GET_DEVICE_OPCODE
+            {
+                let new_id = read_u32(payload, 0);
+                let seat_oid = read_u32(payload, 4);
+                if let Some(&global_name) = seat_objects.get(&seat_oid) {
+                    primary_device_objects.insert(new_id, global_name);
+                    trace.primary_device_binds.push(global_name);
+                }
+            } else if let Some(&global_name) = primary_device_objects.get(&object_id) {
+                if opcode == zwp_primary_selection_device_v1::REQ_DESTROY_OPCODE {
+                    trace.destroyed_primary_devices.push(global_name);
+                    primary_device_objects.remove(&object_id);
+                    out.extend_from_slice(&encode_delete_id(object_id));
+                }
+            }
+        }
+        read_buf.drain(..cursor);
+        if !out.is_empty() {
+            let _ = stream.write_all(&out);
+            let _ = stream.flush();
+        }
+    }
+}
+
+fn required_non_seat_globals() -> Vec<GlobalSpec> {
+    vec![
+        GlobalSpec {
+            name: 10,
+            interface: "wl_compositor",
+            version: wl_compositor::WlCompositor::interface().version.min(5),
+            seat_capabilities: None,
+        },
+        GlobalSpec {
+            name: 11,
+            interface: "wl_shm",
+            version: wl_shm::WlShm::interface().version,
+            seat_capabilities: None,
+        },
+        GlobalSpec {
+            name: 12,
+            interface: "xdg_wm_base",
+            version: xdg_wm_base::XdgWmBase::interface().version.min(5),
+            seat_capabilities: None,
+        },
+        GlobalSpec {
+            name: 13,
+            interface: "wl_data_device_manager",
+            version: WL_DATA_DEVICE_MANAGER_VERSION,
+            seat_capabilities: None,
+        },
+        GlobalSpec {
+            name: 14,
+            interface: "zwp_primary_selection_device_manager_v1",
+            version: 1,
+            seat_capabilities: None,
+        },
+        GlobalSpec {
+            name: 15,
+            interface: "wp_cursor_shape_manager_v1",
+            version: wp_cursor_shape_manager_v1::WpCursorShapeManagerV1::interface().version,
+            seat_capabilities: None,
+        },
+        GlobalSpec {
+            name: 16,
+            interface: "zwp_pointer_gestures_v1",
+            version: zwp_pointer_gestures_v1::ZwpPointerGesturesV1::interface().version,
+            seat_capabilities: None,
+        },
+        GlobalSpec {
+            name: 17,
+            interface: "zwp_text_input_manager_v3",
+            version: zwp_text_input_manager_v3::ZwpTextInputManagerV3::interface().version,
+            seat_capabilities: None,
+        },
+    ]
+}
+
+fn seat_global(name: u32, version: u32, caps: wl_seat::Capability) -> GlobalSpec {
+    GlobalSpec {
+        name,
+        interface: "wl_seat",
+        version,
+        seat_capabilities: Some(caps.bits()),
+    }
+}
+
+struct SyncNoop;
+delegate_noop!(SyncNoop: ignore wl_callback::WlCallback);
+
+fn sync_and_pump(connection: &WaylandConnection, event_loop: &mut calloop::EventLoop<'static, ()>) {
+    let conn = {
+        let state = connection.0.borrow();
+        let backend = state
+            .globals
+            .shm
+            .backend()
+            .upgrade()
+            .expect("live Wayland backend");
+        Connection::from_backend(backend)
+    };
+    for _ in 0..3 {
+        event_loop
+            .dispatch(Some(Duration::from_millis(5)), &mut ())
+            .expect("dispatch event loop");
+        let mut queue = conn.new_event_queue::<SyncNoop>();
+        let _cb = conn.display().sync(&queue.handle(), ());
+        queue.roundtrip(&mut SyncNoop).expect("roundtrip");
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut ())
+            .expect("dispatch pending");
+    }
+}
+
+fn attach_mock(
+    globals: Vec<GlobalSpec>,
+) -> anyhow::Result<(
+    MockCompositor,
+    calloop::EventLoop<'static, ()>,
+    WaylandConnection,
+)> {
+    let (compositor, stream) = MockCompositor::start(globals);
+    let mut event_loop = calloop::EventLoop::<()>::try_new().expect("EventLoop::try_new");
+    let (common, _main_rx, _power_rx) = LinuxCommon::new(event_loop.get_signal());
+    let common = Rc::new(RefCell::new(common));
+    let environment = GraphicalEnvironment::default();
+    let connection = WaylandConnection::attach(
+        event_loop.handle(),
+        common,
+        &environment,
+        Some(stream),
+        None,
+    )?;
+    sync_and_pump(&connection, &mut event_loop);
+    Ok((compositor, event_loop, connection))
+}
+
+#[test]
+fn startup_binds_only_the_first_wl_seat_global() {
+    let mut globals = required_non_seat_globals();
+    let kbd_ptr = wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer;
+    globals.push(seat_global(1, 9, kbd_ptr));
+    globals.push(seat_global(74, 9, kbd_ptr));
+    globals.push(seat_global(75, 9, kbd_ptr));
+
+    let (compositor, mut event_loop, connection) =
+        attach_mock(globals).expect("attach with three seats");
+    sync_and_pump(&connection, &mut event_loop);
+
+    let trace = compositor.snapshot();
+    assert_eq!(
+        trace.seat_binds,
+        vec![(1, 9)],
+        "only the first wl_seat global must be bound"
+    );
+    assert_eq!(trace.keyboard_binds, vec![1]);
+    assert_eq!(trace.pointer_binds, vec![1]);
+    assert_eq!(trace.data_device_binds, vec![1]);
+    assert_eq!(trace.primary_device_binds, vec![1]);
+    assert!(trace.released_seats.is_empty());
+    assert!(trace.released_keyboards.is_empty());
+    assert!(trace.released_pointers.is_empty());
+
+    let state = connection.0.borrow();
+    assert_eq!(state.wl_seat_global, Some(1));
+    assert!(state.wl_keyboard.is_some());
+    assert!(state.wl_pointer.is_some());
+    assert!(state.cursor_shape_device.is_some());
+    assert!(state.pinch_gesture.is_some());
+    assert!(state.text_input.is_some());
+    assert!(state.data_device.is_some());
+    assert!(state.primary_selection.is_some());
+}
+
+#[test]
+fn runtime_additional_wl_seat_is_ignored_without_releasing_input() {
+    let mut globals = required_non_seat_globals();
+    let all_caps =
+        wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer | wl_seat::Capability::Touch;
+    globals.push(seat_global(1, 9, all_caps));
+
+    let (compositor, mut event_loop, connection) =
+        attach_mock(globals).expect("attach with one seat");
+
+    compositor.send_global(seat_global(74, 9, all_caps));
+    compositor.send_global(seat_global(75, 9, all_caps));
+    sync_and_pump(&connection, &mut event_loop);
+
+    let trace = compositor.snapshot();
+    assert_eq!(trace.seat_binds, vec![(1, 9)]);
+    assert_eq!(trace.keyboard_binds, vec![1]);
+    assert_eq!(trace.pointer_binds, vec![1]);
+    assert_eq!(trace.touch_binds, vec![1]);
+    assert!(trace.released_seats.is_empty());
+    assert!(trace.released_keyboards.is_empty());
+    assert!(trace.released_pointers.is_empty());
+    assert!(trace.released_touches.is_empty());
+    assert!(trace.released_data_devices.is_empty());
+    assert!(trace.destroyed_primary_devices.is_empty());
+
+    // Removing an ignored secondary seat must not disturb the bound seat.
+    compositor.send_global_remove(74);
+    sync_and_pump(&connection, &mut event_loop);
+    let after_secondary_remove = compositor.snapshot();
+    assert!(after_secondary_remove.released_seats.is_empty());
+    assert!(connection.0.borrow().wl_pointer.is_some());
+    assert!(connection.0.borrow().wl_keyboard.is_some());
+    assert!(connection.0.borrow().wl_touch.is_some());
+}
+
+#[test]
+fn startup_skips_unsupported_seat_versions_when_a_supported_seat_exists() {
+    let kbd_ptr = wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer;
+
+    // A later unsupported seat must not fail startup when the first seat is valid.
+    let mut valid_first = required_non_seat_globals();
+    valid_first.push(seat_global(1, 9, kbd_ptr));
+    valid_first.push(seat_global(2, 4, kbd_ptr));
+    let (compositor, _event_loop, _connection) =
+        attach_mock(valid_first).expect("valid seat before unsupported seat");
+    assert_eq!(compositor.snapshot().seat_binds, vec![(1, 9)]);
+
+    // An earlier unsupported seat is skipped in favor of the first supported one.
+    let mut valid_second = required_non_seat_globals();
+    valid_second.push(seat_global(1, 4, kbd_ptr));
+    valid_second.push(seat_global(2, 9, kbd_ptr));
+    let (compositor, _event_loop, _connection) =
+        attach_mock(valid_second).expect("supported seat after unsupported seat");
+    assert_eq!(compositor.snapshot().seat_binds, vec![(2, 9)]);
+
+    // Only an unsupported seat still reports the version error.
+    let mut only_old = required_non_seat_globals();
+    only_old.push(seat_global(1, 4, kbd_ptr));
+    let err = attach_mock(only_old)
+        .err()
+        .expect("only unsupported seat must fail");
+    assert!(
+        err.to_string().contains("wl_seat below required version"),
+        "unexpected error: {err:#}"
+    );
+
+    // No wl_seat global reports the missing seat error.
+    let err = attach_mock(required_non_seat_globals())
+        .err()
+        .expect("missing wl_seat must fail");
+    assert!(
+        err.to_string()
+            .contains("Wayland compositor does not provide wl_seat"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn removing_the_bound_seat_releases_its_devices_and_allows_rebinding() {
+    let mut globals = required_non_seat_globals();
+    let all_caps =
+        wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer | wl_seat::Capability::Touch;
+    globals.push(seat_global(1, 9, all_caps));
+
+    let (compositor, mut event_loop, connection) =
+        attach_mock(globals).expect("attach with one seat");
+    let client_ptr = WaylandClientStatePtr(Rc::downgrade(&connection.0));
+    let original_seat = client_ptr
+        .current_seat()
+        .expect("bound seat should be available");
+    connection
+        .0
+        .borrow_mut()
+        .serial_tracker
+        .update(SerialKind::MousePress, 42);
+
+    compositor.send_global_remove(1);
+    sync_and_pump(&connection, &mut event_loop);
+
+    // Late capabilities on the removed seat must not re-bind anything.
+    compositor.send_seat_capabilities(1, all_caps.bits());
+    sync_and_pump(&connection, &mut event_loop);
+
+    let after_remove = compositor.snapshot();
+    assert_eq!(after_remove.released_seats, vec![1]);
+    assert_eq!(after_remove.released_keyboards, vec![1]);
+    assert_eq!(after_remove.released_pointers, vec![1]);
+    assert_eq!(after_remove.released_touches, vec![1]);
+    assert_eq!(after_remove.released_data_devices, vec![1]);
+    assert_eq!(after_remove.destroyed_primary_devices, vec![1]);
+    assert!(client_ptr.current_seat().is_none());
+    {
+        let state = connection.0.borrow();
+        assert_eq!(state.wl_seat_global, None);
+        assert_eq!(state.serial_tracker.get(SerialKind::MousePress).as_raw(), 0);
+        assert!(state.wl_keyboard.is_none());
+        assert!(state.wl_pointer.is_none());
+        assert!(state.wl_touch.is_none());
+        assert!(state.cursor_shape_device.is_none());
+        assert!(state.pinch_gesture.is_none());
+        assert!(state.text_input.is_none());
+        assert!(state.data_device.is_none());
+        assert!(state.primary_selection.is_none());
+    }
+
+    // An unsupported replacement seat is ignored while unbound.
+    let kbd_ptr = wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer;
+    compositor.send_global(seat_global(98, 4, kbd_ptr));
+    sync_and_pump(&connection, &mut event_loop);
+    assert!(client_ptr.current_seat().is_none());
+
+    // A replacement wl_seat arriving after removal is bound and becomes active.
+    compositor.send_global(seat_global(99, 9, kbd_ptr));
+    sync_and_pump(&connection, &mut event_loop);
+
+    // Once rebound, further seats are ignored again.
+    compositor.send_global(seat_global(100, 9, kbd_ptr));
+    sync_and_pump(&connection, &mut event_loop);
+
+    let after_rebind = compositor.snapshot();
+    assert_eq!(after_rebind.seat_binds, vec![(1, 9), (99, 9)]);
+    assert_eq!(after_rebind.keyboard_binds, vec![1, 99]);
+    assert_eq!(after_rebind.pointer_binds, vec![1, 99]);
+    assert_eq!(after_rebind.data_device_binds, vec![1, 99]);
+    assert_eq!(after_rebind.primary_device_binds, vec![1, 99]);
+    assert_eq!(after_rebind.released_seats, vec![1]);
+    let rebound_seat = client_ptr
+        .current_seat()
+        .expect("replacement seat should be available");
+    assert_ne!(rebound_seat, original_seat);
+    {
+        let state = connection.0.borrow();
+        assert_eq!(state.wl_seat_global, Some(99));
+        assert!(state.wl_keyboard.is_some());
+        assert!(state.wl_pointer.is_some());
+        assert!(state.cursor_shape_device.is_some());
+        assert!(state.pinch_gesture.is_some());
+        assert!(state.text_input.is_some());
+        assert!(state.data_device.is_some());
+        assert!(state.primary_selection.is_some());
+    }
+}
