@@ -311,3 +311,15 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   re-presenting an unchanged scene during the 1 s `InputRateTracker` sustain window. Setting
   it to `false` stops redundant idle presents after fast input bursts while preserving active
   redraws, animations, and the unfocused high-rate throttle exemption.
+- X11 requests XKB detectable auto-repeat. When enabled, GPUI marks presses as held
+  until release and preserves the flag when an input method returns a key press.
+  Windows select `KeymapState`, so the server reports the keys that are down each time
+  the focus or the pointer enters. Keys released elsewhere are dropped, and keys still
+  down stay held. A key pressed elsewhere is held from its first repeat only when the
+  focus moved without a grab, because a grab can replay a fresh press. Without
+  detectable auto-repeat or these reports, GPUI reports presses as fresh.
+  A press that another program sends to a window is fresh and changes no hold. GPUI
+  keeps the last 256 runs of repeats that an input method has not answered. A late answer
+  from the time of older runs reads as held.
+  Two more exceptions: on rootless Xwayland a hold across a workspace switch can give one more
+  fresh press, and under twm a key released outside during a mouse drag reads as held once.
