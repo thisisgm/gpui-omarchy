@@ -3134,6 +3134,13 @@ pub struct WindowOptions {
     /// The longest applicable interval wins; mandatory platform presentations bypass all limits.
     pub thermal_frame_interval: Option<Duration>,
 
+    /// Whether to keep presenting unchanged frames briefly after sustained high-rate
+    /// input to prevent a variable-refresh display from dropping its refresh rate.
+    ///
+    /// Defaults to `true`. Set to `false` where the compositor or display manages
+    /// refresh rates without idle keepalive frames.
+    pub sustain_high_rate_presents: bool,
+
     /// Whether the window should be resizable by the user
     pub is_resizable: bool,
 
@@ -3297,6 +3304,7 @@ impl Default for WindowOptions {
             inactive_frame_interval: Some(Duration::from_micros(33_333)),
             low_power_frame_interval: Some(Duration::from_micros(33_333)),
             thermal_frame_interval: Some(Duration::from_micros(16_667)),
+            sustain_high_rate_presents: true,
             is_resizable: true,
             is_minimizable: true,
             display_id: None,
