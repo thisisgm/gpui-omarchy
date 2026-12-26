@@ -1,6 +1,7 @@
 mod client;
 mod display;
 mod event;
+mod key_repeat;
 mod selection;
 mod selection_wire;
 mod window;
