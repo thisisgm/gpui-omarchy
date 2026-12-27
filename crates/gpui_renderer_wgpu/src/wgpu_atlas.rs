@@ -761,15 +761,44 @@ mod tests {
         queue.submit([encoder.finish()]);
     }
 
-    fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+    /// Fails the test on drop if its thread raised a validation error. The device is shared, so its
+    /// own error record also holds errors other tests raise on purpose; error scopes are per thread.
+    struct ValidationCheck(Option<wgpu::ErrorScopeGuard>);
+
+    impl Drop for ValidationCheck {
+        fn drop(&mut self) {
+            let error = self.0.take().and_then(|scope| gpui::block_on(scope.pop()));
+            if !std::thread::panicking() {
+                assert!(error.is_none(), "wgpu validation error: {error:?}");
+            }
+        }
+    }
+
+    fn test_device_and_queue()
+    -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>, ValidationCheck)> {
         // Avoid racing Vulkan debug-object naming against other tests destroying instances.
         let (context, _) = WgpuContext::new_headless()?;
-        Ok((context.device, context.queue))
+        let scope = context
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
+        Ok((context.device, context.queue, ValidationCheck(Some(scope))))
+    }
+
+    #[test]
+    #[should_panic(expected = "wgpu validation error")]
+    fn atlas_tests_fail_on_validation_errors() {
+        let gpu = test_device_and_queue().unwrap();
+        let _ = gpu.0.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::empty(),
+            mapped_at_creation: false,
+        });
     }
 
     #[test]
     fn before_frame_skips_uploads_for_removed_texture() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
 
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         let key = AtlasKey::Image(RenderImageParams {
@@ -793,7 +822,7 @@ mod tests {
 
     #[test]
     fn remove_deallocates_tile_space_for_reuse() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
         let small = Size {
@@ -840,7 +869,7 @@ mod tests {
 
     #[test]
     fn reused_texture_id_has_new_generation() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         let size = Size {
             width: DevicePixels(700),
@@ -934,7 +963,7 @@ mod tests {
     #[test]
     fn removing_a_glyph_tile_whose_region_goes_to_another_glyph_changes_the_generation()
     -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         let old = insert_square(&atlas, glyph_key(1, false), 1);
         flush(&atlas);
@@ -957,7 +986,7 @@ mod tests {
 
     #[test]
     fn removing_an_image_tile_keeps_the_generation_and_every_glyph_region() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         let image = |id| {
             AtlasKey::Image(RenderImageParams {
@@ -1005,7 +1034,7 @@ mod tests {
 
     #[test]
     fn only_uploads_above_the_threshold_take_their_own_buffer() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         // 1024x1024 pads to exactly 4 MiB; 1100 px rows pad from 4,400 to 4,608 bytes.
         for (image_id, width, height, staged_directly) in [
@@ -1043,7 +1072,7 @@ mod tests {
 
     #[test]
     fn oversized_tiles_use_dedicated_exact_size_textures() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
         let wide = Size {
@@ -1098,7 +1127,7 @@ mod tests {
 
     #[test]
     fn transient_and_small_keeper_cycles_do_not_fragment_pages() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
         let make_key = |image_id: usize| {
@@ -1151,7 +1180,7 @@ mod tests {
 
     #[test]
     fn remove_cancels_pending_upload_on_shared_packed_texture() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
         let keeper_key = AtlasKey::Image(RenderImageParams {
@@ -1188,7 +1217,7 @@ mod tests {
 
     #[test]
     fn tiny_tile_churn_does_not_overlap_live_tile() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
         let total = 65_535usize;
@@ -1277,7 +1306,7 @@ mod tests {
 
     #[test]
     fn clear_reports_glyphs_invalidated_once() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
+        let (device, queue, _validation) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
         assert!(!atlas.take_glyphs_invalidated());

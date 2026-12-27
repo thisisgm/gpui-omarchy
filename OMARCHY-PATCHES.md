@@ -374,3 +374,4 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   On Vulkan Loader 1.4.309, parallel Vulkan device teardown could crash
   another atlas test in `vkSetDebugUtilsObjectNameEXT` during device creation.
   Each test still owns its atlas, and both Vulkan cache layers stay enabled.
+  Each atlas test also fails on wgpu validation errors its own thread raises.
