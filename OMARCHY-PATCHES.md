@@ -362,7 +362,8 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - [#812](https://github.com/zed-industries/gpui/pull/812) by Lukas Wirth
   projects the box onto the CSS gradient direction, so a wide or tall box
   does not skew the angle. Equal and reversed stops switch colors at the
-  first stop.
+  first stop. The fork uses exact unit vectors at 0, 90, 180, and 270 degrees,
+  so a row or column of pixels that lies on such a stop is one color.
 - [#928](https://github.com/zed-industries/gpui/pull/928) by skidium
   applies the CSS corner growth rule to positive and negative spread for drop
   and inset shadows. Sharp corners stay sharp and radii are clamped at zero.

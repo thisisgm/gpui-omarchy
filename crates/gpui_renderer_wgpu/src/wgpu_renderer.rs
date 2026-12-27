@@ -4109,6 +4109,69 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn headless_cardinal_hard_stops_never_split_a_line() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        // Odd sizes put a whole line of pixel centers on the 0.5 stop.
+        const LONG: u32 = 257;
+        const SHORT: u32 = 9;
+        const CENTER: u32 = SHORT / 2;
+        let is_close = |actual: [u8; 4], expected: [u8; 4]| {
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= 3)
+        };
+        let mut failures = Vec::new();
+        for angle in [0., 90., 180., 270., -90., 450.] {
+            let vertical = angle == 0. || angle == 180.;
+            let (width, height) = if vertical {
+                (LONG, SHORT)
+            } else {
+                (SHORT, LONG)
+            };
+            // Whether progress grows with the coordinate across the line.
+            let forward = angle == 90. || angle == 180. || angle == 450.;
+            for end in [0.5, 0.2] {
+                let mut scene = Scene::default();
+                let mut quad = solid_quad(0., 0., width as f32, height as f32, gpui::black());
+                quad.background = linear_gradient(
+                    angle,
+                    linear_color_stop(gpui::red(), 0.5),
+                    linear_color_stop(gpui::blue(), end),
+                );
+                scene.insert_primitive(quad);
+                scene.finish();
+                let image = renderer
+                    .render_scene_to_image(&scene, device_size(width as i32, height as i32))?;
+                for (line, expected) in [
+                    (CENTER - 1, if forward { RED } else { BLUE }),
+                    (CENTER, BLUE),
+                    (CENTER + 1, if forward { BLUE } else { RED }),
+                ] {
+                    let wrong = (0..LONG)
+                        .filter(|&along| {
+                            let (x, y) = if vertical {
+                                (along, line)
+                            } else {
+                                (line, along)
+                            };
+                            !is_close(image.get_pixel(x, y).0, expected)
+                        })
+                        .count();
+                    if wrong > 0 {
+                        failures.push(format!(
+                            "{angle} degrees, stops 0.5 and {end}, line {line}: {wrong} of {LONG}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "wrong pixels: {failures:#?}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn headless_shadows_dither_fractional_alpha_and_preserve_endpoints() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let mut scene = Scene::default();

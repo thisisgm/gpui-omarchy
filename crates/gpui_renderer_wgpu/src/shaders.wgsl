@@ -440,6 +440,27 @@ fn dither_offset(position: vec2<f32>) -> f32 {
     return (f32(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+// The unit vector of a CSS gradient angle: 0 degrees points up and angles grow clockwise.
+fn gradient_direction(degrees: f32) -> vec2<f32> {
+    let turn = degrees % 360.0;
+    // Exact along the axes, where sine and cosine noise would split the row or
+    // column that lies on a hard stop between both colors.
+    if (turn == 0.0) {
+        return vec2<f32>(0.0, -1.0);
+    }
+    if (turn == 90.0 || turn == -270.0) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    if (abs(turn) == 180.0) {
+        return vec2<f32>(0.0, 1.0);
+    }
+    if (turn == 270.0 || turn == -90.0) {
+        return vec2<f32>(-1.0, 0.0);
+    }
+    let radians = (turn - 90.0) * (M_PI_F / 180.0);
+    return vec2<f32>(cos(radians), sin(radians));
+}
+
 fn background_color(prepared: PreparedBackground, background: Background, bounds: Bounds,
     position: vec2<f32>) -> vec4<f32> {
     var color = prepared.color0;
@@ -449,10 +470,7 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
 
     switch (prepared.tag) {
         case 1u: {
-            // -90 degrees to match the CSS gradient angle.
-            let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0)
-                * (M_PI_F / 180.0);
-            let direction = vec2<f32>(cos(radians), sin(radians));
+            let direction = gradient_direction(background.gradient_angle_or_pattern_height);
             let extent = dot(abs(direction), bounds.size);
             var t = 0.0;
             if (extent > 0.0) {
