@@ -309,17 +309,11 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
                 updated_at: now,
             });
 
-            let elapsed = now
-                .saturating_duration_since(state.updated_at)
-                .as_secs_f32();
-            match state.playback {
-                SpringPlayback::Running => {
-                    state.spring = state.config.step(state.spring, state.target, elapsed);
-                }
-                SpringPlayback::Paused
-                | SpringPlayback::Stopped
-                | SpringPlayback::Completed
-                | SpringPlayback::Cancelled => {}
+            let elapsed = now.saturating_duration_since(state.updated_at);
+            if state.playback == SpringPlayback::Running && !elapsed.is_zero() {
+                state.spring = state
+                    .config
+                    .step(state.spring, state.target, elapsed.as_secs_f32());
             }
 
             state.config = self.config;

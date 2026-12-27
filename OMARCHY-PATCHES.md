@@ -351,16 +351,17 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   shadow, underline, and polychrome sprite instance data in flat varyings.
   Both WGSL instance transports use these varyings, including the native
   storage-buffer shader compiled to SPIR-V by Naga.
-- [#812](https://github.com/zed-industries/gpui/pull/812) projects the box onto
-  the CSS gradient direction, so a wide or tall box does not skew the angle.
-  Equal and reversed stops switch colors at the first stop.
-- [#928](https://github.com/zed-industries/gpui/pull/928) applies the CSS
-  corner growth rule to positive and negative spread for drop and inset
-  shadows. Sharp corners stay sharp and radii are clamped at zero.
+- [#812](https://github.com/zed-industries/gpui/pull/812) by Lukas Wirth
+  projects the box onto the CSS gradient direction, so a wide or tall box
+  does not skew the angle. Equal and reversed stops switch colors at the
+  first stop.
+- [#928](https://github.com/zed-industries/gpui/pull/928) by skidium
+  applies the CSS corner growth rule to positive and negative spread for drop
+  and inset shadows. Sharp corners stay sharp and radii are clamped at zero.
 - The wgpu shadow fragment shader adds a Bayer offset of up to 0.5/255 to
   fractional final alpha before blending. Fully transparent and fully opaque
   pixels retain their alpha. Black shadow RGB stays black.
 - The wgpu atlas tests share the renderer tests' persistent headless device.
-  On Vulkan Loader 1.4.309, parallel Vulkan instance teardown could crash
+  On Vulkan Loader 1.4.309, parallel Vulkan device teardown could crash
   another atlas test in `vkSetDebugUtilsObjectNameEXT` during device creation.
   Each test still owns its atlas, and both Vulkan cache layers stay enabled.
