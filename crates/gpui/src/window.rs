@@ -1661,6 +1661,7 @@ pub struct Window {
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     pub(crate) viewport_size: Size<Pixels>,
     layout_engine: Option<TaffyLayoutEngine>,
+    prepaint_layout_id: Option<LayoutId>,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
@@ -2960,6 +2961,7 @@ impl Window {
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
+            prepaint_layout_id: None,
             root: None,
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
@@ -7266,6 +7268,30 @@ impl Window {
         let mut layout_engine = self.layout_engine.take().unwrap();
         layout_engine.compute_layout(layout_id, available_space, self, cx);
         self.layout_engine = Some(layout_engine);
+    }
+
+    /// Marks `layout_id` as the element being prepainted, so its resolved padding can be read.
+    #[inline]
+    pub(crate) fn with_prepaint_layout<R>(
+        &mut self,
+        layout_id: LayoutId,
+        prepaint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let parent = self.prepaint_layout_id.replace(layout_id);
+        let result = prepaint(self);
+        self.prepaint_layout_id = parent;
+        result
+    }
+
+    pub(crate) fn element_padding(&mut self) -> Edges<Pixels> {
+        let layout_id = self
+            .prepaint_layout_id
+            .expect("element padding requires prepaint");
+        let scale_factor = self.scale_factor();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .snapped_padding(layout_id, scale_factor)
     }
 
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by

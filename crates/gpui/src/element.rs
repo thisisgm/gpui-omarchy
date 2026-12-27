@@ -483,14 +483,16 @@ impl<E: Element> Drawable<E> {
 
                 let node_id = window.next_frame.dispatch_tree.push_node();
                 let mirror_hitbox_start = window.next_frame.hitboxes.len();
-                let mut prepaint = self.element.prepaint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    window,
-                    cx,
-                );
+                let mut prepaint = window.with_prepaint_layout(layout_id, |window| {
+                    self.element.prepaint(
+                        global_id.as_ref(),
+                        inspector_id.as_ref(),
+                        bounds,
+                        &mut request_layout,
+                        window,
+                        cx,
+                    )
+                });
                 window.next_frame.dispatch_tree.pop_node();
 
                 let a11y_node_index = if let Some((a11y_node_id, initial_rect)) = pushed_a11y_node {
