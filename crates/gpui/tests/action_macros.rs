@@ -53,3 +53,28 @@ fn test_action_macros() {
         }
     }
 }
+
+#[test]
+fn derive_action_builds_empty_structs() {
+    #[derive(Clone, PartialEq, Action)]
+    #[action(namespace = test_only)]
+    struct Unit;
+
+    #[derive(Clone, PartialEq, Action)]
+    #[action(namespace = test_only)]
+    struct Braced {}
+
+    #[derive(Clone, PartialEq, Action)]
+    #[action(namespace = test_only)]
+    struct Tuple();
+
+    fn assert_builds<A: Action>(expected: A) {
+        let action = A::build(serde_json::json!({})).unwrap();
+        assert!(action.partial_eq(&expected));
+        assert!(A::action_json_schema(&mut schemars::SchemaGenerator::default()).is_none());
+    }
+
+    assert_builds(Unit);
+    assert_builds(Braced {});
+    assert_builds(Tuple());
+}
