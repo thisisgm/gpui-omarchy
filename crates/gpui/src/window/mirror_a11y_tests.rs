@@ -174,6 +174,57 @@ fn mirrored_element_a11y_bounds_match_painted_quads(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn mirrored_a11y_edges_are_whole_device_pixels_at_fractional_scale(cx: &mut TestAppContext) {
+    // The logical edge scales back to just below device pixel 786.
+    const LOGICAL: f32 = 786.0 / 2.625;
+
+    struct FractionalButton;
+
+    impl Render for FractionalButton {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().relative().size_full().child(
+                div()
+                    .id("fractional")
+                    .role(Role::Button)
+                    .aria_label("Fractional")
+                    .absolute()
+                    .left(px(LOGICAL))
+                    .top(px(0.))
+                    .w(px(LOGICAL))
+                    .h(px(LOGICAL))
+                    .bg(red()),
+            )
+        }
+    }
+
+    let handle = cx.open_window(size(px(1000.), px(400.)), |_, _| FractionalButton);
+    cx.simulate_window_scale_factor_change(handle.into(), 2.625);
+    for (mirrored, x0, x1) in [(false, 786., 1572.), (true, 1053., 1839.)] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.a11y.set_active_for_test(true);
+            window.set_layout_mirrored(mirrored);
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            let (_, rect) = find_a11y_node(window, "Fractional");
+            let expected = Rect {
+                x0,
+                y0: 0.,
+                x1,
+                y1: 786.,
+            };
+            assert_eq!(rect, expected, "mirrored={mirrored}");
+            assert_eq!(
+                find_quad_by_color(window, red()),
+                expected,
+                "mirrored={mirrored}"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui::test]
 fn unmirrored_region_a11y_bounds_keep_ltr_order_and_match_painted_quads(cx: &mut TestAppContext) {
     struct UnmirroredButtons(Log);
 

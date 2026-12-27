@@ -928,6 +928,7 @@ impl LineLayoutCache {
             &mut previous_frame.wrapped_lines,
             &mut current_frame.wrapped_lines,
         );
+        keep_held_layouts(&mut previous_frame.lines, &mut current_frame.lines);
         recycle_layout_buffers(
             &mut current_frame.lines,
             &mut current_frame.used_lines,

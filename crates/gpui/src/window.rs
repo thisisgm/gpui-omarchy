@@ -9159,21 +9159,16 @@ impl Window {
 
     /// Converts logical element bounds to AccessKit device-pixel bounds, applying the active mirror transform.
     pub(crate) fn a11y_rect(&self, bounds: Bounds<Pixels>) -> accesskit::Rect {
-        let scale = self.scale_factor();
-        let x0 = bounds.origin.x.0 * scale;
-        let x1 = (bounds.origin.x.0 + bounds.size.width.0) * scale;
-        let (x0, x1) = if self.mirror.enabled {
-            let span = self.mirror.scaled_span(ScaledPixels(x0)..ScaledPixels(x1));
-            (span.start.0, span.end.0)
-        } else {
-            (x0, x1)
-        };
-        accesskit::Rect {
-            x0: x0 as f64,
-            y0: (bounds.origin.y.0 * scale) as f64,
-            x1: x1 as f64,
-            y1: ((bounds.origin.y.0 + bounds.size.height.0) * scale) as f64,
+        let mut rect = crate::element::a11y_device_rect(bounds, self.scale_factor());
+        if self.mirror.enabled {
+            // Mirroring the rounded edges keeps them on the same device pixels as painted quads.
+            let span = self
+                .mirror
+                .scaled_span(ScaledPixels(rect.x0 as f32)..ScaledPixels(rect.x1 as f32));
+            rect.x0 = span.start.0 as f64;
+            rect.x1 = span.end.0 as f64;
         }
+        rect
     }
 
     /// Updates a previously recorded AccessKit node's bounds during paint if an active
