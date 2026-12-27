@@ -607,7 +607,7 @@ mod tests {
             cx.executor().advance_clock(advance);
             cx.update(|window, cx| {
                 window.simulate_next_frame(cx);
-                window.advance_scene_animations(cx);
+                window.tick_scene_animations(cx);
                 let sprite = window
                     .rendered_frame
                     .scene

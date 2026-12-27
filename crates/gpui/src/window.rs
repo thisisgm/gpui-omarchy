@@ -2543,8 +2543,7 @@ impl Window {
                 } else if needs_present {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            window.frame_time = cx.background_executor().now();
-                            window.advance_scene_animations(cx);
+                            window.tick_scene_animations(cx);
                             window.present(cx);
                         })
                         .with_context(|| {
@@ -3701,7 +3700,14 @@ impl Window {
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
-    pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
+    /// Starts a frame that presents the rendered scene again, with its animations at the new time.
+    pub(crate) fn tick_scene_animations(&mut self, cx: &App) {
+        self.frame_time = cx.background_executor().now();
+        self.advance_scene_animations(cx);
+    }
+
+    /// Moves the scene's animations to this frame's time. A drawn frame keeps the time it drew at.
+    fn advance_scene_animations(&mut self, cx: &App) {
         let elapsed = self
             .frame_time()
             .saturating_duration_since(cx.synced_animation_epoch);
