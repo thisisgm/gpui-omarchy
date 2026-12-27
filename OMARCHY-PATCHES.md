@@ -336,9 +336,12 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - Animation elements, spring elements, and scene sprites sample the target
   presentation time through `Window::frame_time()`. The fallback clock is set
   for both draws and present-only ticks. Elapsed time saturates on backward
-  timestamps, and springs retain their last integrated timestamp. Step and
-  frame-cap wakes use executor time. Zero-duration one-shots finish immediately,
-  and zero-duration loops keep their start pose without waking.
+  timestamps, and springs retain their last integrated timestamp. A stepped
+  animation wakes when the executor clock reaches the step's own time on the
+  frame clock, however far ahead the current frame's target is, so each step
+  draws once. Frame-cap wakes count from executor time. Zero-duration one-shots
+  finish immediately, and zero-duration loops keep their start pose without
+  waking.
 - [#353](https://github.com/zed-industries/gpui/pull/353) by ignito-pg and Lukas
   Wirth mixes gradient stops in sRGB or Oklab and writes sRGB colors. Surfaces
   that expose only sRGB formats use a non-sRGB view where supported.
