@@ -4112,6 +4112,8 @@ mod tests {
     fn headless_shadows_dither_fractional_alpha_and_preserve_endpoints() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let mut scene = Scene::default();
+        // The headless target is opaque, so read each shadow's alpha through a white backdrop.
+        scene.insert_primitive(solid_quad(0., 0., 24., 8., gpui::white()));
         for (x, opacity) in [(0., 0.), (8., 63.5 / 255.), (16., 1.)] {
             let bounds = solid_quad(x, 0., 8., 8., gpui::black()).bounds;
             scene.insert_primitive(Shadow {
@@ -4153,14 +4155,15 @@ mod tests {
         let mut levels = [false; 2];
         for y in 0..8 {
             for x in 0..8 {
-                assert_eq!(image.get_pixel(x, y).0, [0, 0, 0, 0]);
-                assert_eq!(image.get_pixel(x + 16, y).0, [0, 0, 0, 255]);
-                let [r, g, b, alpha] = image.get_pixel(x + 8, y).0;
-                assert_eq!([r, g, b], [0, 0, 0]);
-                assert!((63..=64).contains(&alpha), "unexpected alpha {alpha}");
-                levels[usize::from(alpha - 63)] = true;
+                assert_eq!(image.get_pixel(x, y).0, [255; 4]);
+                assert_eq!(image.get_pixel(x + 16, y).0, BLACK);
+                let [r, g, b, _] = image.get_pixel(x + 8, y).0;
+                assert_eq!([g, b], [r, r]);
+                assert!((191..=192).contains(&r), "unexpected level {r}");
+                levels[usize::from(r - 191)] = true;
             }
         }
+        // Undithered, the 191.5 between these levels rounds the same way everywhere.
         assert_eq!(levels, [true, true]);
         Ok(())
     }
