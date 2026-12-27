@@ -171,6 +171,18 @@ mod seal {
     pub trait Sealed {}
 }
 
+/// A group identifier and its style refinement.
+#[deprecated(
+    since = "0.4.0",
+    note = "use the group styling methods on elements instead"
+)]
+pub struct GroupStyle {
+    /// The identifier for this group.
+    pub group: SharedString,
+    /// The style applied to the group's children.
+    pub style: Box<StyleRefinement>,
+}
+
 /// The context trait, allows the different contexts in GPUI to be used
 /// interchangeably for certain operations.
 pub trait AppContext {
