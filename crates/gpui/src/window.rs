@@ -14280,10 +14280,14 @@ mod tests {
             require_presentation: true,
             ..Default::default()
         };
+        let drawn_frame_id = window
+            .update(cx, |_, window, _| window.rendered_frame.frame_id)
+            .unwrap();
         let sample = |cx: &mut TestAppContext| {
             platform.simulate_frame_request(request);
             window
                 .update(cx, |_, window, _| {
+                    assert_eq!(window.rendered_frame.frame_id, drawn_frame_id);
                     window.rendered_frame.scene.monochrome_sprites[0].color.a
                 })
                 .unwrap()

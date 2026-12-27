@@ -502,9 +502,11 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
             let element = self.element.take().expect("should only be called once");
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
-            if let Some(delay) = step_delay {
+            if done {
+                state.wake = None;
+            } else if let Some(delay) = step_delay {
                 state.render_at(delay, window, cx);
-            } else if !done {
+            } else {
                 // A hand-off requests the next frame, so the next animation's cap counts from its
                 // first render, as it does after mounting. A stepped animation has no cap.
                 let animation = &self.animations[animation_ix];
@@ -792,6 +794,7 @@ mod tests {
         let platform = cx.test_window(window.into());
         platform.set_frame_time(Some(now + Duration::from_millis(100)));
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
 
         // The next step is 150 ms away on the frame clock and needs a wake in 150 ms.
         platform.set_frame_time(Some(now + Duration::from_millis(250)));

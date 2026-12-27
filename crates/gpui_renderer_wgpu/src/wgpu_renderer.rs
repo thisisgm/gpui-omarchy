@@ -3966,6 +3966,19 @@ mod tests {
     }
 
     #[test]
+    fn srgb_surface_views_preserve_shader_output_encoding() {
+        use wgpu::TextureFormat;
+        for (surface, unorm) in [
+            (TextureFormat::Bgra8UnormSrgb, TextureFormat::Bgra8Unorm),
+            (TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm),
+        ] {
+            assert_eq!(surface_view_format(surface, true), unorm);
+            assert_eq!(surface_view_format(surface, false), surface);
+            assert_eq!(surface_view_format(unorm, true), unorm);
+        }
+    }
+
+    #[test]
     fn build_in_parallel_returns_results_in_job_order() {
         // More jobs than workers, and jobs that finish out of order.
         let jobs: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..9_usize)
@@ -4246,7 +4259,16 @@ mod tests {
         scene.finish();
 
         let image = renderer.render_scene_to_image(&scene, device_size(384, 64))?;
-        let samples = [(0, 0), (32, 0), (63, 0), (0, 63), (32, 63), (63, 63), (0, 32), (63, 32)];
+        let samples = [
+            (0, 0),
+            (32, 0),
+            (63, 0),
+            (0, 63),
+            (32, 63),
+            (63, 63),
+            (0, 32),
+            (63, 32),
+        ];
         let mut bleed = Vec::new();
         for (index, (kind, expected)) in [
             ("red image", RED),
@@ -4259,10 +4281,12 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let observed = samples
-                .map(|(x, y)| image.get_pixel(x + index as u32 * 64, y).0);
+            let observed = samples.map(|(x, y)| image.get_pixel(x + index as u32 * 64, y).0);
             if let Some(pixel) = observed.into_iter().find(|pixel| {
-                pixel.iter().zip(expected).any(|(actual, expected)| actual.abs_diff(expected) > 3)
+                pixel
+                    .iter()
+                    .zip(expected)
+                    .any(|(actual, expected)| actual.abs_diff(expected) > 3)
             }) {
                 bleed.push((kind, pixel, expected));
             }
