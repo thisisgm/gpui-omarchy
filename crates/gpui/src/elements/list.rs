@@ -3526,6 +3526,52 @@ mod test {
         );
     }
 
+    /// Rows that stream in below the viewport have no height until they are laid out,
+    /// so the end of the measured rows is not the end of the list.
+    #[gpui::test]
+    fn test_follow_tail_stays_paused_above_unmeasured_streamed_rows(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
+        let draw_at = |height, cx: &mut VisualTestContext| {
+            draw_list(&state, height, |_| div().h(px(50.)).into_any(), cx);
+        };
+        let draw = |cx: &mut VisualTestContext| draw_at(200., cx);
+        let scroll = |dy, cx: &mut VisualTestContext| {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(1.), px(1.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            });
+        };
+
+        state.set_follow_mode(FollowMode::Tail);
+        // Measure all 20 rows, so there is room to scroll up.
+        draw_at(1000., cx);
+        draw(cx);
+        assert!(state.is_following_tail());
+        scroll(100., cx);
+        draw(cx);
+        assert!(!state.is_following_tail());
+
+        state.splice(20..20, 10);
+        scroll(-100., cx);
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(16, 0.));
+        assert!(!state.is_following_tail());
+
+        state.splice(30..30, 5);
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(16, 0.));
+        assert!(!state.is_following_tail());
+
+        state.scroll_to(list_offset(31, 0.));
+        draw(cx);
+        assert!(state.is_following_tail());
+        state.splice(35..35, 5);
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(36, 0.));
+    }
+
     #[gpui::test]
     fn test_follow_tail_reengages_after_scrollbar_disengagement(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
