@@ -182,7 +182,10 @@ pub struct WaylandWindowState {
     presented_frames: WindowFrameCounter,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: ResizeThrottle,
+    /// The target time of the frame being requested, `None` between frames.
     frame_time: Option<Instant>,
+    /// The latest target time, which the next one must not precede.
+    last_frame_time: Option<Instant>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -783,6 +786,7 @@ impl WaylandWindowState {
             in_progress_configure: None,
             resize_throttle: ResizeThrottle::default(),
             frame_time: None,
+            last_frame_time: None,
             client,
             appearance,
             handle,
@@ -1793,6 +1797,7 @@ mod deferred_frame_tests {
                 in_progress_configure: None,
                 resize_throttle: ResizeThrottle::default(),
                 frame_time: None,
+                last_frame_time: None,
                 in_progress_window_controls: None,
                 window_controls: WindowControls::default(),
                 client_inset: None,
@@ -1809,9 +1814,17 @@ mod deferred_frame_tests {
         (window, source)
     }
 
+    /// The platform window GPUI would hold. It is never dropped, since dropping it needs a client.
+    fn platform_window(
+        window: &WaylandWindowStatePtr,
+    ) -> Rc<std::mem::ManuallyDrop<WaylandWindow>> {
+        Rc::new(std::mem::ManuallyDrop::new(WaylandWindow(window.clone())))
+    }
+
     #[gpui::test]
     fn compositor_callback_leaves_one_draw_for_dispatch_after_input(cx: &mut gpui::TestAppContext) {
         let (window, source) = frame_test_window(cx);
+        let platform = platform_window(&window);
         let mut event_loop = calloop::EventLoop::try_new().unwrap();
         event_loop
             .handle()
@@ -1821,14 +1834,15 @@ mod deferred_frame_tests {
             })
             .unwrap();
         let input_dispatched = Rc::new(Cell::new(false));
-        let draws = Rc::new(Cell::new(0));
+        let frame_times = Rc::new(RefCell::new(Vec::new()));
         window.callbacks.borrow_mut().request_frame = Some(Box::new({
             let input_dispatched = input_dispatched.clone();
-            let draws = draws.clone();
+            let frame_times = frame_times.clone();
+            let platform = platform.clone();
             move |options| {
                 assert!(input_dispatched.get(), "frame ran before input dispatch");
                 assert_eq!(options.signal_source, FrameRequestSource::NativeCallback);
-                draws.set(draws.get() + 1);
+                frame_times.borrow_mut().push(platform.frame_time());
             }
         }));
 
@@ -1838,13 +1852,134 @@ mod deferred_frame_tests {
         assert_eq!(window.frame_loop.get(), FrameLoop::NativeScheduled);
         window.frame_callback_fired(None);
         assert_eq!(window.scheduled_frame_at.get(), Some(signal_at));
-        assert_eq!(draws.get(), 0);
+        assert!(frame_times.borrow().is_empty());
 
         input_dispatched.set(true);
         event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
-        assert_eq!(draws.get(), 1);
+        assert_eq!(*frame_times.borrow(), [Some(signal_at)]);
         assert_eq!(window.scheduled_frame_at.get(), None);
         assert_eq!(window.frame_loop.get(), FrameLoop::Parked);
+        assert_eq!(
+            platform.frame_time(),
+            None,
+            "a parked window still reports the last frame's time"
+        );
+
+        // The next frame's time still never precedes the last one.
+        window.frame_loop.set(FrameLoop::AwaitingCallback);
+        window.frame_callback_fired(signal_at.checked_sub(Duration::from_millis(5)));
+        window.scheduled_frame_fired();
+        assert_eq!(*frame_times.borrow(), [Some(signal_at); 2]);
+        assert_eq!(platform.frame_time(), None);
+    }
+
+    /// Mounts a one-shot animation and a spring once the keyboard is in use.
+    struct KeyboardMotion {
+        one_shot: Rc<RefCell<Vec<f32>>>,
+        spring: Rc<RefCell<Vec<Pixels>>>,
+    }
+
+    impl gpui::Render for KeyboardMotion {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{AnimationExt as _, ParentElement as _, Styled as _};
+
+            if !window.last_input_was_keyboard() {
+                return gpui::div();
+            }
+            let one_shot = self.one_shot.clone();
+            let spring = self.spring.clone();
+            gpui::div()
+                .child(gpui::div().with_animation(
+                    "one-shot",
+                    gpui::Animation::new(Duration::from_millis(200)),
+                    move |this, progress| {
+                        one_shot.borrow_mut().push(progress);
+                        this
+                    },
+                ))
+                .child(
+                    gpui::div().with_spring(
+                        "spring",
+                        gpui::SpringAnimation::new(gpui::SpringConfig::new(100.0, 10.0, 1.0))
+                            .to(px(100.0))
+                            .from(px(0.0)),
+                        move |this, position| {
+                            spring.borrow_mut().push(position);
+                            this.left(position)
+                        },
+                    ),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn motion_mounted_by_input_after_an_idle_second_starts_at_the_input(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _source) = frame_test_window(cx);
+        let platform = platform_window(&window);
+        let one_shot = Rc::new(RefCell::new(Vec::new()));
+        let spring = Rc::new(RefCell::new(Vec::new()));
+        let view = cx.add_window(|_, _| KeyboardMotion {
+            one_shot: one_shot.clone(),
+            spring: spring.clone(),
+        });
+
+        // Deliver this Wayland window's frames, input and frame time to the GPUI window.
+        window.callbacks.borrow_mut().request_frame = Some(Box::new({
+            let gpui_window = cx.test_window(view.into());
+            let platform = platform.clone();
+            move |options| {
+                gpui_window.set_frame_time(platform.frame_time());
+                gpui_window.simulate_frame_request(RequestFrameOptions {
+                    // Exempt from the inactive window throttle, which runs on real time.
+                    require_presentation: true,
+                    ..options
+                });
+            }
+        }));
+        window.callbacks.borrow_mut().input = Some(Box::new({
+            let mut gpui_window = cx.test_window(view.into());
+            move |input, _| {
+                gpui_window.set_frame_time(platform.frame_time());
+                gpui::DispatchEventResult {
+                    propagate: !gpui_window.simulate_input(input),
+                    default_prevented: false,
+                }
+            }
+        }));
+        let run_frame = |at| {
+            window.frame_loop.set(FrameLoop::AwaitingCallback);
+            window.frame_callback_fired(Some(at));
+            window.scheduled_frame_fired();
+            assert_eq!(window.frame_loop.get(), FrameLoop::Parked);
+        };
+
+        window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent::default()));
+        run_frame(cx.executor().now());
+        assert!(one_shot.borrow().is_empty());
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("down").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        }));
+        assert_eq!(one_shot.borrow().last(), Some(&0.0));
+        assert_eq!(spring.borrow().last(), Some(&px(0.0)));
+
+        cx.executor().advance_clock(Duration::from_millis(16));
+        run_frame(cx.executor().now());
+        let progress = *one_shot.borrow().last().unwrap();
+        let position = *spring.borrow().last().unwrap();
+        assert!(
+            progress > 0.0 && progress < 0.1 && position > px(0.0) && position < px(5.0),
+            "16 ms after the input the one-shot is at {progress} and the spring at {position:?}"
+        );
     }
 
     #[gpui::test]
@@ -2355,13 +2490,15 @@ impl WaylandWindowStatePtr {
             FrameRequestSource::NativeCallback => signal_at,
             FrameRequestSource::LocalSchedule => None,
         };
-        state.frame_time = Some(frame_target(
+        let target = frame_target(
             timing,
             clock_now,
             Instant::now(),
             callback_at,
-            state.frame_time,
-        ));
+            state.last_frame_time,
+        );
+        state.last_frame_time = Some(target);
+        state.frame_time = Some(target);
         // Resize can notify GPUI and re-enter the platform.
         let deferred = state.resize_throttle.begin_frame();
         if deferred != DeferredConfigure::default() {
@@ -2384,6 +2521,7 @@ impl WaylandWindowStatePtr {
 
         let Some(mut request_frame_callback) = self.callbacks.borrow_mut().request_frame.take()
         else {
+            self.state.borrow_mut().frame_time = None;
             self.frame_loop.set(FrameLoop::Parked);
             return;
         };
@@ -2400,6 +2538,8 @@ impl WaylandWindowStatePtr {
         self.update_ime_enabled();
 
         self.complete_frame();
+        // Input can draw before the next frame, and must not see this frame's time.
+        self.state.borrow_mut().frame_time = None;
     }
 
     fn complete_frame(&self) {

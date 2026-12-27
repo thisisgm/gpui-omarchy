@@ -342,6 +342,11 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   draws once. Frame-cap wakes count from executor time. Zero-duration one-shots
   finish immediately, and zero-duration loops keep their start pose without
   waking.
+- Wayland reports a target presentation time only while it requests a frame.
+  Between frames it keeps the last target to keep later ones monotonic, but
+  `Window::frame_time()` falls back to the draw's own clock. An input event that
+  draws after an idle period therefore starts new animations and springs at the
+  input, not at the last frame before the idle period.
 - [#353](https://github.com/zed-industries/gpui/pull/353) by ignito-pg and Lukas
   Wirth mixes gradient stops in sRGB or Oklab and writes sRGB colors. Surfaces
   that expose only sRGB formats use a non-sRGB view where supported.

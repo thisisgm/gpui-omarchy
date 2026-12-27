@@ -7,7 +7,6 @@ use crate::{
     TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
 };
-#[cfg(test)]
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt as _;
 #[cfg(any(test, feature = "test-support"))]
@@ -60,7 +59,6 @@ pub(crate) struct TestWindowState {
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     first_draw_needed_callback: Option<Box<dyn FnMut()>>,
     frame_wake_count: Rc<Cell<usize>>,
-    #[cfg(test)]
     frame_time: Option<Instant>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
@@ -176,7 +174,6 @@ impl TestWindow {
             request_frame_callback: None,
             first_draw_needed_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
-            #[cfg(test)]
             frame_time: None,
             frame_scheduled: false,
             frame_callback_pending: false,
@@ -205,8 +202,9 @@ impl TestWindow {
             start_external_drag_result: false,
         })))
     }
-    #[cfg(test)]
-    pub(crate) fn set_frame_time(&self, time: Option<Instant>) {
+
+    /// Sets the target time the platform reports, until it is set again.
+    pub fn set_frame_time(&self, time: Option<Instant>) {
         self.0.lock().frame_time = time;
     }
 
@@ -749,7 +747,6 @@ impl PlatformWindow for TestWindow {
         self.0.lock().is_fullscreen
     }
 
-    #[cfg(test)]
     fn frame_time(&self) -> Option<Instant> {
         self.0.lock().frame_time
     }

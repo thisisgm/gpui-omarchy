@@ -1483,7 +1483,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_input_with_timestamp(&self, mut callback: Box<TimestampedInputCallback>) {
         self.on_input(Box::new(move |input| callback(input, None)));
     }
-    /// Returns the current frame's target time when the platform supplies one.
+    /// Returns the current frame's target time when the platform supplies one. Outside a frame
+    /// request this must be `None`, or input draws would start animations at an old frame's time.
     fn frame_time(&self) -> Option<Instant> {
         None
     }
