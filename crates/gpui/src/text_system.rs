@@ -21,8 +21,9 @@ use core::fmt;
 use derive_more::{Add, Deref, FromStr, Sub};
 use gpui_util::{
     canonical_float_bits,
-    collections::{FxHashMap, FxHashSet},
+    collections::{FxBuildHasher, FxHashMap, FxHashSet},
 };
+use hashlink::LruCache;
 use itertools::Itertools;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
@@ -453,6 +454,7 @@ impl PlatformTextSystem for EpochPlatformTextSystem {
 /// zooming, and display scale changes grow the map for the lifetime of the
 /// process.
 const MAX_RASTER_BOUNDS: usize = 1 << 16;
+const MAX_IDLE_WRAPPERS: usize = 64;
 
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
@@ -461,10 +463,10 @@ pub struct TextSystem {
     epoch_queue: Arc<Mutex<EpochQueue>>,
     epoch_fonts: Arc<AtomicUsize>,
     platform_text_system: Arc<EpochPlatformTextSystem>,
-    font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
+    fonts: RwLock<FontCache>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
-    wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
+    wrapper_pool: Mutex<LruCache<FontIdWithSize, CharWidthCache, FxBuildHasher>>,
     wrapper_snapshot: Mutex<Option<Arc<TextSystem>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
     font_generation: Arc<AtomicUsize>,
@@ -477,6 +479,21 @@ enum CachedFont {
     Direct(FontId),
     Fallback(FontId),
     Missing(Arc<anyhow::Error>),
+}
+
+#[derive(Default)]
+struct FontCache {
+    resolutions: FxHashMap<Font, CachedFont>,
+    direct_fonts: FxHashMap<FontId, Font>,
+}
+
+impl FontCache {
+    fn insert(&mut self, font: Font, resolution: CachedFont) {
+        if let CachedFont::Direct(id) = resolution {
+            self.direct_fonts.entry(id).or_insert_with(|| font.clone());
+        }
+        self.resolutions.insert(font, resolution);
+    }
 }
 
 impl TextSystem {
@@ -494,8 +511,8 @@ impl TextSystem {
             ))),
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
-            font_ids_by_font: RwLock::default(),
-            wrapper_pool: Mutex::default(),
+            fonts: RwLock::default(),
+            wrapper_pool: Mutex::new(LruCache::with_hasher(MAX_IDLE_WRAPPERS, FxBuildHasher)),
             wrapper_snapshot: Mutex::default(),
             fallback_font_stack: smallvec![
                 // TODO: Remove this when Linux have implemented setting fallbacks.
@@ -655,10 +672,7 @@ impl TextSystem {
             self.epoch_fonts.load(Ordering::Acquire) == prepared.fonts,
             "text fonts changed during preparation"
         );
-        let mut fonts = self
-            .font_ids_by_font
-            .try_write()
-            .context("text font cache is busy")?;
+        let mut fonts = self.fonts.try_write().context("text font cache is busy")?;
         let mut metrics = self
             .font_metrics
             .try_write()
@@ -677,7 +691,7 @@ impl TextSystem {
             .context("text wrapper snapshot is busy")?;
         let generation = prepared.token.generation;
         *platform = replacement;
-        fonts.clear();
+        *fonts = FontCache::default();
         metrics.clear();
         bounds.clear();
         wrappers.clear();
@@ -700,7 +714,8 @@ impl TextSystem {
 
     /// Add a font's data to the text system.
     ///
-    /// Cached font resolution and line layouts are invalidated after installation.
+    /// Cached font resolution, pooled character widths and line layouts are invalidated
+    /// after installation. Acquire a new line wrapper to use the updated fonts.
     /// Layouts already in progress may complete against the previous font set.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         // Counted before and after the platform call so no preparation can record a half-added font set.
@@ -708,9 +723,11 @@ impl TextSystem {
         let added = self.platform_text_system.add_fonts(fonts);
         self.epoch_fonts.fetch_add(1, Ordering::AcqRel);
         added?;
-        self.font_ids_by_font.write().clear();
+        *self.fonts.write() = FontCache::default();
         self.raster_bounds.write().clear();
         self.missing_glyph_reporter.reset();
+        let mut pool = self.wrapper_pool.lock();
+        pool.clear();
         self.font_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -747,13 +764,7 @@ impl TextSystem {
 
     /// Get the Font for the Font Id.
     pub fn get_font_for_id(&self, id: FontId) -> Option<Font> {
-        let lock = self.font_ids_by_font.read();
-        lock.iter()
-            .filter_map(|(font, result)| match result {
-                CachedFont::Direct(font_id) if *font_id == id => Some(font.clone()),
-                _ => None,
-            })
-            .next()
+        self.fonts.read().direct_fonts.get(&id).cloned()
     }
 
     /// Resolves the specified font, falling back to the default font stack if
@@ -764,7 +775,7 @@ impl TextSystem {
     /// Panics if the font and none of the fallbacks can be resolved.
     pub fn resolve_font(&self, font: &Font) -> FontId {
         if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
-            self.font_ids_by_font.read().get(font)
+            self.fonts.read().resolutions.get(font)
         {
             return *font_id;
         }
@@ -934,12 +945,12 @@ impl TextSystem {
 
     /// Returns a handle to a line wrapper, for the given font and font size.
     pub fn line_wrapper(self: &Arc<Self>, font: Font, font_size: Pixels) -> LineWrapperHandle {
-        let lock = &mut self.wrapper_pool.lock();
+        // Held until the wrapper is built, so its font and snapshot share one text epoch.
+        let mut pool = self.wrapper_pool.lock();
+        let font_generation = self.font_generation.load(Ordering::Acquire);
         let font_id = self.resolve_font(&font);
-        let char_widths = lock
-            .entry(FontIdWithSize { font_id, font_size })
-            .or_default()
-            .pop()
+        let char_widths = pool
+            .remove(&FontIdWithSize { font_id, font_size })
             .unwrap_or_default();
         let snapshot = self
             .wrapper_snapshot
@@ -951,6 +962,7 @@ impl TextSystem {
         LineWrapperHandle {
             wrapper: Some(wrapper),
             text_system: self.clone(),
+            font_generation,
         }
     }
 
@@ -1002,15 +1014,15 @@ impl TextSystem {
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
         let mut font_error = None;
         let font_id = {
-            let mut font_ids = self.font_ids_by_font.upgradable_read();
+            let mut font_ids = self.fonts.upgradable_read();
             if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
-                font_ids.get(font)
+                font_ids.resolutions.get(font)
             {
                 return *font_id;
             }
 
             let mut lookup_font = |candidate: &Font| {
-                let cached = if let Some(cached) = font_ids.get(candidate) {
+                let cached = if let Some(cached) = font_ids.resolutions.get(candidate) {
                     cached.clone()
                 } else {
                     let cached = match self.platform_text_system.font_id(candidate) {
@@ -1473,22 +1485,24 @@ struct FontIdWithSize {
 pub struct LineWrapperHandle {
     wrapper: Option<LineWrapper>,
     text_system: Arc<TextSystem>,
+    font_generation: usize,
 }
 
 impl Drop for LineWrapperHandle {
     fn drop(&mut self) {
-        let mut state = self.text_system.wrapper_pool.lock();
         let wrapper = self.wrapper.take().unwrap();
-        if wrapper.font_id.text_epoch() != self.text_system.text_epoch() {
+        let key = FontIdWithSize {
+            font_id: wrapper.font_id,
+            font_size: wrapper.font_size,
+        };
+        let Some(widths) = wrapper.into_poolable_widths() else {
+            return;
+        };
+        let mut pool = self.text_system.wrapper_pool.lock();
+        if self.font_generation != self.text_system.font_generation.load(Ordering::Acquire) {
             return;
         }
-        state
-            .entry(FontIdWithSize {
-                font_id: wrapper.font_id,
-                font_size: wrapper.font_size,
-            })
-            .or_default()
-            .push(wrapper.into_char_widths());
+        pool.insert(key, widths);
     }
 }
 
@@ -1850,7 +1864,7 @@ pub(crate) mod font_resolution_tests {
         let requested = font("Missing Font").bold().italic();
         let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
         {
-            let mut font_ids = text_system.font_ids_by_font.write();
+            let mut font_ids = text_system.fonts.write();
             font_ids.insert(requested.clone(), missing.clone());
             for fallback in &text_system.fallback_font_stack {
                 font_ids.insert(fallback.clone(), missing.clone());
@@ -1947,6 +1961,17 @@ pub(crate) mod font_resolution_tests {
     }
 
     #[test]
+    fn reverse_lookup_keeps_the_first_direct_match_until_font_installation() {
+        let system = Arc::new(TextSystem::new(Arc::new(CountingTextSystem::new(3))));
+        let direct = font("Test Mono");
+        let id = system.resolve_font(&direct);
+        assert_eq!(system.resolve_font(&font("Alias")), id);
+        assert_eq!(system.get_font_for_id(id), Some(direct));
+        system.add_fonts(Vec::new()).unwrap();
+        assert_eq!(system.get_font_for_id(id), None);
+    }
+
+    #[test]
     fn window_text_system_caches_font_resolution_and_metrics() {
         let platform = Arc::new(CountingTextSystem::new(3));
         let text_system = Arc::new(TextSystem::new(platform.clone()));
@@ -1954,7 +1979,7 @@ pub(crate) mod font_resolution_tests {
         let target_font = font("Test Mono");
 
         assert_eq!(window_text_system.resolve_font(&target_font), FontId(3));
-        text_system.font_ids_by_font.write().clear();
+        text_system.fonts.write().resolutions.clear();
         assert_eq!(window_text_system.resolve_font(&target_font), FontId(3));
         assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), 1);
 
@@ -1994,6 +2019,39 @@ pub(crate) mod font_resolution_tests {
 mod line_wrapper_pool_tests {
     use super::*;
     use crate::NoopTextSystem;
+
+    #[test]
+    fn wrapper_pool_evicts_the_least_recently_returned_size() {
+        let system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let checkout = |size| system.line_wrapper(font("Lilex"), px(size as f32));
+        let font_id = system.resolve_font(&font("Lilex"));
+        for size in 1..=MAX_IDLE_WRAPPERS {
+            drop(checkout(size));
+        }
+        drop(checkout(1));
+        drop(checkout(MAX_IDLE_WRAPPERS + 1));
+        let pool = system.wrapper_pool.lock();
+        for size in 1..=MAX_IDLE_WRAPPERS + 1 {
+            assert_eq!(
+                pool.contains_key(&FontIdWithSize {
+                    font_id,
+                    font_size: px(size as f32),
+                }),
+                size != 2
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_pool_is_bounded_across_sizes() {
+        let system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let held = system.line_wrapper(font("Lilex"), px(12.));
+        for step in 1..=512 {
+            drop(system.line_wrapper(font("Lilex"), px(12. + step as f32 / 64.)));
+        }
+        drop(held);
+        assert!(system.wrapper_pool.lock().len() <= MAX_IDLE_WRAPPERS);
+    }
 
     #[test]
     fn pooled_line_wrappers_do_not_retain_text_system() {
