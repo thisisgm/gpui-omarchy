@@ -1366,8 +1366,7 @@ struct UnderlineVarying {
     // instance again for every pixel: where instances travel in a texture, that is a
     // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
     @location(2) @interpolate(flat) bounds: vec4<f32>,
-    // The thickness, and the wave's thickness in device pixels.
-    @location(3) @interpolate(flat) thicknesses: vec2<f32>,
+    @location(3) @interpolate(flat) thickness: f32,
 }
 
 @vertex
@@ -1381,7 +1380,7 @@ fn vs_underline(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
     out.color = hsla_to_rgba(underline.color);
     out.underline_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, underline.wavy == 0u);
     out.bounds = vec4<f32>(underline.bounds.origin, underline.bounds.size);
-    out.thicknesses = vec2<f32>(underline.thickness, underline.wave_thickness);
+    out.thickness = underline.thickness;
     return out;
 }
 
@@ -1396,8 +1395,7 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
 
     var underline: Underline;
     underline.bounds = Bounds(input.bounds.xy, input.bounds.zw);
-    underline.thickness = input.thicknesses.x;
-    underline.wave_thickness = input.thicknesses.y;
+    underline.thickness = input.thickness;
     let half_thickness = underline.thickness * 0.5;
 
     let st = (input.position.xy - underline.bounds.origin) / underline.bounds.size.y - vec2<f32>(0.0, 0.5);

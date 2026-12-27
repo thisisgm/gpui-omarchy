@@ -14240,7 +14240,7 @@ mod tests {
 
     #[gpui::test]
     fn test_scene_animation_samples_the_frame_clock_on_present(cx: &mut TestAppContext) {
-        use crate::{RequestFrameOptions, TimedTransformation, Transformation};
+        use crate::{SpriteAnimation, TimedTransformation, Transformation, TransformationMatrix};
 
         struct AnimatedSvg;
         impl Render for AnimatedSvg {
