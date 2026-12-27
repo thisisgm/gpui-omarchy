@@ -728,6 +728,15 @@ impl WgpuRenderer {
                 )
             })?;
 
+        let supports_view_formats = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
+        let view_format = surface_view_format(surface_format, supports_view_formats);
+        if view_format.has_srgb_suffix() {
+            warn!("Drawing sRGB colors into an sRGB surface without a non-sRGB view");
+        }
+
         let pick_alpha_mode =
             |preferences: &[wgpu::CompositeAlphaMode]| -> anyhow::Result<wgpu::CompositeAlphaMode> {
                 preferences
@@ -764,17 +773,12 @@ impl WgpuRenderer {
             .filter(|mode| surface_caps.present_modes.contains(mode))
             .unwrap_or(wgpu::PresentMode::Fifo);
 
-        Ok((
-            Self::surface_configuration_for(
-                device,
-                config,
-                surface_format,
-                present_mode,
-                alpha_mode,
-            ),
-            transparent_alpha_mode,
-            opaque_alpha_mode,
-        ))
+        let mut surface_config =
+            Self::surface_configuration_for(device, config, surface_format, present_mode, alpha_mode);
+        if view_format != surface_format {
+            surface_config.view_formats.push(view_format);
+        }
+        Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
     }
 
     /// The configuration nearly every Vulkan surface accepts, without asking the driver what it supports.
@@ -869,7 +873,7 @@ impl WgpuRenderer {
                     &config,
                 )?,
             };
-        let surface_format = surface_config.format;
+        let surface_format = configured_view_format(&surface_config);
         let alpha_mode = surface_config.alpha_mode;
         let max_texture_size = context.device.limits().max_texture_dimension_2d;
         let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
@@ -903,6 +907,19 @@ impl WgpuRenderer {
             gpu_completions: Arc::default(),
         })
     }
+}
+
+// GPUI shaders write sRGB colors, so use a non-sRGB view even for sRGB-only surfaces.
+fn surface_view_format(format: wgpu::TextureFormat, supports_view_formats: bool) -> wgpu::TextureFormat {
+    if supports_view_formats {
+        format.remove_srgb_suffix()
+    } else {
+        format
+    }
+}
+
+fn configured_view_format(config: &wgpu::SurfaceConfiguration) -> wgpu::TextureFormat {
+    config.view_formats.first().copied().unwrap_or(config.format)
 }
 
 /// Configures `surface`, so that a failed configure never marks the surface configured or falls
@@ -1364,10 +1381,11 @@ impl WgpuRenderer {
             };
             match Self::surface_configuration(surface, &context.adapter, &context.device, &config) {
                 Ok((supported, transparent_alpha_mode, opaque_alpha_mode)) => {
-                    if supported.format != self.surface_config.format
+                    let view_format = configured_view_format(&supported);
+                    if view_format != core.target_format
                         || supported.alpha_mode != self.surface_config.alpha_mode
                     {
-                        core.rebuild_pipelines(supported.format, supported.alpha_mode);
+                        core.rebuild_pipelines(view_format, supported.alpha_mode);
                     }
                     self.surface_config = supported;
                     self.transparent_alpha_mode = transparent_alpha_mode;
@@ -1424,7 +1442,7 @@ impl WgpuRenderer {
             return;
         }
         self.surface_config.alpha_mode = new_alpha_mode;
-        let format = self.surface_config.format;
+        let format = configured_view_format(&self.surface_config);
 
         let Some(core) = self.core_mut() else {
             return;
@@ -1545,9 +1563,10 @@ impl WgpuRenderer {
             width: DevicePixels(frame.texture.width() as i32),
             height: DevicePixels(frame.texture.height() as i32),
         };
-        let frame_view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let frame_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(core.target_format),
+            ..Default::default()
+        });
         let rendered = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None);
         if let Err(error) = &rendered {
             log::error!("{error:#}");
@@ -3096,7 +3115,7 @@ impl WgpuRenderer {
             }
         };
         if alpha_mode_changed {
-            core.rebuild_pipelines(self.surface_config.format, alpha_mode);
+            core.rebuild_pipelines(configured_view_format(&self.surface_config), alpha_mode);
         }
         surface.configure(&core.resources.device, &self.surface_config);
         self.surface_configured = true;

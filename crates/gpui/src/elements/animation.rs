@@ -33,6 +33,7 @@ pub struct Animation {
 impl Animation {
     /// Create a new animation with the given duration.
     /// By default the animation will only run once and will use a linear easing function.
+    /// A zero-duration animation immediately completes, or stays at its start if set to repeat.
     pub fn new(duration: Duration) -> Self {
         Self {
             duration,
@@ -238,9 +239,10 @@ struct AnimationState {
 }
 
 impl AnimationState {
-    /// Re-renders the current view at `instant`, unless a re-render is already due by then.
-    fn render_at(&mut self, instant: Instant, window: &Window, cx: &App) {
+    /// Re-renders after `delay` on the executor clock, unless a render is already due by then.
+    fn render_at(&mut self, delay: Duration, window: &Window, cx: &App) {
         let now = cx.background_executor().now();
+        let instant = now + delay;
         if let Some((due, _)) = &self.wake
             && now < *due
             && *due <= instant
@@ -293,7 +295,7 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
         window.with_element_state(global_id.unwrap(), |state, window| {
-            let now = cx.background_executor().now();
+            let now = window.frame_time();
             let initial = self.initial.unwrap_or(self.target);
             let mut state = state.unwrap_or_else(|| SpringElementState {
                 spring: SpringState {
@@ -307,7 +309,7 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
                 updated_at: now,
             });
 
-            let elapsed = now.duration_since(state.updated_at).as_secs_f32();
+            let elapsed = now.saturating_duration_since(state.updated_at).as_secs_f32();
             match state.playback {
                 SpringPlayback::Running => {
                     state.spring = state.config.step(state.spring, state.target, elapsed);
@@ -364,7 +366,7 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
                 }
             };
             state.playback = self.playback;
-            state.updated_at = now;
+            state.updated_at = state.updated_at.max(now);
 
             let element = self.element.take().expect("should only be called once");
             let animator = self.animator.take().expect("should only be called once");
@@ -424,13 +426,13 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
         window.with_element_state(global_id.unwrap(), |state, window| {
-            let now = cx.background_executor().now();
+            let now = window.frame_time();
             let mut state = state.unwrap_or_else(|| AnimationState {
                 start: now,
                 animation_ix: 0,
                 wake: None,
             });
-            let (animation_ix, delta, done, next_step) = if cx.reduce_motion() {
+            let (animation_ix, delta, done, step_delay) = if cx.reduce_motion() {
                 let animation_ix = self.animations.len() - 1;
                 let delta = if self.animations[animation_ix].oneshot {
                     1.0
@@ -445,15 +447,19 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 let duration = self.animations[animation_ix].duration;
 
                 let elapsed = if self.animations[animation_ix].synced && !duration.is_zero() {
-                    let elapsed = now - cx.synced_animation_epoch;
+                    let elapsed = now.saturating_duration_since(cx.synced_animation_epoch);
                     // Reduce modulo the duration before f32 conversion, which loses sub-second precision at scale.
                     Duration::from_nanos((elapsed.as_nanos() % duration.as_nanos()) as u64)
                 } else {
-                    now - state.start
+                    now.saturating_duration_since(state.start)
                 };
-                let mut delta = elapsed.as_secs_f32() / duration.as_secs_f32();
-                let mut finished = delta > 1.0;
-                let mut next_step = None;
+                let mut delta = if duration.is_zero() {
+                    0.0
+                } else {
+                    elapsed.as_secs_f32() / duration.as_secs_f32()
+                };
+                let mut finished = duration.is_zero() || delta > 1.0;
+                let mut step_delay = None;
                 if let Some(steps) = self.animations[animation_ix].steps
                     && !duration.is_zero()
                 {
@@ -465,16 +471,17 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                     finished = self.animations[animation_ix].oneshot && step >= steps;
                     if !finished {
                         let starts_in = ((step + 1) * duration).div_ceil(steps) - elapsed;
-                        next_step = Some(now + Duration::from_nanos(starts_in as u64));
+                        step_delay = Some(Duration::from_nanos(starts_in as u64));
                     }
                 }
 
-                let mut done = false;
+                let mut done = duration.is_zero();
                 if finished {
                     if self.animations[animation_ix].oneshot {
                         if animation_ix >= self.animations.len() - 1 {
                             done = true;
                         } else {
+                            done = false;
                             state.start = now;
                             state.animation_ix += 1;
                             state.wake = None;
@@ -484,7 +491,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                         delta %= 1.0;
                     }
                 }
-                (animation_ix, delta, done, next_step)
+                (animation_ix, delta, done, step_delay)
             };
             let delta = (self.animations[animation_ix].easing)(delta);
 
@@ -493,8 +500,8 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
             let element = self.element.take().expect("should only be called once");
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
-            if let Some(next_step) = next_step {
-                state.render_at(next_step, window, cx);
+            if let Some(delay) = step_delay {
+                state.render_at(delay, window, cx);
             } else if !done {
                 // A hand-off requests the next frame, so the next animation's cap counts from its
                 // first render, as it does after mounting. A stepped animation has no cap.
@@ -502,7 +509,11 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 let handed_off = state.animation_ix != animation_ix;
                 match animation.max_fps.filter(|_| animation.steps.is_none()) {
                     Some(max_fps) if max_fps.is_finite() && max_fps > 0.0 && !handed_off => {
-                        state.render_at(now + Duration::from_secs_f32(1.0 / max_fps), window, cx)
+                        state.render_at(
+                            Duration::from_secs_f32(1.0 / max_fps),
+                            window,
+                            cx,
+                        );
                     }
                     _ => window.request_animation_frame(),
                 }

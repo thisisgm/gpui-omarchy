@@ -1568,6 +1568,17 @@ impl WindowGlyphCache {
     }
 }
 
+/// The CSS radius of a shadow corner whose edges lie `spread` outside the element.
+fn spread_corner_radius(radius: Pixels, spread: Pixels) -> Pixels {
+    // A radius smaller than the spread grows by less, so sharp corners stay sharp.
+    let growth = if radius < spread {
+        1. + (radius / spread - 1.).powi(3)
+    } else {
+        1.
+    };
+    (radius + spread * growth).max(Pixels::ZERO)
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -2532,6 +2543,7 @@ impl Window {
                 } else if needs_present {
                     handle
                         .update(&mut cx, |_, window, cx| {
+                            window.frame_time = cx.background_executor().now();
                             window.advance_scene_animations(cx);
                             window.present(cx);
                         })
@@ -3690,7 +3702,7 @@ impl Window {
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
-        let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
+        let elapsed = self.frame_time().saturating_duration_since(cx.synced_animation_epoch);
         self.rendered_frame.scene.advance_animations(elapsed);
     }
 
@@ -4765,7 +4777,7 @@ impl Window {
         self.capslock
     }
 
-    /// Returns the target presentation time for this frame, or the application clock at draw start.
+    /// Returns the target presentation time for this frame, or the application clock at frame start.
     pub fn frame_time(&self) -> Instant {
         self.platform_window.frame_time().unwrap_or(self.frame_time)
     }
@@ -6112,7 +6124,9 @@ impl Window {
                 corner_radii: Corners::default(),
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
-                shape_corner_radii: corner_radii.scale(scale_factor),
+                shape_corner_radii: corner_radii
+                    .map(|radius| spread_corner_radius(*radius, shadow.spread_radius))
+                    .scale(scale_factor),
                 inset: false.into(),
                 pad: 0,
             });
@@ -6140,15 +6154,8 @@ impl Window {
                 continue;
             }
             let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
-            // Clamp at zero so a large spread can't produce negative radii, which would
-            // break the SDF in the shader.
-            let zero = Pixels::ZERO;
-            let hole_corner_radii = Corners {
-                top_left: (corner_radii.top_left - shadow.spread_radius).max(zero),
-                top_right: (corner_radii.top_right - shadow.spread_radius).max(zero),
-                bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
-                bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
-            };
+            let hole_corner_radii =
+                corner_radii.map(|radius| spread_corner_radius(*radius, -shadow.spread_radius));
             self.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
