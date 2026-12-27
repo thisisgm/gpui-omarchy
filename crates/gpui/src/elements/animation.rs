@@ -441,13 +441,20 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 let animation_ix = state.animation_ix;
                 let duration = self.animations[animation_ix].duration;
 
-                let elapsed = if self.animations[animation_ix].synced && !duration.is_zero() {
-                    let elapsed = now.saturating_duration_since(cx.synced_animation_epoch);
-                    // Reduce modulo the duration before f32 conversion, which loses sub-second precision at scale.
-                    Duration::from_nanos((elapsed.as_nanos() % duration.as_nanos()) as u64)
+                let synced = self.animations[animation_ix].synced && !duration.is_zero();
+                let start = if synced {
+                    cx.synced_animation_epoch
                 } else {
-                    now.saturating_duration_since(state.start)
+                    state.start
                 };
+                // A draw can precede the start, which may come from a predicted frame time.
+                let origin = now.max(start);
+                let mut elapsed = origin.duration_since(start);
+                if synced {
+                    // Reduce modulo the duration before f32 conversion, which loses sub-second precision at scale.
+                    elapsed =
+                        Duration::from_nanos((elapsed.as_nanos() % duration.as_nanos()) as u64);
+                }
                 let mut delta = if duration.is_zero() {
                     0.0
                 } else {
@@ -466,7 +473,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                     finished = self.animations[animation_ix].oneshot && step >= steps;
                     if !finished {
                         let starts_in = ((step + 1) * duration).div_ceil(steps) - elapsed;
-                        next_step = Some(now + Duration::from_nanos(starts_in as u64));
+                        next_step = Some(origin + Duration::from_nanos(starts_in as u64));
                     }
                 }
 
@@ -501,7 +508,14 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 // The next frame may not lead the executor as this one does, so wake at the step
                 // itself. A frame drawn ahead of the executor may already show the pending step.
                 state.wake.take_if(|(due, _)| *due < next_step);
-                state.render_at(next_step, window, cx);
+                if next_step > cx.background_executor().now() {
+                    state.render_at(next_step, window, cx);
+                } else {
+                    // The frame clock is behind the executor, so an immediate wake could draw this
+                    // same sample forever. Sample again on the next frame instead.
+                    state.wake = None;
+                    window.request_animation_frame();
+                }
             } else {
                 // A hand-off requests the next frame, so the next animation's cap counts from its
                 // first render, as it does after mounting. A stepped animation has no cap.
@@ -685,14 +699,19 @@ mod tests {
     impl Render for AnimationTestView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let rendered_deltas = self.rendered_deltas.clone();
-            div().size_full().child(div().with_animations(
-                "repeating-animation",
-                self.animations.clone(),
-                move |this, _, delta| {
-                    rendered_deltas.borrow_mut().push(delta);
-                    this
-                },
-            ))
+            // Without animations, the child is not mounted yet.
+            div().size_full().when(!self.animations.is_empty(), |this| {
+                this.child(div().with_animations(
+                    "repeating-animation",
+                    self.animations.clone(),
+                    move |this, _, delta| {
+                        let mut deltas = rendered_deltas.borrow_mut();
+                        deltas.push(delta);
+                        assert!(deltas.len() < 100, "the animation never stops rendering");
+                        this
+                    },
+                ))
+            })
         }
     }
 
@@ -823,6 +842,61 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(1));
         cx.run_until_parked();
         assert_eq!(*deltas.borrow(), [0.0, 0.25, 0.5]);
+    }
+
+    #[gpui::test]
+    fn test_steps_drawn_before_their_start_keep_the_pending_wake(cx: &mut TestAppContext) {
+        let now = cx.executor().now();
+        let (deltas, window) = open_test_window_with_animations(cx, vec![]);
+        let platform = cx.test_window(window.into());
+        platform.set_frame_time(Some(now + Duration::from_millis(10)));
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second().with_steps(4)];
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0]);
+
+        // Input draws 8 ms before the predicted start, so the first step is still due at 260 ms.
+        platform.set_frame_time(None);
+        cx.executor().advance_clock(Duration::from_millis(2));
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(257));
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0, 0.0]);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0, 0.0, 0.25]);
+    }
+
+    #[gpui::test]
+    fn test_steps_wait_for_the_next_frame_when_the_frame_clock_is_behind(cx: &mut TestAppContext) {
+        let now = cx.executor().now();
+        let (deltas, window) =
+            open_test_window_with_animations(cx, vec![one_second().repeat_synced().with_steps(4)]);
+        let platform = cx.test_window(window.into());
+        platform.set_frame_time(Some(now + Duration::from_millis(10)));
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+
+        // The wake for the step at 250 ms still samples 10 ms, and so does every frame after it.
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0; 3]);
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(*deltas.borrow(), [0.0; 4]);
+
+        // Once the frame clock catches up, timers drive the steps again.
+        platform.set_frame_time(None);
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(*deltas.borrow(), [0.0, 0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0, 0.0, 0.0, 0.0, 0.5, 0.75]);
     }
 
     #[gpui::test]
