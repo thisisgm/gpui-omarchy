@@ -12,10 +12,9 @@ use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
 use anyhow::Result;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
-#[cfg(any(test, feature = "test-support"))]
-use std::collections::VecDeque;
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{
@@ -52,6 +51,7 @@ pub(crate) struct TestPlatform {
     idle_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
+    pub(crate) credentials: RefCell<TestCredentials>,
     /// Windows wait for a size from the compositor, as Wayland toplevels do.
     pub(crate) defers_first_draw: Cell<bool>,
     /// The message windows fail to finish opening with.
@@ -115,6 +115,44 @@ pub(crate) struct TestSystemNotifications {
     pub(crate) delivered: Vec<SystemNotification>,
     pub(crate) dismissed: Vec<SharedString>,
     response_callback: Option<Box<dyn FnMut(SystemNotificationResponse)>>,
+}
+
+/// An in-memory credential store that belongs to one platform instance.
+///
+/// Like the platform keychains, it holds one entry per URL. Each queued error fails one
+/// call to its operation and leaves the stored entries unchanged.
+#[derive(Default)]
+pub(crate) struct TestCredentials {
+    entries: BTreeMap<String, (String, Vec<u8>)>,
+    pub(crate) write_errors: VecDeque<anyhow::Error>,
+    pub(crate) read_errors: VecDeque<anyhow::Error>,
+    pub(crate) delete_errors: VecDeque<anyhow::Error>,
+}
+
+impl TestCredentials {
+    fn write(&mut self, url: &str, username: &str, password: &[u8]) -> Result<()> {
+        if let Some(error) = self.write_errors.pop_front() {
+            return Err(error);
+        }
+        self.entries
+            .insert(url.to_owned(), (username.to_owned(), password.to_owned()));
+        Ok(())
+    }
+
+    fn read(&mut self, url: &str) -> Result<Option<(String, Vec<u8>)>> {
+        if let Some(error) = self.read_errors.pop_front() {
+            return Err(error);
+        }
+        Ok(self.entries.get(url).cloned())
+    }
+
+    fn delete(&mut self, url: &str) -> Result<()> {
+        if let Some(error) = self.delete_errors.pop_front() {
+            return Err(error);
+        }
+        self.entries.remove(url);
+        Ok(())
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -263,6 +301,7 @@ impl TestPlatform {
             idle_sleep_prevention_count: Arc::new(AtomicUsize::new(0)),
             idle_sleep_prevention_delay: Cell::new(Duration::ZERO),
             idle_sleep_prevention_fails: Cell::new(false),
+            credentials: Default::default(),
             defers_first_draw: Cell::new(false),
             finish_opening_error: Cell::new(None),
             weak: weak.clone(),
@@ -827,16 +866,16 @@ impl Platform for TestPlatform {
         *self.current_find_pasteboard_item.lock() = Some(item);
     }
 
-    fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
-        Task::ready(Ok(()))
+    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+        Task::ready(self.credentials.borrow_mut().write(url, username, password))
     }
 
-    fn read_credentials(&self, _url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        Task::ready(Ok(None))
+    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        Task::ready(self.credentials.borrow_mut().read(url))
     }
 
-    fn delete_credentials(&self, _url: &str) -> Task<Result<()>> {
-        Task::ready(Ok(()))
+    fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
+        Task::ready(self.credentials.borrow_mut().delete(url))
     }
 
     fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
