@@ -330,3 +330,33 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   devices and binds the first supported seat still advertised. If none survives, the
   next supported announcement can bind. Covered by `seat_binding_tests` in
   `crates/gpui_platform_linux/src/linux/wayland/seat_binding_tests.rs`.
+
+## Wave 1A frame timing and wgpu visuals
+
+- Animation elements, spring elements, and scene sprites sample the target
+  presentation time through `Window::frame_time()`. The fallback clock is set
+  for both draws and present-only ticks. Elapsed time saturates on backward
+  timestamps, and springs retain their last integrated timestamp. Step and
+  frame-cap wakes use executor time. Zero-duration one-shots finish immediately,
+  and zero-duration loops keep their start pose without waking.
+- [#353](https://github.com/zed-industries/gpui/pull/353) by ignito-pg and Lukas
+  Wirth mixes gradient stops in sRGB or Oklab and writes sRGB colors. Surfaces
+  that expose only sRGB formats use a non-sRGB view where supported.
+- [#370](https://github.com/zed-industries/gpui/pull/370) by Koimsurai and Lukas
+  Wirth and [#473](https://github.com/zed-industries/gpui/pull/473) by Punith
+  Reddy clamp polychrome, monochrome, and LCD sprite sampling to the centers
+  of each atlas tile's edge texels. This prevents neighboring tiles from
+  bleeding into scaled or transformed sprites.
+- [#447](https://github.com/zed-industries/gpui/pull/447) by W4HO passes quad,
+  shadow, underline, and polychrome sprite instance data in flat varyings.
+  Both WGSL instance transports use these varyings, including the native
+  storage-buffer shader compiled to SPIR-V by Naga.
+- [#812](https://github.com/zed-industries/gpui/pull/812) projects the box onto
+  the CSS gradient direction, so a wide or tall box does not skew the angle.
+  Equal and reversed stops switch colors at the first stop.
+- [#928](https://github.com/zed-industries/gpui/pull/928) applies the CSS
+  corner growth rule to positive and negative spread for drop and inset
+  shadows. Sharp corners stay sharp and radii are clamped at zero.
+- The wgpu shadow fragment shader adds a Bayer offset of up to 0.5/255 to
+  fractional final alpha before blending. Fully transparent and fully opaque
+  pixels retain their alpha. Black shadow RGB stays black.

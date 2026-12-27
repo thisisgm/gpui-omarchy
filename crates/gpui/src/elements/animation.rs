@@ -309,7 +309,9 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
                 updated_at: now,
             });
 
-            let elapsed = now.saturating_duration_since(state.updated_at).as_secs_f32();
+            let elapsed = now
+                .saturating_duration_since(state.updated_at)
+                .as_secs_f32();
             match state.playback {
                 SpringPlayback::Running => {
                     state.spring = state.config.step(state.spring, state.target, elapsed);
@@ -509,11 +511,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 let handed_off = state.animation_ix != animation_ix;
                 match animation.max_fps.filter(|_| animation.steps.is_none()) {
                     Some(max_fps) if max_fps.is_finite() && max_fps > 0.0 && !handed_off => {
-                        state.render_at(
-                            Duration::from_secs_f32(1.0 / max_fps),
-                            window,
-                            cx,
-                        );
+                        state.render_at(Duration::from_secs_f32(1.0 / max_fps), window, cx);
                     }
                     _ => window.request_animation_frame(),
                 }
@@ -766,6 +764,90 @@ mod tests {
                 |element, value| element.left(value),
             )
             .child(div());
+    }
+
+    #[gpui::test]
+    fn test_animation_samples_predicted_frame_time(cx: &mut TestAppContext) {
+        let now = cx.executor().now();
+        let (deltas, window) = open_test_window(cx);
+        let platform = cx.test_window(window.into());
+
+        for (target, delta) in [
+            (Some(now + Duration::from_millis(250)), 0.25),
+            (now.checked_sub(Duration::from_millis(50)), 0.0),
+            (None, 0.0),
+        ] {
+            platform.set_frame_time(target);
+            assert_eq!(simulate_next_frame(&window, cx), 1);
+            assert_eq!(deltas.borrow().last(), Some(&delta));
+            assert_eq!(cx.executor().now(), now);
+        }
+    }
+
+    #[gpui::test]
+    fn test_synced_steps_keep_executor_wakes_on_their_own_clock(cx: &mut TestAppContext) {
+        let now = cx.executor().now();
+        let (deltas, window) =
+            open_test_window_with_animations(cx, vec![one_second().repeat_synced().with_steps(4)]);
+        let platform = cx.test_window(window.into());
+        platform.set_frame_time(Some(now + Duration::from_millis(100)));
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+
+        // The next step is 150 ms away on the frame clock and needs a wake in 150 ms.
+        platform.set_frame_time(Some(now + Duration::from_millis(250)));
+        cx.executor().advance_clock(Duration::from_millis(149));
+        assert_eq!(*deltas.borrow(), [0.0, 0.0]);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0, 0.0, 0.25]);
+    }
+
+    #[gpui::test]
+    fn test_zero_duration_animations_complete_or_stay_static(cx: &mut TestAppContext) {
+        let instant = || Animation::new(Duration::ZERO).with_steps(4);
+        let (oneshot, window) = open_test_window_with_animations(cx, vec![instant()]);
+        assert_eq!(*oneshot.borrow(), [1.0]);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        for repeat in [instant().repeat(), instant().repeat_synced()] {
+            let (deltas, window) = open_test_window_with_animations(cx, vec![repeat]);
+            assert_eq!(*deltas.borrow(), [0.0]);
+            assert_eq!(simulate_next_frame(&window, cx), 0);
+        }
+
+        let (chain, window) = open_test_window_with_animations(cx, vec![instant(), one_second()]);
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(*chain.borrow(), [1.0, 0.0]);
+    }
+
+    #[gpui::test]
+    fn test_spring_samples_predicted_frames_without_integrating_twice(cx: &mut TestAppContext) {
+        let now = cx.executor().now();
+        let rendered_values = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.0), px(100.0)), {
+            let rendered_values = rendered_values.clone();
+            move |_, _| SpringAnimationTestView {
+                target: px(100.0),
+                initial: Some(px(0.0)),
+                playback: SpringPlayback::Running,
+                rendered_values,
+            }
+        });
+        cx.run_until_parked();
+        let platform = cx.test_window(window.into());
+        let target = now + Duration::from_millis(32);
+        platform.set_frame_time(Some(target));
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        let position = *rendered_values.borrow().last().unwrap();
+        assert!(position > px(0.0));
+        assert!(position < px(100.0));
+
+        for time in [now, target] {
+            platform.set_frame_time(Some(time));
+            assert_eq!(simulate_next_frame(&window, cx), 1);
+            assert_eq!(rendered_values.borrow().last(), Some(&position));
+        }
+        assert_eq!(cx.executor().now(), now);
     }
 
     #[gpui::test]

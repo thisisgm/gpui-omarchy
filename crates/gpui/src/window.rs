@@ -3702,7 +3702,9 @@ impl Window {
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
-        let elapsed = self.frame_time().saturating_duration_since(cx.synced_animation_epoch);
+        let elapsed = self
+            .frame_time()
+            .saturating_duration_since(cx.synced_animation_epoch);
         self.rendered_frame.scene.advance_animations(elapsed);
     }
 
@@ -14193,6 +14195,106 @@ mod tests {
             window.paint_drop_shadows(bounds, Default::default(), &[shadow]);
             assert_eq!(window.next_frame.scene.len(), count + 1);
         });
+    }
+
+    #[gpui::test]
+    fn test_shadow_spread_keeps_the_shape_of_corners(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(30.), px(40.)), size(px(80.), px(80.)));
+            for (radius, outward, expected) in [
+                (12., 0., 12.),
+                (12., 8., 20.),
+                (12., -8., 4.),
+                (12., -16., 0.),
+                (4., 8., 11.),
+                (0., 8., 0.),
+                (0., -8., 0.),
+            ] {
+                let radii = Corners::all(px(radius));
+                let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red());
+                window.next_frame.scene.clear();
+                window.paint_drop_shadows(
+                    bounds,
+                    radii,
+                    &[shadow.clone().spread_radius(px(outward))],
+                );
+                window.paint_inset_shadows(
+                    bounds,
+                    radii,
+                    &[shadow.spread_radius(px(-outward)).inset()],
+                );
+                let shadows = &window.next_frame.scene.shadows;
+                assert_eq!(shadows.len(), 2);
+                for shadow in shadows {
+                    assert_eq!(
+                        shadow.shape_corner_radii,
+                        Corners::all(px(expected).scale(window.scale_factor())),
+                        "scale={}, radius={radius}, outward={outward}, inset={}",
+                        window.scale_factor(),
+                        shadow.inset.as_bool()
+                    );
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_scene_animation_samples_the_frame_clock_on_present(cx: &mut TestAppContext) {
+        use crate::{RequestFrameOptions, TimedTransformation, Transformation};
+
+        struct AnimatedSvg;
+        impl Render for AnimatedSvg {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |_, _, _| {},
+                    |bounds, _, window, cx| {
+                        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#;
+                        let animation = SpriteAnimation::new(
+                            TimedTransformation::new(Duration::from_secs(1))
+                                .to(Transformation::default().with_alpha(0.)),
+                            bounds.center(),
+                            window.scale_factor(),
+                        );
+                        window
+                            .paint_animated_svg(
+                                bounds,
+                                "frame-clock-test.svg".into(),
+                                Some(svg),
+                                TransformationMatrix::unit(),
+                                Some(animation),
+                                crate::white(),
+                                cx,
+                            )
+                            .unwrap();
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let window = cx.add_window(|_, _| AnimatedSvg);
+        cx.run_until_parked();
+        let platform = cx.test_window(window.into());
+        let now = cx.executor().now();
+        let request = RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        };
+        let sample = |cx: &mut TestAppContext| {
+            platform.simulate_frame_request(request);
+            window
+                .update(cx, |_, window, _| {
+                    window.rendered_frame.scene.monochrome_sprites[0].color.a
+                })
+                .unwrap()
+        };
+        platform.set_frame_time(Some(now + Duration::from_millis(250)));
+        assert_eq!(sample(cx), 0.75);
+        platform.set_frame_time(now.checked_sub(Duration::from_millis(50)));
+        assert_eq!(sample(cx), 1.0);
+        platform.set_frame_time(None);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        assert_eq!(sample(cx), 0.5);
     }
 
     #[gpui::test]
