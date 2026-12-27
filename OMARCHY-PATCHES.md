@@ -360,3 +360,7 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - The wgpu shadow fragment shader adds a Bayer offset of up to 0.5/255 to
   fractional final alpha before blending. Fully transparent and fully opaque
   pixels retain their alpha. Black shadow RGB stays black.
+- The wgpu atlas tests share the renderer tests' persistent headless device.
+  On Vulkan Loader 1.4.309, parallel Vulkan instance teardown could crash
+  another atlas test in `vkSetDebugUtilsObjectNameEXT` during device creation.
+  Each test still owns its atlas, and both Vulkan cache layers stay enabled.
