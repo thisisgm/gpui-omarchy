@@ -341,7 +341,8 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   frame clock, however far ahead the current frame's target is, so each step
   draws once. Frame-cap wakes count from executor time. Zero-duration one-shots
   finish immediately, and zero-duration loops keep their start pose without
-  waking.
+  waking. If a step is already due on the executor but the frame clock has not
+  reached it, the animation requests the next frame and sets no timer.
 - Wayland reports a target presentation time only while it requests a frame.
   Between frames it keeps the last target to keep later ones monotonic, but
   `Window::frame_time()` falls back to the draw's own clock. An input event that
@@ -375,3 +376,77 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   another atlas test in `vkSetDebugUtilsObjectNameEXT` during device creation.
   Each test still owns its atlas, and both Vulkan cache layers stay enabled.
   Each atlas test also fails on wgpu validation errors its own thread raises.
+
+## Wave 1B memory bounds, lists, scrolling, and accessibility
+
+### Memory
+
+- [#766](https://github.com/zed-industries/gpui/pull/766) by Visual caps `TextSystem::raster_bounds` at 65,536 entries
+  and clears it when fonts are added.
+- [#767](https://github.com/zed-industries/gpui/pull/767) by Lukas Wirth bounds the idle text caches: glyph widths, line
+  wrappers, font lookups, and layout buffers. It adds the `hashlink` crate. The
+  fork keeps its text epoch. A line wrapper takes its font and its width
+  snapshot under one pool lock, so both come from the same epoch, and
+  installing fonts evicts idle widths and rejects wrappers returned late. The
+  held-line retention across redraws is unchanged.
+- [#778](https://github.com/zed-industries/gpui/pull/778) by Lukas Wirth stores conditional styles, canvas callbacks, and
+  the interactivity of `div`, `img`, `svg`, and `uniform_list` in the element
+  arena, and keeps one list of mouse listeners per element. Mouse listeners
+  still occupy one slot each in the frame and still map mirrored events before
+  they run. `Interactivity::base_style` is now a `StyleRefinement`, not a
+  `Box<StyleRefinement>`, and the standalone `GroupStyle` is deprecated.
+- [#798](https://github.com/zed-industries/gpui/pull/798) by Lukas Wirth allocates the ARIA, keyboard, and drag and drop
+  state of an element on first use. `external_drag_at_start` uses the same
+  storage.
+- [#803](https://github.com/zed-industries/gpui/pull/803) by Lukas Wirth registers mouse move listeners for hover styles
+  and drags only when the element has them.
+
+### Data structures and macros
+
+- [#1127](https://github.com/zed-industries/gpui/pull/1127), [#1128](https://github.com/zed-industries/gpui/pull/1128), [#1129](https://github.com/zed-industries/gpui/pull/1129),
+  [#1130](https://github.com/zed-industries/gpui/pull/1130), and [#1131](https://github.com/zed-industries/gpui/pull/1131) by Lukas Wirth fix `sum_tree`: seeking forward from
+  before the first item keeps the items, a finished `Iter` stays finished,
+  `TreeMap::remove_range` ignores inverted ranges, `find_exact` respects `Bias`
+  at a leaf, and `SumTree::edit` stores a repeated key once.
+- [#1179](https://github.com/zed-industries/gpui/pull/1179) by Lukas Wirth derives `Action` for empty braced and tuple
+  structs.
+
+### Lists and scrolling
+
+- [#403](https://github.com/zed-industries/gpui/pull/403) by Paul G reveals rows that are not measured yet and resumes
+  tail following only when layout reached the last row. Rows that stream in
+  below the viewport no longer resume it early.
+- [#478](https://github.com/zed-industries/gpui/pull/478) by Lukas Wirth fixes `uniform_list` scrolling and child
+  geometry. [#588](https://github.com/zed-industries/gpui/pull/588) needs it. `fixed_item_size` keeps skipping the
+  measurement pass.
+- [#588](https://github.com/zed-industries/gpui/pull/588) by Lukas Wirth keeps small scroll deltas at large offsets.
+- [#592](https://github.com/zed-industries/gpui/pull/592) by Lukas Wirth fixes the visible row lookup and nested scroll
+  anchors in `Div`.
+- [#384](https://github.com/zed-industries/gpui/pull/384) by Punith Reddy and Lukas Wirth clamps a scroll offset when the
+  scroll event arrives, so the next render reads a valid offset.
+- [#755](https://github.com/zed-industries/gpui/pull/755) by Fardad Mohammadi and Lukas Wirth applies a list's scroll
+  events in order between paints. `ScrollDelta::coalesce` is deprecated.
+- [#811](https://github.com/zed-industries/gpui/pull/811) by Lukas Wirth takes scroll padding from the resolved layout, so
+  percentage padding uses the width of the containing block. The fork records
+  the element being prepainted in `Window::with_prepaint_layout`.
+- [#1025](https://github.com/zed-industries/gpui/pull/1025) by Kanq, Khangdz82, and Lukas Wirth keeps an empty padded
+  scroll container, an image, or an SVG at offset zero.
+
+### Accessibility
+
+- [#321](https://github.com/zed-industries/gpui/pull/321) by 肆意妄为 adds `aria_disabled`.
+- [#539](https://github.com/zed-industries/gpui/pull/539) by Alex Nikolaev converts the 1-based `aria_position_in_set` to
+  AccessKit's 0-based index.
+- [#638](https://github.com/zed-industries/gpui/pull/638) by Koimsurai gives the root node the bounds of the window. The
+  fork rounds them to whole device pixels like every other node.
+- [#751](https://github.com/zed-industries/gpui/pull/751) by Fardad Mohammadi rounds node bounds to whole device pixels.
+  In a mirrored window the fork rounds first and mirrors the device pixels, so
+  a node still matches its painted quad ([#22](https://github.com/thisisgm/gpui-omarchy/pull/22)).
+
+### Test platform
+
+- `TestPlatform` keeps credentials in memory, one entry per URL, and each app
+  has its own store. `TestAppContext::fail_next_credentials_write`,
+  `fail_next_credentials_read`, and `fail_next_credentials_delete` each queue
+  one failure that leaves the store unchanged. `reset_credentials` clears the
+  store and the queued failures.
