@@ -497,6 +497,10 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   window closes, GPUI forgets the files before the close observers run, so
   they cannot reach a window that opens later. Closing another window leaves
   the drag alone. This applies on every platform.
+- Fork: a draw takes the active drag out of `App` while it runs `can_drop`, the
+  drag-over styles and the drag's view. `App::with_active_drag` puts it back
+  only if that code neither ended the drag, as by closing its window, nor
+  started another one.
 - `App::on_native_drop` still decides drops on Wayland only.
 
 ### X11 windows

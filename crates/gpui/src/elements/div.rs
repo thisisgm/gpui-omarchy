@@ -3596,7 +3596,7 @@ impl Interactivity {
         }
 
         if let Some(hitbox) = hitbox {
-            if let Some(drag) = cx.active_drag.take() {
+            cx.with_active_drag(|drag, cx| {
                 let mut can_drop = true;
                 if let Some(can_drop_predicate) = self
                     .drag_drop
@@ -3626,8 +3626,7 @@ impl Interactivity {
                 }
 
                 style.mouse_cursor = drag.cursor_style;
-                cx.active_drag = Some(drag);
-            }
+            });
         }
 
         if let Some(element_state) = element_state {

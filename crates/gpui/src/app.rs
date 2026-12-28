@@ -3460,6 +3460,25 @@ impl App {
             .take_if(|drag| drag.receiving_window == Some(window));
     }
 
+    /// Calls `f` with the active drag out of its slot, so that `f` can use the app, then puts it back.
+    /// A drag that `f` started stays. A drag that `f` ended, as by closing the window it is over, stays ended.
+    pub(crate) fn with_active_drag<R>(
+        &mut self,
+        f: impl FnOnce(&AnyDrag, &mut Self) -> R,
+    ) -> Option<R> {
+        let drag = self.active_drag.take()?;
+        let platform_owned = self.platform_owned_drag.is_some();
+        let result = f(&drag, self);
+        let platform_ended = platform_owned && self.platform_owned_drag.is_none();
+        let receiver_closed = drag
+            .receiving_window
+            .is_some_and(|window| !self.windows.contains_key(window));
+        if self.active_drag.is_none() && !platform_ended && !receiver_closed {
+            self.active_drag = Some(drag);
+        }
+        Some(result)
+    }
+
     /// Sets the cursor style for the currently active drag operation.
     pub fn set_active_drag_cursor_style(
         &mut self,

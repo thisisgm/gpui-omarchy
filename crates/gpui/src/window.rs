@@ -5267,12 +5267,13 @@ impl Window {
             self.prompt = Some(prompt);
         } else if cx.platform_draws_drag_in(self.handle.window_id()) {
             // The platform already draws the payload's image under the pointer.
-        } else if let Some(active_drag) = cx.active_drag.take() {
+        } else if let Some(element) = cx.with_active_drag(|active_drag, cx| {
             let mut element = active_drag.view.clone().into_any_element();
             let offset = self.mouse_position() - active_drag.cursor_offset;
             element.prepaint_as_root(offset, AvailableSpace::min_size(), self, cx);
+            element
+        }) {
             active_drag_element = Some(element);
-            cx.active_drag = Some(active_drag);
         } else {
             tooltip_element = self.prepaint_tooltip(cx);
         }
@@ -10175,8 +10176,8 @@ mod tests {
 
     use crate::executor::TaskExt as _;
     use crate::{
-        AnyWindowHandle, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase, Bounds,
-        Capslock, ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase,
+        AnyWindowHandle, App, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase,
+        Bounds, Capslock, ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase,
         DragMoveEvent, Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths,
         FileDropEvent, FocusHandle, FontId, GlyphId, InputEvent as _, InteractiveElement as _,
         IntoElement, KeyDownEvent, Keystroke, LongPressEvent, Modifiers, ModifiersChangedEvent,
@@ -13802,6 +13803,132 @@ mod tests {
         close_window(cx, last);
         assert!(cx.update(|cx| cx.has_active_drag()));
         cx.update_window(target, |_, window, cx| assert!(cx.stop_active_drag(window)))
+            .unwrap();
+    }
+
+    /// Runs its hook once, from the `can_drop` predicate that a draw calls.
+    struct PredicateView(Rc<RefCell<Option<Box<dyn FnOnce(&mut App)>>>>);
+
+    impl Render for PredicateView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let hook = self.0.clone();
+            // Without a drop listener the element has no hitbox, and the predicate is not called.
+            div()
+                .size_full()
+                .on_drop(|_: &ExternalPaths, _, _| {})
+                .can_drop(move |_, _, cx| {
+                    let hook = hook.borrow_mut().take();
+                    if let Some(hook) = hook {
+                        hook(cx);
+                    }
+                    true
+                })
+        }
+    }
+
+    /// Draws a new window whose `can_drop` predicate calls `hook`.
+    fn draw_with_predicate(cx: &mut TestAppContext, hook: impl FnOnce(&mut App) + 'static) {
+        let slot = Rc::new(RefCell::new(None));
+        let view = PredicateView(slot.clone());
+        let window = cx.add_window(move |_, _| view);
+        *slot.borrow_mut() = Some(Box::new(hook) as Box<dyn FnOnce(&mut App)>);
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert!(slot.borrow().is_none(), "the predicate did not run");
+    }
+
+    fn remove_window(cx: &mut App, window: AnyWindowHandle) {
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_predicate_that_closes_the_receiving_window_ends_its_drag(cx: &mut TestAppContext) {
+        let drops = Rc::default();
+        let drags_at_close = Rc::new(RefCell::new(Vec::new()));
+        let _observer = cx.update(|cx| {
+            cx.set_quit_mode(crate::QuitMode::Explicit);
+            let drags_at_close = drags_at_close.clone();
+            cx.on_window_closed(move |cx, _| drags_at_close.borrow_mut().push(cx.has_active_drag()))
+        });
+        let first = file_drop_window(cx, &drops);
+        drag_file_in(cx, first, "/tmp/a");
+        assert!(cx.update(|cx| cx.has_active_drag()));
+
+        draw_with_predicate(cx, move |cx| remove_window(cx, first));
+        assert_eq!(*drags_at_close.borrow(), [false]);
+        assert!(!cx.update(|cx| cx.has_active_drag()));
+
+        let second = file_drop_window(cx, &drops);
+        drag_file_in(cx, second, "/tmp/b");
+        drop_file(cx, second);
+        assert_eq!(*drops.borrow(), [PathBuf::from("/tmp/b")]);
+    }
+
+    #[gpui::test]
+    fn a_predicate_that_closes_no_or_another_window_keeps_the_drag(cx: &mut TestAppContext) {
+        let drops = Rc::default();
+        let target = file_drop_window(cx, &drops);
+        let unrelated = file_drop_window(cx, &drops);
+        drag_file_in(cx, target, "/tmp/a");
+        draw_with_predicate(cx, |_| {});
+        assert!(cx.update(|cx| cx.has_active_drag()));
+        draw_with_predicate(cx, move |cx| remove_window(cx, unrelated));
+        assert!(cx.update(|cx| cx.has_active_drag()));
+        drop_file(cx, target);
+        assert_eq!(*drops.borrow(), [PathBuf::from("/tmp/a")]);
+    }
+
+    #[gpui::test]
+    fn a_predicate_that_closes_the_source_window_ends_its_platform_drag(cx: &mut TestAppContext) {
+        let source = file_drop_window(cx, &Rc::default());
+        cx.update(|cx| {
+            let view = cx.new(|_| Empty);
+            cx.start_drag((), view, Point::default(), None);
+            assert!(cx.keep_active_drag_with_platform(source.window_id(), false));
+        });
+        draw_with_predicate(cx, |_| {});
+        assert!(cx.update(|cx| cx.has_active_drag()));
+        draw_with_predicate(cx, move |cx| remove_window(cx, source));
+        assert!(!cx.update(|cx| cx.has_active_drag()));
+    }
+
+    /// Starts a drag of the number 2 when it is drawn as the drag of the number 1.
+    struct ReplacingDragView;
+
+    impl Render for ReplacingDragView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let view = cx.new(|_| Empty);
+            cx.start_drag(2, view, Point::default(), None);
+            Empty
+        }
+    }
+
+    #[gpui::test]
+    fn a_drag_that_starts_during_a_draw_replaces_the_old_one(cx: &mut TestAppContext) {
+        fn dragged(cx: &mut TestAppContext) -> Option<i32> {
+            cx.update(|cx| cx.active_drag.as_ref()?.value.downcast_ref().copied())
+        }
+        cx.update(|cx| {
+            let view = cx.new(|_| Empty);
+            cx.start_drag(1, view, Point::default(), None);
+        });
+        draw_with_predicate(cx, |cx| {
+            let view = cx.new(|_| Empty);
+            cx.start_drag(2, view, Point::default(), None);
+        });
+        assert_eq!(dragged(cx), Some(2));
+
+        let window = file_drop_window(cx, &Rc::default());
+        cx.update(|cx| {
+            let view = cx.new(|_| ReplacingDragView);
+            cx.start_drag(1, view, Point::default(), None);
+        });
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert_eq!(dragged(cx), Some(2));
+        cx.update_window(window, |_, window, cx| assert!(cx.stop_active_drag(window)))
             .unwrap();
     }
 
