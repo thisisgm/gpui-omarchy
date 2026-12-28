@@ -407,6 +407,9 @@ impl Interactivity {
             .push(ElementMouseListener::new::<MouseMoveEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture
+                        && window
+                            .platform_drag_id
+                            .is_none_or(|id| cx.active_drag_id() == Some(id))
                         && let Some(drag) = &cx.active_drag
                         && drag.value.as_ref().type_id() == TypeId::of::<T>()
                     {
@@ -3019,8 +3022,7 @@ impl Interactivity {
                         for (drop_state_type, listener) in &drop_listeners {
                             if *drop_state_type == drag_state_type {
                                 // A listener may have replaced the drag that this release drops.
-                                let Some(drag) = cx.take_active_drag(window.released_drag_id)
-                                else {
+                                let Some(drag) = window.take_released_drag(cx) else {
                                     break;
                                 };
 

@@ -189,8 +189,10 @@ impl super::drag_events::DropHost for WaylandClientStatePtr {
         window.handle()
     }
 
-    fn input(window: &Self::Window, event: FileDropEvent) {
-        window.handle_input(PlatformInput::FileDrop(event));
+    fn input(window: &Self::Window, event: FileDropEvent) -> bool {
+        window
+            .handle_input(PlatformInput::FileDrop(event))
+            .file_drop_accepted
     }
 }
 
@@ -534,6 +536,7 @@ pub(crate) fn drag_serial(
 
 pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
+    token: super::drag::DragToken,
     icon: Option<DragIcon>,
     window: WaylandWindowStatePtr,
     source_id: u64,
@@ -840,7 +843,7 @@ impl WaylandClientStatePtr {
         let pending_drag_end = state.pending_drag_end.clone();
         drop(state);
         dispatch_drag_ended(&loop_handle, pending_drag_end, move |input| {
-            drag.window.handle_input(input)
+            drag.window.handle_input(input);
         });
         true
     }
@@ -950,6 +953,8 @@ impl WaylandClientStatePtr {
         for representation in payload.representations() {
             source.offer(representation.mime_type().to_owned());
         }
+        let token = super::drag::DragToken::new();
+        source.offer(token.mime.clone());
         let mut offered = Vec::new();
         if source.version() >= 3 {
             let mut supported = DndAction::empty();
@@ -1004,6 +1009,7 @@ impl WaylandClientStatePtr {
         state.drag.native_started();
         state.external_drag = Some(ExternalDrag {
             source,
+            token,
             icon,
             window,
             source_id,
@@ -3574,6 +3580,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 let Some(offer) = state.drag.resume(generation, offer) else {
                     return;
                 };
+                let own = state
+                    .external_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.token.names(&offer));
                 let selection = super::drag::accept_offer_with_actions(
                     &offer.inner,
                     serial,
@@ -3597,6 +3607,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 ) else {
                     return;
                 };
+                state.drag.own = own;
                 let generation = request.generation;
                 let task = state
                     .common
@@ -3757,6 +3768,7 @@ impl Dispatch<wl_data_source::WlDataSource, SourceData> for WaylandClientStatePt
                     gpui::NativeDragPhase::Dropped | gpui::NativeDragPhase::Finished
                 ) {
                     let drag = state.external_drag.as_mut().unwrap();
+                    drag.token.dropped = true;
                     drag.action = super::drag::performed_action(drag.action, &drag.offered);
                 }
                 let drag = state.external_drag.as_ref().unwrap();
@@ -4424,7 +4436,7 @@ mod drag_origin_tests {
         .unwrap();
         let mut native = native;
         native.simulate_input(super::PlatformInput::FileDrop(
-            super::FileDropEvent::Entered {
+            super::FileDropEvent::OwnDragEntered {
                 position: gpui::point(gpui::px(10.), gpui::px(10.)),
                 paths: gpui::ExternalPaths(
                     [std::path::PathBuf::from("/tmp/replacement-drag")]

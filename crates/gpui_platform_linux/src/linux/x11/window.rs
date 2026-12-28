@@ -3,8 +3,8 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::{X11ClientStatePtr, apply_xim_preedit};
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, FileDropEvent, ForegroundExecutor,
-    GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, FileDropEvent,
+    ForegroundExecutor, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
     ResizeEdge, ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
@@ -1237,16 +1237,17 @@ impl X11WindowStatePtr {
         std::mem::take(&mut state.presented) || state.redraw_requested
     }
 
-    pub fn handle_input(&self, input: PlatformInput) {
+    pub fn handle_input(&self, input: PlatformInput) -> DispatchEventResult {
+        let mut result = DispatchEventResult::default();
         if self.is_blocked() && !reaches_blocked_window(&input) {
-            return;
+            return result;
         }
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
-            let result = fun(input.clone());
+            result = fun(input.clone());
             self.callbacks.borrow_mut().input = Some(fun);
             if !result.propagate {
-                return;
+                return result;
             }
         }
         if let PlatformInput::KeyDown(event) = input {
@@ -1263,6 +1264,7 @@ impl X11WindowStatePtr {
                 }
             }
         }
+        result
     }
 
     pub fn handle_ime_commit(&self, text: String) {

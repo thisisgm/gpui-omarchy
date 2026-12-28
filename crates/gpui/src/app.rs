@@ -53,15 +53,15 @@ use crate::{
     Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
     AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
     BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DispatchPhase,
-    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FocusHandle,
-    FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId,
-    Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
-    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
-    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
-    WindowInvalidator, WindowingRequest,
+    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FileDropEvent,
+    FocusHandle, FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
+    LayoutId, Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
+    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
+    RenderablePromptHandle, Reservation, ScreenCaptureSource, SharedString, SubscriberSet,
+    Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
+    TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
+    WindowHandle, WindowId, WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
 };
@@ -3354,21 +3354,38 @@ impl App {
         self.activate_drag(drag, None);
     }
 
-    /// Makes files that the platform dragged into `window` the active drag, unless a drag that began in the app is active.
-    /// They may be this app's own platform drag over another window, so a suspended drag stays with the platform.
-    pub(crate) fn begin_incoming_drag(&mut self, drag: AnyDrag, window: WindowId) {
-        // A quick platform drag leaves its source window before that window hears of it.
-        let source = self.platform_owned_drag.as_ref().map(|d| d.source_window);
-        if let Some(source) = source.filter(|source| *source != window) {
+    /// Whether the platform's drag, not another one, is what `event` moves, drops or ends in `window`.
+    /// An entering drag is first given its place: the app's own drag is restored, or the active drag makes way for files.
+    pub(crate) fn admit_file_drop(&mut self, event: &FileDropEvent, window: WindowId) -> bool {
+        match event {
+            FileDropEvent::OwnDragEntered { .. } => {
+                self.platform_drag_restored_in(window)
+                    || self.restore_platform_drag(window)
+                    || self.make_way_for_files()
+            }
+            FileDropEvent::Entered { .. } => self.make_way_for_files(),
+            FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. } => {
+                self.platform_may_drop_in(window)
+            }
+            FileDropEvent::Exited | FileDropEvent::Ended => true,
+        }
+    }
+
+    /// Whether files from the platform may become the active drag. They never replace a drag that began in the app.
+    fn make_way_for_files(&mut self) -> bool {
+        // The platform's own drag left its source window, maybe before that window heard of it.
+        if let Some(source) = self.platform_owned_drag.as_ref().map(|d| d.source_window) {
             self.hand_restored_drag_to_platform(source);
         }
-        if self
-            .active_drag_session
+        self.active_drag_session
             .as_ref()
             .is_none_or(|session| session.receiving_window.is_some())
-        {
-            self.activate_drag(drag, Some(window));
-        }
+    }
+
+    /// Makes admitted files that the platform dragged into `window` the active drag.
+    /// They may be this app's own platform drag over another window, so a suspended drag stays with the platform.
+    pub(crate) fn begin_incoming_drag(&mut self, drag: AnyDrag, window: WindowId) {
+        self.activate_drag(drag, Some(window));
     }
 
     fn activate_drag(&mut self, drag: AnyDrag, receiving_window: Option<WindowId>) {
@@ -3463,8 +3480,8 @@ impl App {
         })
     }
 
-    /// Whether a platform drop in `window` may drop the active drag: no other drag replaced the platform's.
-    pub(crate) fn platform_may_drop_in(&self, window: WindowId) -> bool {
+    /// Whether the platform may move or drop the active drag in `window`: no other drag replaced the platform's.
+    fn platform_may_drop_in(&self, window: WindowId) -> bool {
         self.platform_drag_restored_in(window)
             || self
                 .active_drag_session

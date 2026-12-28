@@ -20,7 +20,8 @@ pub(crate) trait DropHost {
         ) -> R,
     ) -> Option<R>;
     fn handle(window: &Self::Window) -> AnyWindowHandle;
-    fn input(window: &Self::Window, event: FileDropEvent);
+    /// Returns `DispatchEventResult::file_drop_accepted`.
+    fn input(window: &Self::Window, event: FileDropEvent) -> bool;
 }
 
 pub(crate) fn motion<H: DropHost>(host: &H, position: Point<Pixels>) {
@@ -72,8 +73,8 @@ pub(crate) fn action<H: DropHost>(
 }
 
 pub(crate) fn dispatch<H: DropHost>(host: &H) {
-    let Some(Some((offer, window, mut event, generation, entered, dropped, paths, common))) = host
-        .with_drag(|drag, modifiers, common| {
+    let Some(Some((offer, window, mut event, generation, entered, dropped, own, paths, common))) =
+        host.with_drag(|drag, modifiers, common| {
             let (Some(offer), Some(window), Some(data)) =
                 (drag.offer.clone(), drag.window.clone(), drag.data.clone())
             else {
@@ -95,6 +96,7 @@ pub(crate) fn dispatch<H: DropHost>(host: &H) {
                 drag.generation,
                 drag.entered,
                 drag.dropped,
+                drag.own,
                 drag.paths.clone(),
                 common.clone(),
             ))
@@ -109,11 +111,13 @@ pub(crate) fn dispatch<H: DropHost>(host: &H) {
             return;
         }
         if has_paths {
+            let position = event.position;
             H::input(
                 &window,
-                FileDropEvent::Entered {
-                    position: event.position,
-                    paths,
+                if own {
+                    FileDropEvent::OwnDragEntered { position, paths }
+                } else {
+                    FileDropEvent::Entered { position, paths }
                 },
             );
         }
@@ -127,7 +131,8 @@ pub(crate) fn dispatch<H: DropHost>(host: &H) {
     if !dropped {
         return;
     }
-    let accepted = (offer.version() < 3 || event.action.is_some()) && {
+    let has_callback = common.borrow().callbacks.native_drop.is_some();
+    let mut accepted = (offer.version() < 3 || event.action.is_some()) && {
         event.dropped = true;
         transfer::allow_drop(&common, event.clone(), has_paths)
     };
@@ -135,7 +140,7 @@ pub(crate) fn dispatch<H: DropHost>(host: &H) {
         return;
     }
     if has_paths {
-        H::input(
+        let delivered = H::input(
             &window,
             if accepted {
                 FileDropEvent::Submit {
@@ -145,6 +150,8 @@ pub(crate) fn dispatch<H: DropHost>(host: &H) {
                 FileDropEvent::Exited
             },
         );
+        // Without a callback that took the drop, it succeeds only if the app still had these files.
+        accepted &= has_callback || delivered;
     }
     host.with_drag(|drag, _, _| drag.submit(generation, accepted));
 }

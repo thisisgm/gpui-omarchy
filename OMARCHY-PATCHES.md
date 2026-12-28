@@ -505,7 +505,24 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   platform takes keeps its ID there. A drag that starts in the app replaces the
   platform's one, whose drop, exit, end and closed source window then leave the
   new drag alone. A payload goes out only with the drag that it was made for,
-  and a mouse up drops or ends only the drag that was active when it began.
+  and a mouse up drops or ends only the drag that was active when it began, even
+  while a draw has that drag out of its slot.
+- Fork: a drag that comes back is known by its offer, not by its window or its
+  paths. On Wayland the source offers one more type, `pid/drag/` and a random
+  number. `DragToken` compares it when an offer enters, until the drag is
+  dropped, and `DataOffer` keeps it out of the types that the app sees. A match
+  arrives as `FileDropEvent::OwnDragEntered`, which restores the drag in its
+  source window. Any other offer there arrives as `Entered`, suspends the old
+  drag, and brings its own files. Older versions skip `pid/` types.
+- Fork: `App::admit_file_drop` decides once per platform drag event whether the
+  drag may act in the window. While a drag that began in the app is active it
+  may not: no mouse event is made from the event, no payload or view is
+  created, and the new drag's payload callback stays unused. A drag that a
+  listener starts during a platform move is not moved or promoted by that move.
+- Fork: `DispatchEventResult::file_drop_accepted` says whether a drop released
+  the platform's drag, whether or not a listener wanted it. X11 sends it in
+  `XdndFinished`. Wayland refuses the offer without it, unless an
+  `App::on_native_drop` callback took the drop.
 - `App::on_native_drop` still decides drops on Wayland only.
 
 ### X11 windows

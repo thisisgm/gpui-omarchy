@@ -1955,7 +1955,7 @@ mod deferred_frame_tests {
                 gpui_window.set_frame_time(platform.frame_time());
                 gpui::DispatchEventResult {
                     propagate: !gpui_window.simulate_input(input),
-                    default_prevented: false,
+                    ..Default::default()
                 }
             }
         }));
@@ -3325,21 +3325,26 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    pub fn handle_input(&self, input: PlatformInput) {
-        self.handle_input_with_timestamp(input, None);
+    pub fn handle_input(&self, input: PlatformInput) -> gpui::DispatchEventResult {
+        self.handle_input_with_timestamp(input, None)
     }
 
-    pub fn handle_input_with_timestamp(&self, input: PlatformInput, timestamp_ms: Option<u32>) {
+    pub fn handle_input_with_timestamp(
+        &self,
+        input: PlatformInput,
+        timestamp_ms: Option<u32>,
+    ) -> gpui::DispatchEventResult {
         self.restart_failed_present(RetryWake::Demand);
+        let mut result = gpui::DispatchEventResult::default();
         if self.is_blocked() {
-            return;
+            return result;
         }
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
-            let result = fun(input.clone(), timestamp_ms);
+            result = fun(input.clone(), timestamp_ms);
             self.callbacks.borrow_mut().input = Some(fun);
             if !result.propagate {
-                return;
+                return result;
             }
         }
         if let PlatformInput::KeyDown(event) = input
@@ -3353,6 +3358,7 @@ impl WaylandWindowStatePtr {
                 self.state.borrow_mut().input_handler = Some(input_handler);
             }
         }
+        result
     }
 
     pub fn set_focused(&self, focus: bool) {

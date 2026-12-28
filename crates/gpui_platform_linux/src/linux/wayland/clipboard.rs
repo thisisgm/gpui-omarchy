@@ -35,6 +35,9 @@ impl ReceiveData for ZwpPrimarySelectionOfferV1 {
         self.destroy();
     }
 }
+/// Starts the type that names one drag of a GPUI app. Readers skip `pid/` types, so nobody asks for its data.
+pub(crate) const DRAG_TOKEN: &str = "pid/drag/";
+
 struct OfferLife<T: ReceiveData>(T);
 impl<T: ReceiveData> Drop for OfferLife<T> {
     fn drop(&mut self) {
@@ -46,6 +49,8 @@ impl<T: ReceiveData> Drop for OfferLife<T> {
 pub(crate) struct DataOffer<T: ReceiveData> {
     pub inner: T,
     pub mime_types: Vec<String>,
+    // Kept apart from the types, which the app sees and which are limited in number.
+    pub drag_token: Option<String>,
     // The actions a drag source allows, sent before Enter; None when the compositor never sent them.
     pub source_actions: Option<DndAction>,
     _life: Arc<OfferLife<T>>,
@@ -56,11 +61,14 @@ impl<T: ReceiveData> DataOffer<T> {
             _life: Arc::new(OfferLife(inner.clone())),
             inner,
             mime_types: Vec::new(),
+            drag_token: None,
             source_actions: None,
         }
     }
     pub fn add_mime_type(&mut self, mime_type: String) {
-        if mime_type.len() <= 4096
+        if mime_type.starts_with(DRAG_TOKEN) {
+            self.drag_token = Some(mime_type);
+        } else if mime_type.len() <= 4096
             && self.mime_types.len() < TYPE_LIMIT
             && !self.mime_types.contains(&mime_type)
         {

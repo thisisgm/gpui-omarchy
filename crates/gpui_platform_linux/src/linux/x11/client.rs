@@ -976,12 +976,15 @@ impl X11Client {
         let drag = state.take_xdnd();
         drop(state);
         let position = drag.position;
-        let accepted = drag.accepts() && !window.is_blocked();
-        if accepted {
-            window.handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+        let accepted = if drag.accepts() && !window.is_blocked() {
+            // The app declines the drop if it no longer has these files.
+            window
+                .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }))
+                .file_drop_accepted
         } else {
             end_file_drag(window);
-        }
+            false
+        };
         let state = self.0.borrow();
         xdnd_send(&state.xcb_connection, drag.finished(&state.atoms, accepted));
     }

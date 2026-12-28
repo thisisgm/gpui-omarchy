@@ -1,14 +1,36 @@
-use super::clipboard::{DataOffer, ReadCompletion, ReadRequest, ReadSlot, ReceiveData};
+use super::clipboard::{DRAG_TOKEN, DataOffer, ReadCompletion, ReadRequest, ReadSlot, ReceiveData};
 use crate::linux::transfer::{self, Cancel, TransferPermit};
 use gpui::{
     ClipboardEntry, ClipboardItem, ClipboardReadError, ExternalPaths, MimePayload,
     NativeDragAction, NativeDragActions, Pixels, Point,
 };
 use std::{
+    hash::{BuildHasher as _, Hasher as _, RandomState},
     marker::PhantomData,
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
+
+/// Names one outgoing drag in its own offer. The source window alone cannot tell that drag from the next one.
+pub(crate) struct DragToken {
+    pub mime: String,
+    /// The drag was dropped somewhere, so it enters no window again. A read that already runs keeps `DragState::own`.
+    pub dropped: bool,
+}
+impl DragToken {
+    pub fn new() -> Self {
+        // Random, because processes in different sandboxes can have the same ID.
+        let id = RandomState::new().build_hasher().finish();
+        Self {
+            mime: format!("{DRAG_TOKEN}{id:016x}"),
+            dropped: false,
+        }
+    }
+    /// Whether an offer that enters a window now is this drag.
+    pub fn names<T: ReceiveData>(&self, offer: &DataOffer<T>) -> bool {
+        !self.dropped && offer.drag_token.as_ref() == Some(&self.mime)
+    }
+}
 
 pub(crate) struct DragState<Offer, Window> {
     pub offer: Option<Offer>,
@@ -20,6 +42,8 @@ pub(crate) struct DragState<Offer, Window> {
     pub dropped: bool,
     pub entered: bool,
     pub refused: bool,
+    /// The offer is the drag that this app gave to the compositor.
+    pub own: bool,
     pub data: Option<MimePayload>,
     pub paths: ExternalPaths,
     pub offered_types: Arc<[String]>,
@@ -50,6 +74,7 @@ impl<Offer, Window> DragState<Offer, Window> {
             dropped: false,
             entered: false,
             refused: false,
+            own: false,
             data: None,
             paths: ExternalPaths::default(),
             offered_types: Arc::default(),
@@ -74,6 +99,7 @@ impl<Offer, Window> DragState<Offer, Window> {
         self.entered = false;
         self.dropped = false;
         self.refused = false;
+        self.own = false;
         self.action = None;
         self.selected = None;
     }
@@ -785,6 +811,24 @@ mod offer_life_tests {
         let mut offer = DataOffer::new(fake);
         offer.add_mime_type(transfer::URI_LIST.into());
         (offer, log)
+    }
+    #[test]
+    fn only_the_offer_of_an_undropped_drag_is_that_drag() {
+        let mut token = DragToken::new();
+        let next = DragToken::new();
+        let carrying = |token: &DragToken| {
+            let mut offer = offer().0;
+            offer.add_mime_type(token.mime.clone());
+            offer
+        };
+        assert!(token.names(&carrying(&token)));
+        assert!(!token.names(&offer().0), "an offer of another app");
+        assert!(!token.names(&carrying(&next)), "another drag");
+        assert_eq!(carrying(&token).mime_types, [transfer::URI_LIST]);
+        token.dropped = true;
+        assert!(!token.names(&carrying(&token)));
+        // Versions that do not know the token leave it unread.
+        assert!(transfer::selected_types(&[token.mime], true).is_empty());
     }
     #[test]
     fn refused_hover_keeps_the_offer_until_the_next_enter() {

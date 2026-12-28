@@ -863,6 +863,14 @@ pub enum FileDropEvent {
         /// The paths of the files that are being dragged.
         paths: ExternalPaths,
     },
+    /// The drag that this app gave to the platform has entered the window.
+    /// Its source window restores the original drag. Any other window gets the files.
+    OwnDragEntered {
+        /// The position of the mouse relative to the window.
+        position: Point<Pixels>,
+        /// The paths of the files that are being dragged.
+        paths: ExternalPaths,
+    },
     /// The files are being dragged over the window
     Pending {
         /// The position of the mouse relative to the window.
