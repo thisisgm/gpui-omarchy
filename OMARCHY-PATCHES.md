@@ -513,12 +513,17 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   dropped, and `DataOffer` keeps it out of the types that the app sees. A match
   arrives as `FileDropEvent::OwnDragEntered`, which restores the drag in its
   source window. Any other offer there arrives as `Entered`, suspends the old
-  drag, and brings its own files. Older versions skip `pid/` types.
+  drag, and brings its own files. If a draw has the old drag out of its slot,
+  that drag cannot be suspended and ends instead. Older versions skip `pid/`
+  types. `DataOffer` keeps the token as a number, read only from the exact type,
+  and a motion does not copy the offer.
 - Fork: `App::admit_file_drop` decides once per platform drag event whether the
   drag may act in the window. While a drag that began in the app is active it
   may not: no mouse event is made from the event, no payload or view is
   created, and the new drag's payload callback stays unused. A drag that a
   listener starts during a platform move is not moved or promoted by that move.
+  A move or a drop needs an active drag that the platform owns, so an offer that
+  was declined stays without effect after the app's own drag ends.
 - Fork: `DispatchEventResult::file_drop_accepted` says whether a drop released
   the platform's drag, whether or not a listener wanted it. X11 sends it in
   `XdndFinished`. Wayland refuses the offer without it, unless an

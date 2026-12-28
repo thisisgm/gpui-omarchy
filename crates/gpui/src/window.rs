@@ -14237,19 +14237,69 @@ mod tests {
         })
     }
 
+    /// Sends `event` to `window` while the draw of another window has the active drag out of its slot.
+    fn input_during_a_draw(cx: &mut TestAppContext, window: AnyWindowHandle, event: PlatformInput) {
+        draw_with_predicate(cx, move |cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_event(event, cx);
+                })
+                .unwrap()
+        });
+    }
+
+    #[gpui::test]
+    fn a_new_offer_during_a_draw_drops_only_its_own_files(cx: &mut TestAppContext) {
+        let position = point(px(30.), px(30.));
+        for ends_before_the_drop in [true, false] {
+            let drag = drop_at_start_elsewhere(cx, false);
+            input_during_a_draw(
+                cx,
+                drag.window,
+                file_enters("/tmp/next").to_platform_input(),
+            );
+            assert_eq!(dragged_path(cx), None, "the draw put the old drag back");
+            if ends_before_the_drop {
+                file_drop_event(cx, drag.window, FileDropEvent::Ended);
+            }
+            file_drop_event(cx, drag.window, FileDropEvent::Pending { position });
+            drop_file(cx, drag.window);
+            if !ends_before_the_drop {
+                file_drop_event(cx, drag.window, FileDropEvent::Ended);
+            }
+            assert!(drag.drops.borrow().is_empty(), "the old drag was dropped");
+            assert_eq!(*drag.files.borrow(), [PathBuf::from("/tmp/next")]);
+            assert!(!cx.update(|cx| cx.has_active_drag()));
+        }
+    }
+
+    #[gpui::test]
+    fn a_platform_drag_that_enters_another_window_during_a_draw_drops_its_files(
+        cx: &mut TestAppContext,
+    ) {
+        let source = drop_at_start_elsewhere(cx, false).window;
+        let drops = Rc::default();
+        let target = file_drop_window(cx, &drops);
+        draw(cx, target);
+        input_during_a_draw(
+            cx,
+            target,
+            own_file_enters("/tmp/at-start").to_platform_input(),
+        );
+        file_drop_event(cx, source, FileDropEvent::Exited);
+        drop_file(cx, target);
+        assert_eq!(*drops.borrow(), [PathBuf::from("/tmp/at-start")]);
+        file_drop_event(cx, source, FileDropEvent::Ended);
+        assert!(!cx.update(|cx| cx.has_active_drag()));
+    }
+
     /// Drags a file into a window, then sends `event` to it while a draw has the file out of its slot.
     fn release_during_a_draw(cx: &mut TestAppContext, event: PlatformInput) {
         let drops = Rc::default();
         let receiver = file_drop_window(cx, &drops);
         drag_file_in(cx, receiver, "/tmp/a");
         draw(cx, receiver);
-        draw_with_predicate(cx, move |cx| {
-            receiver
-                .update(cx, |_, window, cx| {
-                    window.dispatch_event(event, cx);
-                })
-                .unwrap()
-        });
+        input_during_a_draw(cx, receiver, event);
         assert!(!cx.update(|cx| cx.has_active_drag()), "the file came back");
         draw(cx, receiver);
         input(cx, receiver, release());
@@ -14330,17 +14380,19 @@ mod tests {
         file_drop_event(cx, source, FileDropEvent::Exited);
     }
 
+    /// Drops the platform's files in `window` and returns whether the app accepted them.
+    fn submit(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+        let position = point(px(30.), px(30.));
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let submit = FileDropEvent::Submit { position }.to_platform_input();
+            window.dispatch_event(submit, cx).file_drop_accepted
+        })
+        .unwrap()
+    }
+
     #[gpui::test]
     fn a_platform_drop_is_accepted_only_if_it_releases_the_platforms_drag(cx: &mut TestAppContext) {
-        fn submit(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
-            let position = point(px(30.), px(30.));
-            cx.update_window(window, |_, window, cx| {
-                window.draw(cx).clear(cx);
-                let submit = FileDropEvent::Submit { position }.to_platform_input();
-                window.dispatch_event(submit, cx).file_drop_accepted
-            })
-            .unwrap()
-        }
         let drops = Rc::default();
         let target = file_drop_window(cx, &drops);
         drag_file_in(cx, target, "/tmp/a");
@@ -14375,18 +14427,55 @@ mod tests {
         end_drag(cx, replacing);
     }
 
+    #[gpui::test]
+    fn a_refused_offer_makes_no_input_after_the_drag_that_refused_it(cx: &mut TestAppContext) {
+        for during_a_draw in [false, true] {
+            let mouse_moves = Rc::new(Cell::new(0));
+            let view = ReplacingListeners {
+                mouse_moves: mouse_moves.clone(),
+                ..Default::default()
+            };
+            let window: AnyWindowHandle = cx.add_window(|_, _| view).into();
+            cx.update(|cx| start_path_drag(cx, "/tmp/local"));
+            draw(cx, window);
+            let refused = file_enters("/tmp/refused").to_platform_input();
+            if during_a_draw {
+                input_during_a_draw(cx, window, refused);
+            } else {
+                input(cx, window, refused);
+            }
+            assert_eq!(dragged_path(cx), Some(PathBuf::from("/tmp/local")));
+            end_drag(cx, window);
+
+            let position = point(px(30.), px(30.));
+            file_drop_event(cx, window, FileDropEvent::Pending { position });
+            assert_eq!(mouse_moves.get(), 0);
+            assert!(!submit(cx, window));
+            assert_eq!(dragged_path(cx), None, "a mouse up listener ran");
+
+            // The next offer is a new one, which the app can take.
+            drag_file_in(cx, window, "/tmp/next");
+            file_drop_event(cx, window, FileDropEvent::Pending { position });
+            assert_eq!(mouse_moves.get(), 2);
+            file_drop_event(cx, window, FileDropEvent::Exited);
+        }
+    }
+
     /// Starts a drag of `/tmp/b` on a mouse up, and on a move of dragged files if `on_move` says so.
     #[derive(Default)]
     struct ReplacingListeners {
         on_move: bool,
         moves: Rc<Cell<usize>>,
+        mouse_moves: Rc<Cell<usize>>,
     }
 
     impl Render for ReplacingListeners {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let (on_move, moves) = (self.on_move, self.moves.clone());
+            let mouse_moves = self.mouse_moves.clone();
             div()
                 .size_full()
+                .on_mouse_move(move |_, _, _| mouse_moves.set(mouse_moves.get() + 1))
                 .capture_any_mouse_up(|_, _, cx| start_path_drag(cx, "/tmp/b"))
                 .on_drag_move(move |_: &DragMoveEvent<ExternalPaths>, _, cx| {
                     if on_move {
@@ -14404,6 +14493,7 @@ mod tests {
             let view = ReplacingListeners {
                 on_move: true,
                 moves: moves.clone(),
+                ..Default::default()
             };
             let window: AnyWindowHandle = cx.add_window(|_, _| view).into();
             cx.test_window(window).set_start_external_drag_result(true);

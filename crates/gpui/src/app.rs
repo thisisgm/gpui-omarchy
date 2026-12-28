@@ -3374,8 +3374,13 @@ impl App {
     /// Whether files from the platform may become the active drag. They never replace a drag that began in the app.
     fn make_way_for_files(&mut self) -> bool {
         // The platform's own drag left its source window, maybe before that window heard of it.
-        if let Some(source) = self.platform_owned_drag.as_ref().map(|d| d.source_window) {
-            self.hand_restored_drag_to_platform(source);
+        if let Some(source) = self.platform_owned_drag.as_ref().map(|d| d.source_window)
+            && self.platform_drag_restored_in(source)
+            && !self.hand_restored_drag_to_platform(source)
+        {
+            // A draw has the payload out of its slot, so the drag cannot wait for its return and ends here.
+            self.platform_owned_drag = None;
+            self.active_drag_session = None;
         }
         self.active_drag_session
             .as_ref()
@@ -3480,13 +3485,14 @@ impl App {
         })
     }
 
-    /// Whether the platform may move or drop the active drag in `window`: no other drag replaced the platform's.
+    /// Whether the platform may move or drop the active drag in `window`: that drag is the platform's own.
+    /// Without an active drag it may not, because the app declined the platform's files or already ended them.
     fn platform_may_drop_in(&self, window: WindowId) -> bool {
         self.platform_drag_restored_in(window)
             || self
                 .active_drag_session
                 .as_ref()
-                .is_none_or(|session| session.receiving_window == Some(window))
+                .is_some_and(|session| session.receiving_window == Some(window))
     }
 
     /// Whether the platform already draws this window's active drag image.

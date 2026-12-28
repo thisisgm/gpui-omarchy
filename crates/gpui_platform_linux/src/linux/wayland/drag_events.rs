@@ -8,7 +8,7 @@ use wayland_client::{WEnum, protocol::wl_data_device_manager::DndAction};
 
 /// Borrows the destination only for state access, never across an application callback.
 pub(crate) trait DropHost {
-    type Offer: NativeOffer + Clone;
+    type Offer: NativeOffer;
     type Window: Clone;
 
     fn with_drag<R>(
@@ -73,11 +73,14 @@ pub(crate) fn action<H: DropHost>(
 }
 
 pub(crate) fn dispatch<H: DropHost>(host: &H) {
-    let Some(Some((offer, window, mut event, generation, entered, dropped, own, paths, common))) =
+    let Some(Some((version, window, mut event, generation, entered, dropped, own, paths, common))) =
         host.with_drag(|drag, modifiers, common| {
-            let (Some(offer), Some(window), Some(data)) =
-                (drag.offer.clone(), drag.window.clone(), drag.data.clone())
-            else {
+            // Only the version is needed, and a copy of the offer would allocate for every motion.
+            let (Some(version), Some(window), Some(data)) = (
+                drag.offer.as_ref().map(NativeOffer::version),
+                drag.window.clone(),
+                drag.data.clone(),
+            ) else {
                 return None;
             };
             let event = NativeDropEvent {
@@ -90,7 +93,7 @@ pub(crate) fn dispatch<H: DropHost>(host: &H) {
                 modifiers,
             };
             Some((
-                offer,
+                version,
                 window,
                 event,
                 drag.generation,
@@ -132,7 +135,7 @@ pub(crate) fn dispatch<H: DropHost>(host: &H) {
         return;
     }
     let has_callback = common.borrow().callbacks.native_drop.is_some();
-    let mut accepted = (offer.version() < 3 || event.action.is_some()) && {
+    let mut accepted = (version < 3 || event.action.is_some()) && {
         event.dropped = true;
         transfer::allow_drop(&common, event.clone(), has_paths)
     };

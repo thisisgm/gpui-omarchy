@@ -13,22 +13,25 @@ use std::{
 
 /// Names one outgoing drag in its own offer. The source window alone cannot tell that drag from the next one.
 pub(crate) struct DragToken {
-    pub mime: String,
+    id: u64,
     /// The drag was dropped somewhere, so it enters no window again. A read that already runs keeps `DragState::own`.
     pub dropped: bool,
 }
 impl DragToken {
     pub fn new() -> Self {
-        // Random, because processes in different sandboxes can have the same ID.
-        let id = RandomState::new().build_hasher().finish();
         Self {
-            mime: format!("{DRAG_TOKEN}{id:016x}"),
+            // Random, because processes in different sandboxes can have the same ID.
+            id: RandomState::new().build_hasher().finish(),
             dropped: false,
         }
     }
+    /// The type that carries the token in the offer.
+    pub fn mime(&self) -> String {
+        format!("{DRAG_TOKEN}{:016x}", self.id)
+    }
     /// Whether an offer that enters a window now is this drag.
     pub fn names<T: ReceiveData>(&self, offer: &DataOffer<T>) -> bool {
-        !self.dropped && offer.drag_token.as_ref() == Some(&self.mime)
+        !self.dropped && offer.drag_token == Some(self.id)
     }
 }
 
@@ -818,7 +821,7 @@ mod offer_life_tests {
         let next = DragToken::new();
         let carrying = |token: &DragToken| {
             let mut offer = offer().0;
-            offer.add_mime_type(token.mime.clone());
+            offer.add_mime_type(token.mime());
             offer
         };
         assert!(token.names(&carrying(&token)));
@@ -828,7 +831,7 @@ mod offer_life_tests {
         token.dropped = true;
         assert!(!token.names(&carrying(&token)));
         // Versions that do not know the token leave it unread.
-        assert!(transfer::selected_types(&[token.mime], true).is_empty());
+        assert!(transfer::selected_types(&[token.mime()], true).is_empty());
     }
     #[test]
     fn refused_hover_keeps_the_offer_until_the_next_enter() {

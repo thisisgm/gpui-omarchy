@@ -38,6 +38,18 @@ impl ReceiveData for ZwpPrimarySelectionOfferV1 {
 /// Starts the type that names one drag of a GPUI app. Readers skip `pid/` types, so nobody asks for its data.
 pub(crate) const DRAG_TOKEN: &str = "pid/drag/";
 
+/// Reads the number from a type that is exactly `DRAG_TOKEN` and 16 lowercase hex digits.
+fn drag_token(mime_type: &str) -> Option<u64> {
+    let digits = mime_type.strip_prefix(DRAG_TOKEN)?;
+    let exact = digits.len() == 16
+        && digits
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    exact
+        .then(|| u64::from_str_radix(digits, 16).ok())
+        .flatten()
+}
+
 struct OfferLife<T: ReceiveData>(T);
 impl<T: ReceiveData> Drop for OfferLife<T> {
     fn drop(&mut self) {
@@ -50,7 +62,7 @@ pub(crate) struct DataOffer<T: ReceiveData> {
     pub inner: T,
     pub mime_types: Vec<String>,
     // Kept apart from the types, which the app sees and which are limited in number.
-    pub drag_token: Option<String>,
+    pub drag_token: Option<u64>,
     // The actions a drag source allows, sent before Enter; None when the compositor never sent them.
     pub source_actions: Option<DndAction>,
     _life: Arc<OfferLife<T>>,
@@ -66,8 +78,8 @@ impl<T: ReceiveData> DataOffer<T> {
         }
     }
     pub fn add_mime_type(&mut self, mime_type: String) {
-        if mime_type.starts_with(DRAG_TOKEN) {
-            self.drag_token = Some(mime_type);
+        if let Some(token) = drag_token(&mime_type) {
+            self.drag_token = Some(token);
         } else if mime_type.len() <= 4096
             && self.mime_types.len() < TYPE_LIMIT
             && !self.mime_types.contains(&mime_type)
@@ -460,6 +472,33 @@ mod tests {
         assert_eq!(destroyed.get(), 0);
         drop(reader);
         assert_eq!(destroyed.get(), 1);
+    }
+    #[test]
+    fn only_an_exact_token_type_names_a_drag() {
+        let offer = |mime_type: String| {
+            let mut offer = DataOffer::new(FakeOffer {
+                destroyed: Rc::default(),
+            });
+            offer.add_mime_type(mime_type);
+            offer
+        };
+        let token = offer("pid/drag/0123456789abcdef".into());
+        assert!(token.drag_token.is_some());
+        assert!(token.mime_types.is_empty());
+        for other in [
+            "pid/drag/",
+            "pid/drag/0123456789abcde",
+            "pid/drag/0123456789abcdef0",
+            "pid/drag/0123456789ABCDEF",
+            "pid/drag/+123456789abcdef",
+        ] {
+            let offer = offer(other.into());
+            assert!(offer.drag_token.is_none(), "{other}");
+            assert_eq!(offer.mime_types, [other], "an ordinary type");
+        }
+        let long = offer(format!("pid/drag/{}", "0".repeat(4096)));
+        assert!(long.drag_token.is_none());
+        assert!(long.mime_types.is_empty(), "over the limit of one type");
     }
     #[test]
     fn old_source_cancellation_does_not_clear_a_new_selection() {

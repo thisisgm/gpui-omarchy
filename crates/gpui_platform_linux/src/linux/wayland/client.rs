@@ -954,7 +954,7 @@ impl WaylandClientStatePtr {
             source.offer(representation.mime_type().to_owned());
         }
         let token = super::drag::DragToken::new();
-        source.offer(token.mime.clone());
+        source.offer(token.mime());
         let mut offered = Vec::new();
         if source.version() >= 3 {
             let mut supported = DndAction::empty();

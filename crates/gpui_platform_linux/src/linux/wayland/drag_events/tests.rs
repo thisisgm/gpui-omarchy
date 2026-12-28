@@ -2,10 +2,21 @@ use super::*;
 use gpui::{ClipboardItem, Empty, MimePayload, MimeRepresentation, SelectionIntent, px};
 use std::cell::Cell;
 
-#[derive(Clone)]
 struct Offer {
     id: u32,
     requests: Rc<RefCell<Vec<&'static str>>>,
+    clones: Rc<Cell<usize>>,
+}
+
+impl Clone for Offer {
+    fn clone(&self) -> Self {
+        self.clones.set(self.clones.get() + 1);
+        Self {
+            id: self.id,
+            requests: self.requests.clone(),
+            clones: self.clones.clone(),
+        }
+    }
 }
 
 impl NativeOffer for Offer {
@@ -122,6 +133,7 @@ impl Fixture {
         let offer = Offer {
             id: 17,
             requests: Rc::default(),
+            clones: Rc::default(),
         };
         let mime = if files {
             transfer::URI_LIST
@@ -261,6 +273,15 @@ fn motion_alone_republishes_arbitrary_mime_and_local_modifiers(cx: &mut gpui::Te
 }
 
 #[gpui::test]
+fn a_motion_does_not_copy_the_offer(cx: &mut gpui::TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let before = f.offer.clones.get();
+    motion(&f.host, Point::new(px(12.), px(34.)));
+    assert_eq!(f.events.borrow().len(), 2, "the motion was delivered");
+    assert_eq!(f.offer.clones.get(), before);
+}
+
+#[gpui::test]
 fn stale_offer_and_unknown_action_do_not_submit_or_finish(cx: &mut gpui::TestAppContext) {
     let f = Fixture::new(cx, true);
     action(
@@ -291,6 +312,7 @@ fn refresh_callback_can_replace_generation_without_stale_pending_or_submit(
         let offer = Offer {
             id: 29,
             requests: Rc::default(),
+            clones: Rc::default(),
         };
         let target = f.target.clone();
         f.host.common.borrow_mut().callbacks.native_drop = Some(Box::new(move |_| {
