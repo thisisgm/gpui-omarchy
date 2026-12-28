@@ -402,6 +402,35 @@ impl TaffyLayoutEngine {
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
     }
 
+    pub(crate) fn constrain_overlay(
+        &mut self,
+        id: LayoutId,
+        children: &[LayoutId],
+        maximum: Size<Pixels>,
+        scale_factor: f32,
+    ) {
+        let max_width = (maximum.width.0 * scale_factor).floor();
+        let max_height = (maximum.height.0 * scale_factor).floor();
+        let cap = |dimension: taffy::LengthPercentageAuto, limit: f32, default: f32| {
+            let value = dimension
+                .resolve_to_option(limit, |_, _| default)
+                .unwrap_or(default);
+            taffy::LengthPercentageAuto::length(value.min(limit))
+        };
+        for node in std::iter::once(&id).chain(children) {
+            let mut style = self.taffy.style(node.0).expect(EXPECT_MESSAGE).clone();
+            style.max_size.width = cap(style.max_size.width, max_width, max_width);
+            style.max_size.height = cap(style.max_size.height, max_height, max_height);
+            style.min_size.width = cap(style.min_size.width, max_width, 0.);
+            style.min_size.height = cap(style.min_size.height, max_height, 0.);
+            self.taffy.set_style(node.0, style).expect(EXPECT_MESSAGE);
+            self.cache.nodes[node_key(node.0)].stretched = true;
+        }
+        // The overlay may have been measured as a descendant of the window root.
+        // Treat it as a repeated computation to evict every cached absolute bound.
+        self.computed_layouts.insert(id);
+    }
+
     // Used to understand performance
     #[allow(dead_code)]
     fn count_all_children(&self, parent: LayoutId) -> anyhow::Result<u32> {

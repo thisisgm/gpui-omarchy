@@ -94,7 +94,10 @@ mod mirror_input;
 mod mirror_quad;
 #[cfg(test)]
 mod mirror_tests;
+mod modal;
 mod native_view;
+#[cfg(test)]
+mod present_hitbox_tests;
 mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
@@ -1148,7 +1151,11 @@ impl Hitbox {
         } else {
             position
         };
-        let hit_test = frame.hit_test(position);
+        let hit_test = if window.mirror.scope.is_some() {
+            frame.hit_test(position)
+        } else {
+            window.presented_hitboxes.hit_test(frame, position)
+        };
         hit_test
             .ids
             .iter()
@@ -1353,6 +1360,8 @@ pub(crate) struct Frame {
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
+    modal_hosts: Vec<modal::ModalHost>,
+    inert_hitboxes: FxHashSet<HitboxId>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     non_translatable_prepaint_count: usize,
@@ -1387,6 +1396,7 @@ const FRAME_BUFFERS: usize = 12;
 #[derive(Clone, Default)]
 pub(crate) struct PrepaintStateIndex {
     hitboxes_index: usize,
+    modal_hosts_index: usize,
     tooltips_index: usize,
     deferred_draws_index: usize,
     non_translatable_prepaint_count: usize,
@@ -1465,6 +1475,76 @@ impl ReplayOffset {
     }
 }
 
+#[derive(Default)]
+struct PresentedHitboxes {
+    frame_id: u64,
+    failed: bool,
+    previous: Vec<Hitbox>,
+}
+
+impl PresentedHitboxes {
+    fn preserve(&mut self, frame: &mut Frame) {
+        if self.frame_id == 0 || self.frame_id != frame.frame_id {
+            return;
+        }
+        // Keep the actual painted geometry. The source vectors can be recycled
+        // after the frame swap and the next draw still owns its cache indices.
+        for (index, hitbox) in frame.hitboxes.iter_mut().enumerate() {
+            if frame.mirror_input.enabled {
+                let bounds = frame.mirror_input.bounds(index, hitbox);
+                hitbox.bounds = bounds;
+                hitbox.content_mask.bounds = bounds;
+            }
+        }
+        if !frame.inert_hitboxes.is_empty() {
+            frame
+                .hitboxes
+                .retain(|hitbox| !frame.inert_hitboxes.contains(&hitbox.id));
+        }
+        mem::swap(&mut self.previous, &mut frame.hitboxes);
+    }
+
+    fn hit_test(&self, frame: &Frame, position: Point<Pixels>) -> HitTest {
+        if self.failed && self.frame_id != 0 && self.frame_id != frame.frame_id {
+            let hitboxes = self.previous.iter().enumerate().map(|(index, hitbox)| {
+                let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+                (index, hitbox, bounds)
+            });
+            HitTest::at(position, hitboxes)
+        } else {
+            frame.hit_test(position)
+        }
+    }
+}
+
+impl HitTest {
+    fn at<'a>(
+        position: Point<Pixels>,
+        hitboxes: impl DoubleEndedIterator<Item = (usize, &'a Hitbox, Bounds<Pixels>)>,
+    ) -> Self {
+        let mut hit_test = Self::default();
+        let mut hover_blocked = false;
+        for (index, hitbox, bounds) in hitboxes.rev() {
+            if !bounds.contains(&position) {
+                continue;
+            }
+            hit_test.ids.push(hitbox.id);
+            hit_test.indices.push(index);
+            if !hover_blocked && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll {
+                hit_test.hover_hitbox_count = hit_test.ids.len();
+                hover_blocked = true;
+            }
+            if hitbox.behavior == HitboxBehavior::BlockMouse {
+                break;
+            }
+        }
+        if !hover_blocked {
+            hit_test.hover_hitbox_count = hit_test.ids.len();
+        }
+        hit_test
+    }
+}
+
 impl Frame {
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
@@ -1483,6 +1563,8 @@ impl Frame {
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
+            modal_hosts: Vec::new(),
+            inert_hitboxes: FxHashSet::default(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             non_translatable_prepaint_count: 0,
@@ -1527,6 +1609,8 @@ impl Frame {
         self.mirror_units.clear();
         self.mirror_input.clear();
         self.hitboxes.clear();
+        self.modal_hosts.clear();
+        self.inert_hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.non_translatable_prepaint_count = 0;
@@ -1573,33 +1657,19 @@ impl Frame {
         position: Point<Pixels>,
         indices: impl DoubleEndedIterator<Item = usize>,
     ) -> HitTest {
-        let mut set_hover_hitbox_count = false;
-        let mut hit_test = HitTest::default();
-        for index in indices.rev() {
+        let hitboxes = indices.filter_map(|index| {
             let hitbox = &self.hitboxes[index];
+            if self.inert_hitboxes.contains(&hitbox.id) {
+                return None;
+            }
             let bounds = if self.mirror_input.enabled {
                 self.mirror_input.bounds(index, hitbox)
             } else {
                 hitbox.bounds.intersect(&hitbox.content_mask.bounds)
             };
-            if bounds.contains(&position) {
-                hit_test.ids.push(hitbox.id);
-                hit_test.indices.push(index);
-                if !set_hover_hitbox_count
-                    && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
-                {
-                    hit_test.hover_hitbox_count = hit_test.ids.len();
-                    set_hover_hitbox_count = true;
-                }
-                if hitbox.behavior == HitboxBehavior::BlockMouse {
-                    break;
-                }
-            }
-        }
-        if !set_hover_hitbox_count {
-            hit_test.hover_hitbox_count = hit_test.ids.len();
-        }
-        hit_test
+            Some((index, hitbox, bounds))
+        });
+        HitTest::at(position, hitboxes)
     }
 
     pub(crate) fn focus_path(&self) -> SmallVec<[FocusId; 8]> {
@@ -1973,6 +2043,8 @@ pub struct Window {
     pub(crate) viewport_size: Size<Pixels>,
     layout_engine: Option<TaffyLayoutEngine>,
     prepaint_layout_id: Option<LayoutId>,
+    #[cfg(test)]
+    pub(crate) anchored_remeasurements: usize,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
@@ -2028,6 +2100,7 @@ pub struct Window {
     pub(crate) frame_presented_observers: SingleSubscriberSet<AnyObserver>,
     frame_presented_hooked: bool,
     frame_feedback_hooked: bool,
+    presented_hitboxes: PresentedHitboxes,
     gpu_completion_hooked: bool,
     gpu_completion_observers:
         SingleSubscriberSet<Box<dyn FnMut(GpuCompletion, &mut Window, &mut App) -> bool>>,
@@ -3284,6 +3357,8 @@ impl Window {
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
             prepaint_layout_id: None,
+            #[cfg(test)]
+            anchored_remeasurements: 0,
             root: None,
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
@@ -3331,6 +3406,7 @@ impl Window {
             frame_presented_observers: SingleSubscriberSet::new(),
             frame_presented_hooked: false,
             frame_feedback_hooked: false,
+            presented_hitboxes: PresentedHitboxes::default(),
             gpu_completion_hooked: false,
             gpu_completion_observers: SingleSubscriberSet::new(),
             frame_feedback_observers: SingleSubscriberSet::new(),
@@ -3721,6 +3797,17 @@ impl Window {
 
     /// Move focus to the element associated with the given [`FocusHandle`].
     pub fn focus(&mut self, handle: &FocusHandle, cx: &mut App) {
+        let tree = &self.rendered_frame.dispatch_tree;
+        if tree
+            .focusable_node_id(handle.id)
+            .is_some_and(|node| tree.node(node).modal_inert)
+        {
+            return;
+        }
+        self.set_focused_handle(handle, cx);
+    }
+
+    fn set_focused_handle(&mut self, handle: &FocusHandle, cx: &mut App) {
         if !self.focus_enabled || self.focus == Some(handle.id) {
             return;
         }
@@ -3770,9 +3857,7 @@ impl Window {
                             return;
                         }
                         window.draw_if_never_drawn(cx);
-                        if let Some(handle) =
-                            window.rendered_frame.tab_stops.next(window.focus.as_ref())
-                        {
+                        if let Some(handle) = window.tab_target(false) {
                             window.focus(&handle, cx);
                         }
                     });
@@ -3781,7 +3866,7 @@ impl Window {
             return;
         }
 
-        if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
+        if let Some(handle) = self.tab_target(false) {
             self.focus(&handle, cx)
         }
     }
@@ -3800,9 +3885,7 @@ impl Window {
                             return;
                         }
                         window.draw_if_never_drawn(cx);
-                        if let Some(handle) =
-                            window.rendered_frame.tab_stops.prev(window.focus.as_ref())
-                        {
+                        if let Some(handle) = window.tab_target(true) {
                             window.focus(&handle, cx);
                         }
                     });
@@ -3811,7 +3894,7 @@ impl Window {
             return;
         }
 
-        if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
+        if let Some(handle) = self.tab_target(true) {
             self.focus(&handle, cx)
         }
     }
@@ -5367,6 +5450,10 @@ impl Window {
     #[profiling::function]
     fn draw_frame(&mut self, cx: &mut App) -> ArenaClearNeeded {
         self.frame_time = cx.background_executor().now();
+        #[cfg(test)]
+        {
+            self.anchored_remeasurements = 0;
+        }
         self.next_draw_id = self.next_draw_id.wrapping_add(1).max(1);
         self.next_frame.frame_id = self.next_draw_id;
         let previous_draw = CURRENT_DRAW_ID
@@ -5492,7 +5579,11 @@ impl Window {
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
+        self.presented_hitboxes.preserve(&mut self.next_frame);
         self.next_frame.clear();
+        if self.presented_hitboxes.failed {
+            self.update_pointer_hit_test();
+        }
         self.image_atlas_cache.finish_frame(
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
@@ -5605,21 +5696,32 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        let submission = self
+            .platform_window
+            .submit_frame(&self.rendered_frame.scene);
+        let presented = matches!(submission, crate::FrameSubmission::Presented(_));
+        let was_failed = std::mem::replace(&mut self.presented_hitboxes.failed, !presented);
+        if presented {
+            self.presented_hitboxes.frame_id = self.rendered_frame.frame_id;
+            self.presented_hitboxes.previous.clear();
+        }
+        if !presented || was_failed {
+            self.update_pointer_hit_test();
+        }
         let receipt = if self.frame_feedback_hooked {
-            self.platform_window
-                .draw_with_feedback(&self.rendered_frame.scene)
+            submission.receipt()
         } else {
-            self.platform_window.draw(&self.rendered_frame.scene);
             None
         };
         #[cfg(feature = "profiler")]
-        self.window_profiler.record_present(
+        self.window_profiler.record_submission(
             present_start,
             Instant::now(),
             self.active.get(),
             !self.next_frame_callbacks.borrow().is_empty()
                 || self.scene_animation_interval.get().is_some(),
             self.scene_animation_interval.get().is_some(),
+            presented,
         );
         self.needs_present.set(false);
         profiling::finish_frame!();
@@ -5640,6 +5742,20 @@ impl Window {
             );
             let _ = self.submit_scene();
         }
+    }
+
+    /// The most recent frame-stage samples, from oldest to newest.
+    #[cfg(feature = "profiler")]
+    pub fn frame_stage_samples(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &profiler::FrameStageSample> {
+        self.window_profiler.frame_stage_samples()
+    }
+
+    /// Writes the retained frame stages in Chrome Trace Event format.
+    #[cfg(feature = "profiler")]
+    pub fn write_frame_trace(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+        self.window_profiler.write_frame_trace(writer)
     }
 
     /// Returns a snapshot of the current input-latency histograms.
@@ -5724,18 +5840,22 @@ impl Window {
         self.in_root_layout = true;
         let root_layout_id = root_element.request_layout(self, cx);
         self.in_root_layout = false;
-        #[cfg(feature = "profiler")]
-        let prepaint_start = Instant::now();
         self.layout_engine
             .as_mut()
             .unwrap()
             .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
+        #[cfg(feature = "profiler")]
+        let prepaint_start = {
+            root_element.layout_as_root(root_size.into(), self, cx);
+            Instant::now()
+        };
         root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
 
         self.prepaint_deferred_draws_from(0, cx);
+        self.reconcile_modal_focus(cx);
         let overlay_deferred_start = self.next_frame.deferred_draws.len();
 
         let mut prompt_element = None;
@@ -5765,6 +5885,7 @@ impl Window {
         }
 
         self.prepaint_deferred_draws_from(overlay_deferred_start, cx);
+        self.release_inert_modal_capture();
         self.next_frame.mirror_input.enabled = self.mirror.enabled;
         self.next_frame.mirror_input.width = self.viewport_size.width;
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
@@ -5960,7 +6081,8 @@ impl Window {
                             window.with_rem_size(Some(rem_size), |window| {
                                 window.with_absolute_element_offset(absolute_offset, |window| {
                                     window.with_content_mask(content_mask, |window| {
-                                        element.prepaint(window, cx);
+                                        window
+                                            .with_modal_a11y(|window| element.prepaint(window, cx));
                                     });
                                 });
                             });
@@ -6033,7 +6155,7 @@ impl Window {
                     self.with_rendered_view(deferred_draw.current_view, |window| {
                         window.with_content_mask(content_mask, |window| {
                             window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                                element.paint(window, cx);
+                                window.with_modal_a11y(|window| element.paint(window, cx));
                             });
                         });
                     });
@@ -6058,6 +6180,7 @@ impl Window {
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
         PrepaintStateIndex {
             hitboxes_index: self.next_frame.hitboxes.len(),
+            modal_hosts_index: self.next_frame.modal_hosts.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
             non_translatable_prepaint_count: self.next_frame.non_translatable_prepaint_count,
@@ -6207,6 +6330,21 @@ impl Window {
         offset: ReplayOffset,
         coverage: Bounds<ScaledPixels>,
     ) -> bool {
+        let tree = &self.next_frame.dispatch_tree;
+        let managed = tree
+            .active_node_id()
+            .is_some_and(|id| tree.node(id).modal_managed);
+        let old = &self.rendered_frame;
+        let contains_host = old.modal_hosts.iter().any(|host| {
+            old.dispatch_tree.has_ancestor_in(
+                host.node,
+                prepaint.start.dispatch_tree_index..prepaint.end.dispatch_tree_index,
+            )
+        });
+        // Modal interaction and a11y are rebuilt together, including deferred branches.
+        if managed || contains_host {
+            return false;
+        }
         if offset.logical.is_zero() {
             return true;
         }
@@ -6449,9 +6587,11 @@ impl Window {
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
-        self.next_frame
-            .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+        if !self.modal_inert() {
+            self.next_frame
+                .tooltip_requests
+                .push(Some(TooltipRequest { id, tooltip }));
+        }
         id
     }
 
@@ -6546,7 +6686,12 @@ impl Window {
             {
                 self.next_frame.cache_stats = cache_stats;
             }
-            self.next_frame.hitboxes.truncate(index.hitboxes_index);
+            for hitbox in self.next_frame.hitboxes.drain(index.hitboxes_index..) {
+                self.next_frame.inert_hitboxes.remove(&hitbox.id);
+            }
+            self.next_frame
+                .modal_hosts
+                .truncate(index.modal_hosts_index);
             self.next_frame
                 .tooltip_requests
                 .truncate(index.tooltips_index);
@@ -7998,6 +8143,23 @@ impl Window {
         self.layout_engine = Some(layout_engine);
     }
 
+    pub(crate) fn constrain_anchored_layout(
+        &mut self,
+        id: LayoutId,
+        children: &[LayoutId],
+        maximum: Size<Pixels>,
+        cx: &mut App,
+    ) {
+        #[cfg(test)]
+        {
+            self.anchored_remeasurements += 1;
+        }
+        let mut engine = self.layout_engine.take().unwrap();
+        engine.constrain_overlay(id, children, maximum, self.scale_factor());
+        engine.compute_layout(id, maximum.into(), self, cx);
+        self.layout_engine = Some(engine);
+    }
+
     /// Marks `layout_id` as the element being prepainted, so its resolved padding can be read.
     #[inline]
     pub(crate) fn with_prepaint_layout<R>(
@@ -8068,6 +8230,9 @@ impl Window {
             content_mask,
             behavior,
         };
+        if self.modal_inert() {
+            self.next_frame.inert_hitboxes.insert(id);
+        }
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
     }
@@ -8076,6 +8241,9 @@ impl Window {
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn insert_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: Hitbox) {
+        if self.modal_inert() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
         self.next_frame.window_control_hitboxes.push((area, hitbox));
     }
@@ -8095,7 +8263,7 @@ impl Window {
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _: &App) {
         self.invalidator.debug_assert_prepaint();
-        if focus_handle.is_focused(self) {
+        if focus_handle.is_focused(self) && !self.modal_inert() {
             self.next_frame.focus = Some(focus_handle.id);
         }
         self.next_frame.dispatch_tree.set_focus_id(focus_handle.id);
@@ -8158,6 +8326,9 @@ impl Window {
         input_handler: impl InputHandler,
         cx: &App,
     ) {
+        if self.modal_inert() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
 
         if focus_handle.is_focused(self) {
@@ -8223,6 +8394,9 @@ impl Window {
         state: Option<Rc<RefCell<ElementHoverState>>>,
         cx: &App,
     ) {
+        if self.modal_inert() {
+            return;
+        }
         let hovered = hitbox.is_hovered(self);
         let listener = HoverMouseListener {
             hitbox,
@@ -8247,6 +8421,9 @@ impl Window {
         state: Option<Rc<RefCell<ElementHoverState>>>,
         cx: &mut App,
     ) {
+        if self.modal_inert() {
+            return;
+        }
         let mut listener = GroupHoverListener {
             group: GroupMouseBinding::new(name, cx),
             own_hitbox,
@@ -8274,6 +8451,9 @@ impl Window {
         state: Rc<RefCell<ElementClickedState>>,
         cx: &mut App,
     ) {
+        if self.modal_inert() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
         let listener = ActiveMouseListener {
             group: group.map(|name| GroupMouseBinding::new(name, cx)),
@@ -8315,6 +8495,9 @@ impl Window {
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
         replayable: bool,
     ) {
+        if self.modal_inert() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
         self.next_frame
             .mirror_input
@@ -8345,6 +8528,9 @@ impl Window {
         hitbox: &Hitbox,
         mut listener: Box<ElementMouseListener>,
     ) {
+        if self.modal_inert() {
+            return;
+        }
         self.invalidator.debug_assert_paint();
         listener.hitbox = Some(hitbox.clone());
         self.next_frame
@@ -9014,9 +9200,15 @@ impl Window {
         Some(drag)
     }
 
+    fn update_pointer_hit_test(&mut self) {
+        self.mouse_hit_test = self
+            .presented_hitboxes
+            .hit_test(&self.rendered_frame, self.mouse_position);
+    }
+
     /// Returns whether the event is a mouse up that released a drag.
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) -> bool {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.update_pointer_hit_test();
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -9130,6 +9322,24 @@ impl Window {
         }
 
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+        let modal = self
+            .rendered_frame
+            .dispatch_tree
+            .node(node_id)
+            .modal_root
+            .is_some();
+        if modal && let Some(event) = event.downcast_ref::<KeyDownEvent>() {
+            let key = &event.keystroke;
+            let only_shift = key.modifiers.number_of_modifiers() == u8::from(key.modifiers.shift);
+            if key.key == "tab" && only_shift {
+                if let Some(handle) = self.tab_target(key.modifiers.shift) {
+                    self.focus(&handle, cx);
+                }
+                self.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         let mut keystroke: Option<Keystroke> = None;
@@ -9598,7 +9808,9 @@ impl Window {
                 self.rendered_frame
                     .dispatch_tree
                     .focusable_node_id(focus_id)
+                    .filter(|id| !self.rendered_frame.dispatch_tree.node(*id).modal_inert)
             })
+            .or_else(|| self.modal_key_fallback())
             .unwrap_or_else(|| self.rendered_frame.dispatch_tree.root_node_id())
     }
 
@@ -9624,13 +9836,16 @@ impl Window {
         action: &dyn Action,
         cx: &mut App,
     ) {
-        let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let tree = &self.rendered_frame.dispatch_tree;
+        let uses_global_actions = tree.node(node_id).modal_root.is_none();
+        let dispatch_path = tree.dispatch_path(node_id);
 
         // Capture phase for global actions.
         cx.propagate_event = true;
-        if let Some(mut global_listeners) = cx
-            .global_action_listeners
-            .remove(&action.as_any().type_id())
+        if uses_global_actions
+            && let Some(mut global_listeners) = cx
+                .global_action_listeners
+                .remove(&action.as_any().type_id())
         {
             for listener in &global_listeners {
                 #[cfg(feature = "profiler")]
@@ -9705,9 +9920,10 @@ impl Window {
         }
 
         // Bubble phase for global actions.
-        if let Some(mut global_listeners) = cx
-            .global_action_listeners
-            .remove(&action.as_any().type_id())
+        if uses_global_actions
+            && let Some(mut global_listeners) = cx
+                .global_action_listeners
+                .remove(&action.as_any().type_id())
         {
             for listener in global_listeners.iter().rev() {
                 cx.propagate_event = false; // Actions stop propagation by default during the bubble phase
@@ -10188,6 +10404,9 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
+        if self.modal_inert() {
+            return;
+        }
         self.a11y
             .record_action(node_id, action, Rc::new(RefCell::new(listener)));
     }

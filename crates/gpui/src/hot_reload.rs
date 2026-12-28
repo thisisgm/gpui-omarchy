@@ -1,9 +1,13 @@
-use crate::{App, AppContext as _, Global, Task};
+use crate::{App, Global, Task};
 use anyhow::{Context as _, Result};
-use async_tungstenite::tungstenite::Message;
+use async_tungstenite::tungstenite::{self, Message};
 use dioxus_devtools_types::DevserverMsg;
-use futures::StreamExt;
-use std::net::SocketAddr;
+use parking_lot::Mutex;
+use std::{
+    net::{Shutdown, SocketAddr, TcpStream},
+    sync::Arc,
+    time::Duration,
+};
 use subsecond::JumpTable;
 
 struct HotReload {
@@ -11,6 +15,25 @@ struct HotReload {
 }
 
 impl Global for HotReload {}
+
+#[derive(Default)]
+enum Connection {
+    #[default]
+    Connecting,
+    Connected(TcpStream),
+    Cancelled,
+}
+
+struct Disconnect(Arc<Mutex<Connection>>);
+
+impl Drop for Disconnect {
+    fn drop(&mut self) {
+        let connection = std::mem::replace(&mut *self.0.lock(), Connection::Cancelled);
+        if let Connection::Connected(stream) = connection {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
 
 pub(crate) fn init(cx: &mut App) {
     if cx.has_global::<HotReload>() {
@@ -34,19 +57,38 @@ pub(crate) fn init(cx: &mut App) {
     let endpoint =
         format!("{endpoint}?aslr_reference={reference}&build_id={build_id}&pid={process_id}");
     let (sender, receiver) = async_channel::bounded(16);
-    let connection = cx.background_spawn(async move {
-        if let Err(error) = receive_patches(address, endpoint, build_id, process_id, sender).await {
-            log::error!("GPUI hot reload disconnected: {error:#}. Restart dx serve to reconnect.");
-        }
-    });
+    let connection = Arc::new(Mutex::new(Connection::default()));
+    let disconnect = Disconnect(connection.clone());
+    // A dedicated worker keeps the blocking socket off the scheduler and is unblocked on drop.
+    let worker = std::thread::Builder::new()
+        .name("gpui-hot-reload".into())
+        .spawn(move || {
+            let result =
+                receive_patches(address, endpoint, build_id, process_id, sender, &connection);
+            if let Err(error) = result
+                && !matches!(*connection.lock(), Connection::Cancelled)
+            {
+                log::error!(
+                    "GPUI hot reload disconnected: {error:#}. Restart dx serve to reconnect."
+                );
+            }
+        });
+    if let Err(error) = worker {
+        log::error!("Starting the GPUI hot reload worker failed: {error}");
+        return;
+    }
     let task = cx.spawn(async move |cx| {
-        let _connection = connection;
+        let _disconnect = disconnect;
         while let Ok(table) = receiver.recv().await {
             cx.update(|cx| {
                 // Patches are executable code from the developer's trusted dx server. Applying
                 // them between foreground updates avoids replacing code during a render.
+                let state = cx.save_dev_state();
                 match unsafe { subsecond::apply_patch(table) } {
                     Ok(()) => {
+                        if let Ok(state) = state {
+                            cx.restore_dev_state(&state);
+                        }
                         cx.refresh_windows();
                         log::info!("GPUI hot reload applied");
                     }
@@ -58,33 +100,45 @@ pub(crate) fn init(cx: &mut App) {
     cx.set_global(HotReload { _task: task });
 }
 
-async fn receive_patches(
+fn receive_patches(
     address: SocketAddr,
     endpoint: String,
     build_id: u64,
     process_id: u32,
     sender: async_channel::Sender<JumpTable>,
+    connection: &Mutex<Connection>,
 ) -> Result<()> {
-    let stream = smol::net::TcpStream::connect(address)
-        .await
+    let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
         .context("connecting to the dx development server")?;
-    let (mut websocket, _) = async_tungstenite::client_async(endpoint, stream)
-        .await
-        .context("opening the dx development websocket")?;
+    {
+        let mut connection = connection.lock();
+        if matches!(*connection, Connection::Cancelled) {
+            return Ok(());
+        }
+        *connection = Connection::Connected(stream.try_clone()?);
+    }
+    let (mut websocket, _) = tungstenite::client(endpoint, stream)
+        .map_err(|error| anyhow::anyhow!("opening the dx development websocket: {error}"))?;
     log::info!("GPUI hot reload connected");
 
-    while let Some(message) = websocket.next().await {
-        match message.context("reading the dx development websocket")? {
+    loop {
+        let message = websocket
+            .read()
+            .context("reading the dx development websocket")?;
+        match message {
             Message::Text(text) => {
                 let message = serde_json::from_str::<DevserverMsg>(&text)
                     .context("decoding a dx development message")?;
-                if let Some(table) = patch_for_process(message, build_id, process_id) {
-                    if sender.send(table).await.is_err() {
-                        return Ok(());
-                    }
+                if let Some(table) = patch_for_process(message, build_id, process_id)
+                    && sender.send_blocking(table).is_err()
+                {
+                    return Ok(());
                 }
             }
-            Message::Close(_) => break,
+            Message::Close(_) => {
+                let _ = websocket.flush();
+                break;
+            }
             _ => {}
         }
     }
@@ -134,40 +188,42 @@ mod tests {
 
     #[test]
     fn receives_only_matching_patches_over_the_websocket() -> Result<()> {
-        smol::block_on(async {
-            let listener = smol::net::TcpListener::bind("127.0.0.1:0").await?;
-            let address = listener.local_addr()?;
-            let (sender, receiver) = async_channel::bounded(16);
-            let server = async {
-                let (stream, _) = listener.accept().await?;
-                let mut websocket = async_tungstenite::accept_async(stream).await?;
-                for message in [
-                    DevserverMsg::HotPatchStart,
-                    DevserverMsg::HotReload(HotReloadMsg::default()),
-                    message(Some(3), Some(2)),
-                    message(Some(1), Some(3)),
-                    message(None, Some(2)),
-                    message(Some(1), None),
-                    message(Some(1), Some(2)),
-                ] {
-                    websocket
-                        .send(Message::Text(serde_json::to_string(&message)?.into()))
-                        .await?;
-                }
-                websocket.close(None).await?;
-                anyhow::Ok(())
-            };
-            futures::try_join!(
-                server,
-                receive_patches(address, format!("ws://{address}/_dioxus"), 1, 2, sender)
-            )?;
-            assert_eq!(
-                receiver.recv().await?.lib,
-                std::path::Path::new("unused-test-patch")
-            );
-            assert!(receiver.recv().await.is_err());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let (sender, receiver) = async_channel::bounded(16);
+        let server = std::thread::spawn(move || -> Result<()> {
+            let (stream, _) = listener.accept()?;
+            let mut websocket =
+                tungstenite::accept(stream).map_err(|error| anyhow::anyhow!("{error}"))?;
+            for message in [
+                DevserverMsg::HotPatchStart,
+                DevserverMsg::HotReload(HotReloadMsg::default()),
+                message(Some(3), Some(2)),
+                message(Some(1), Some(3)),
+                message(None, Some(2)),
+                message(Some(1), None),
+                message(Some(1), Some(2)),
+            ] {
+                websocket.send(Message::Text(serde_json::to_string(&message)?.into()))?;
+            }
+            websocket.close(None)?;
             Ok(())
-        })
+        });
+        receive_patches(
+            address,
+            format!("ws://{address}/_dioxus"),
+            1,
+            2,
+            sender,
+            &Mutex::default(),
+        )?;
+        server.join().unwrap()?;
+        assert_eq!(
+            receiver.recv_blocking()?.lib,
+            std::path::Path::new("unused-test-patch")
+        );
+        assert!(receiver.recv_blocking().is_err());
+        Ok(())
     }
 
     struct Child {

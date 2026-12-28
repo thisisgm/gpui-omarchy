@@ -977,6 +977,8 @@ enum PlatformOwnedDragState {
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
 pub struct App {
+    #[cfg(any(debug_assertions, feature = "test-support", feature = "devtools"))]
+    pub(crate) dev_state: crate::dev_state::DevState,
     pub(crate) this: Weak<AppCell>,
     pub(crate) platform: Rc<dyn Platform>,
     text_system: Arc<TextSystem>,
@@ -1130,6 +1132,8 @@ impl App {
         let app = Rc::new_cyclic(|this| AppCell {
             borrow_origin: Cell::new(None),
             app: RefCell::new(App {
+                #[cfg(any(debug_assertions, feature = "test-support", feature = "devtools"))]
+                dev_state: Default::default(),
                 this: this.clone(),
                 platform: platform.clone(),
                 text_system,

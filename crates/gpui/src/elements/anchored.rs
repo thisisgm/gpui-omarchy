@@ -3,13 +3,14 @@ use std::cmp::Ordering;
 use smallvec::SmallVec;
 
 use crate::{
-    Anchor, AnyElement, App, Axis, Bounds, Display, Edges, Element, GlobalElementId,
-    InspectorElementId, LayoutId, ParentElement, Pixels, Point, Position, Size, Style, Window,
-    point, px,
+    Along, Anchor, AnyElement, App, Axis, Bounds, ContentMask, Display, Edges, Element,
+    GlobalElementId, InspectorElementId, LayoutId, ParentElement, Pixels, Point, Position, Size,
+    Style, Window, point, px,
 };
 
 /// The state that the anchored element element uses to track its children.
 pub struct AnchoredState {
+    layout_id: LayoutId,
     child_layout_ids: SmallVec<[LayoutId; 4]>,
 }
 
@@ -96,11 +97,131 @@ impl Anchored {
         self
     }
 
+    /// Shrinks the overlay to the room on the preferred side, switching to the
+    /// opposite side if the overlay overflows and that side has more room.
+    ///
+    /// Margins and anchors are logical, so the whole placement mirrors in RTL.
+    /// Use a scrollable immediate child to keep oversized contents reachable.
+    pub fn fit_to_window(mut self, margin: impl Into<Edges<Pixels>>) -> Self {
+        self.fit_mode = AnchoredFitMode::Constrain(margin.into());
+        self
+    }
+
     /// Snap to window edge and leave some margins.
     pub fn snap_to_window_with_margin(mut self, edges: impl Into<Edges<Pixels>>) -> Self {
         self.fit_mode = AnchoredFitMode::SnapToWindowWithMargin(edges.into());
         self
     }
+}
+
+impl Anchored {
+    fn prepaint_constrained(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        natural: Bounds<Pixels>,
+        layout: &AnchoredState,
+        margin: Edges<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> ContentMask<Pixels> {
+        let inset = window.client_inset.unwrap_or_default();
+        let start = point(margin.left + inset, margin.top + inset);
+        let viewport = window.viewport_size();
+        let end = point(
+            (viewport.width - margin.right - inset).max(start.x),
+            (viewport.height - margin.bottom - inset).max(start.y),
+        );
+        let mut anchor = self.anchor;
+        let mut offset = self.offset.unwrap_or_default();
+        let empty = Size::default();
+        let (target, mut corner, attached) = match self.placement {
+            Placement::InPlace => (Bounds::new(Point::default(), empty), anchor, false),
+            Placement::At(position) => (Bounds::new(position, empty), anchor, false),
+            Placement::Attached { target, corner } => (target, corner, true),
+        };
+        let origin = if matches!(self.placement, Placement::InPlace)
+            || self.position_mode == AnchoredPositionMode::Local
+        {
+            bounds.origin
+        } else {
+            Point::default()
+        };
+        let mut maximum = Size::from(end - start);
+        for axis in [Axis::Horizontal, Axis::Vertical] {
+            let side = side_along(anchor, axis);
+            if side == Ordering::Equal || (attached && side_along(corner, axis) != side.reverse()) {
+                continue;
+            }
+            let low = start.along(axis);
+            let high = end.along(axis);
+            let edge = |corner: Anchor, offset: Point<Pixels>| {
+                (origin + target.corner(corner) + offset)
+                    .along(axis)
+                    .clamp(low, high)
+            };
+            let boundary = edge(corner, offset);
+            let positive = side == Ordering::Less;
+            let preferred = if positive {
+                high - boundary
+            } else {
+                boundary - low
+            };
+            let flipped_corner = corner.other_side_along(axis);
+            let flipped_offset = offset.apply_along(axis, |value| -value);
+            let opposite_edge = edge(flipped_corner, flipped_offset);
+            let opposite = if positive {
+                opposite_edge - low
+            } else {
+                high - opposite_edge
+            };
+            let available = if natural.size.along(axis) > preferred && opposite > preferred {
+                corner = flipped_corner;
+                offset = flipped_offset;
+                anchor = anchor.other_side_along(axis);
+                opposite
+            } else {
+                preferred
+            };
+            maximum = maximum.apply_along(axis, |_| available);
+        }
+
+        let mut measured = natural;
+        if natural.size.width > maximum.width || natural.size.height > maximum.height {
+            window.constrain_anchored_layout(
+                layout.layout_id,
+                &layout.child_layout_ids,
+                maximum,
+                cx,
+            );
+            measured = children_bounds(&layout.child_layout_ids, window);
+        }
+        let size = measured.size.min(&maximum);
+        let anchor_position = origin + target.corner(corner) + offset;
+        let desired = Bounds::from_anchor_and_size(anchor, anchor_position, size);
+        let latest_origin = (end - Point::from(size)).max(&start);
+        let position = point(
+            desired.origin.x.clamp(start.x, latest_origin.x),
+            desired.origin.y.clamp(start.y, latest_origin.y),
+        );
+        let mask = ContentMask {
+            bounds: Bounds::from_corners(start, end),
+        };
+        window.with_content_mask(Some(mask), |window| {
+            window.with_element_offset(position - measured.origin, |window| {
+                for child in &mut self.children {
+                    child.prepaint(window, cx);
+                }
+            });
+        });
+        mask
+    }
+}
+
+fn children_bounds(ids: &[LayoutId], window: &mut Window) -> Bounds<Pixels> {
+    ids.iter()
+        .map(|id| window.layout_bounds(*id))
+        .reduce(|acc, bounds| acc.union(&bounds))
+        .expect("anchored overlay has children")
 }
 
 impl ParentElement for Anchored {
@@ -111,7 +232,7 @@ impl ParentElement for Anchored {
 
 impl Element for Anchored {
     type RequestLayoutState = AnchoredState;
-    type PrepaintState = ();
+    type PrepaintState = Option<ContentMask<Pixels>>;
 
     fn id(&self) -> Option<crate::ElementId> {
         None
@@ -142,7 +263,13 @@ impl Element for Anchored {
 
         let layout_id = window.request_layout(anchored_style, child_layout_ids.iter().copied(), cx);
 
-        (layout_id, AnchoredState { child_layout_ids })
+        (
+            layout_id,
+            AnchoredState {
+                layout_id,
+                child_layout_ids,
+            },
+        )
     }
 
     fn prepaint(
@@ -153,17 +280,22 @@ impl Element for Anchored {
         request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Self::PrepaintState {
         if request_layout.child_layout_ids.is_empty() {
-            return;
+            return None;
         }
 
-        let children_bounds = request_layout
-            .child_layout_ids
-            .iter()
-            .map(|id| window.layout_bounds(*id))
-            .reduce(|acc, bounds| acc.union(&bounds))
-            .unwrap();
+        let children_bounds = children_bounds(&request_layout.child_layout_ids, window);
+        if let AnchoredFitMode::Constrain(margin) = self.fit_mode {
+            return Some(self.prepaint_constrained(
+                bounds,
+                children_bounds,
+                request_layout,
+                margin,
+                window,
+                cx,
+            ));
+        }
 
         let anchor_position = match self.placement {
             Placement::InPlace => None,
@@ -288,7 +420,8 @@ impl Element for Anchored {
             for child in &mut self.children {
                 child.prepaint(window, cx);
             }
-        })
+        });
+        None
     }
 
     fn paint(
@@ -297,13 +430,15 @@ impl Element for Anchored {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: crate::Bounds<crate::Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        for child in &mut self.children {
-            child.paint(window, cx);
-        }
+        window.with_content_mask(*prepaint, |window| {
+            for child in &mut self.children {
+                child.paint(window, cx);
+            }
+        });
     }
 }
 
@@ -331,6 +466,8 @@ pub enum AnchoredFitMode {
     SnapToWindow,
     /// Snap to window edge and leave some margins.
     SnapToWindowWithMargin(Edges<Pixels>),
+    /// Size to the space on the roomier side, with logical viewport margins.
+    Constrain(Edges<Pixels>),
     /// Switch which corner anchor this anchored element is attached to.
     SwitchAnchor,
 }
@@ -373,9 +510,104 @@ impl AnchoredPositionMode {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Anchor, Bounds, Context, Pixels, PlatformInput, Point, TestAppContext, Window, deferred,
-        div, point, prelude::*, px, size,
+        Anchor, AppContext, Bounds, Context, Pixels, PlatformInput, Point, TestAppContext, Window,
+        deferred, div, point, prelude::*, px, size,
     };
+
+    struct FitView {
+        horizontal: bool,
+        mirrored: bool,
+        fit: bool,
+        oversized: bool,
+    }
+
+    impl Render for FitView {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            window.set_layout_mirrored(self.mirrored);
+            let overlay = if self.horizontal {
+                super::anchored().attach(
+                    Bounds::new(point(px(170.), px(85.)), size(px(90.), px(20.))),
+                    Anchor::TopRight,
+                )
+            } else {
+                super::anchored().attach(
+                    Bounds::new(point(px(80.), px(150.)), size(px(80.), px(20.))),
+                    Anchor::BottomLeft,
+                )
+            };
+            let overlay = if self.fit {
+                overlay.fit_to_window(px(10.))
+            } else {
+                overlay
+            };
+            let width = if self.oversized { px(360.) } else { px(20.) };
+            let height = if self.oversized { px(300.) } else { px(20.) };
+            let scrollable = div()
+                .id("fitted")
+                .debug_selector(|| "FITTED".into())
+                .w(width)
+                .h(height)
+                .overflow_scroll()
+                .bg(crate::rgb(0xff0000))
+                .child(div().w(px(400.)).h(px(400.)).flex_none());
+            div().size_full().child(deferred(overlay.child(scrollable)))
+        }
+    }
+
+    #[gpui::test]
+    fn anchored_fit_chooses_room_and_remeasures_once(cx: &mut TestAppContext) {
+        let origin = point(px(10.), px(10.));
+        let vertical = Bounds::new(origin, size(px(280.), px(140.)));
+        let horizontal = Bounds::new(origin, size(px(160.), px(180.)));
+        for (horizontal, mirrored, expected) in [
+            (false, false, vertical),
+            (true, false, horizontal),
+            (true, true, horizontal),
+        ] {
+            let handle = cx.open_window(size(px(300.), px(200.)), |_, _| FitView {
+                horizontal,
+                mirrored,
+                fit: true,
+                oversized: true,
+            });
+            for _ in 0..3 {
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert_eq!(window.anchored_remeasurements, 1);
+                    assert_eq!(window.rendered_frame.debug_bounds["FITTED"], expected);
+                    let quad = window.painted_quads().into_iter().next().unwrap();
+                    let physical_x = if mirrored {
+                        300. - expected.right().0
+                    } else {
+                        expected.left().0
+                    };
+                    assert_eq!(quad.bounds.origin.x.0, physical_x * window.scale_factor());
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn anchored_fit_preserves_preferred_side_when_it_fits(cx: &mut TestAppContext) {
+        for fit in [false, true] {
+            let handle = cx.open_window(size(px(300.), px(200.)), |_, _| FitView {
+                horizontal: false,
+                mirrored: false,
+                fit,
+                oversized: false,
+            });
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(window.anchored_remeasurements, 0);
+                assert_eq!(
+                    window.rendered_frame.debug_bounds["FITTED"],
+                    Bounds::new(point(px(80.), px(170.)), size(px(20.), px(20.))),
+                );
+            })
+            .unwrap();
+        }
+    }
 
     struct AnchoredTestView {
         position: Point<Pixels>,

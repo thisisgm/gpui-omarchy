@@ -1391,6 +1391,25 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// The synchronous result of submitting one scene to a platform window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameSubmission {
+    /// The renderer presented, with an optional platform feedback ID.
+    Presented(Option<u64>),
+    /// The renderer did not present the scene.
+    Failed,
+}
+
+impl FrameSubmission {
+    /// Returns the feedback ID when the platform associated one with a present.
+    pub fn receipt(self) -> Option<u64> {
+        match self {
+            Self::Presented(receipt) => receipt,
+            Self::Failed => None,
+        }
+    }
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1548,6 +1567,18 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// Submits a frame and distinguishes failure from a present without feedback.
+    fn submit_frame(&self, scene: &Scene) -> FrameSubmission {
+        if self.frame_feedback_supported() {
+            match self.draw_with_feedback(scene) {
+                Some(id) => FrameSubmission::Presented(Some(id)),
+                None => FrameSubmission::Failed,
+            }
+        } else {
+            self.draw(scene);
+            FrameSubmission::Presented(None)
+        }
+    }
     /// Gives back memory of the window's renderer that recent frames didn't need. The next frame
     /// looks the same.
     #[doc(hidden)]

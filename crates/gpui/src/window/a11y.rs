@@ -177,6 +177,7 @@ pub(crate) struct A11y {
     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
+    pub(crate) modal_inert: bool,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     /// Painted bounds recorded in [`Drawable::paint`] for built-in [`Action::Click`] dispatch.
@@ -218,6 +219,7 @@ impl A11y {
             #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             inspected: false,
             active_this_frame: false,
+            modal_inert: false,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
@@ -303,7 +305,7 @@ impl A11y {
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        self.active_this_frame
+        self.active_this_frame && !self.modal_inert
     }
 
     /// Records the `Render` type name of a view, to name the view behind each node of the tree.
@@ -327,6 +329,16 @@ impl A11y {
     pub(crate) fn set_focus(&mut self, node_id: NodeId) {
         self.focus_records.push(FocusRecord::Focus(node_id));
         self.apply_focus(node_id);
+    }
+
+    pub(crate) fn reconcile_modal_focus(&mut self, focus: Option<FocusId>) {
+        if self.is_active() {
+            self.nodes.focus = None;
+            self.nodes.active_descendant = None;
+            if let Some((&id, _)) = self.focus_ids.iter().find(|(_, id)| Some(**id) == focus) {
+                self.set_focus(id);
+            }
+        }
     }
 
     fn apply_focus(&mut self, node_id: NodeId) {

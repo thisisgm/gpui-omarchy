@@ -44,12 +44,12 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, ExternalDragPayload,
-    FrameRequestSource, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas, Modifiers, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PresentedFrames, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, Scene, Size, Tiling, TrimLevel, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowControls, WindowDecorations, WindowKind, WindowParams,
-    WindowVisibility,
+    FrameRequestSource, FrameSubmission, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas,
+    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PresentedFrames, PromptButton, PromptLevel,
+    RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, TrimLevel, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -3908,10 +3908,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn draw_with_feedback(&self, scene: &Scene) -> Option<u64> {
+        self.submit_frame(scene).receipt()
+    }
+
+    fn submit_frame(&self, scene: &Scene) -> FrameSubmission {
         let mut guard = self.borrow_mut();
         let state = &mut *guard;
         let Some(renderer) = &mut state.renderer else {
-            return None;
+            return FrameSubmission::Failed;
         };
 
         if renderer.device_lost() {
@@ -3936,14 +3940,14 @@ impl PlatformWindow for WaylandWindow {
             state.present_failures.failed();
             state.last_present_failure = Some(Instant::now());
             state.redraw_requested = true;
-            return None;
+            return FrameSubmission::Failed;
         }
 
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
         state.request_frame_callback();
         let Some(renderer) = &mut state.renderer else {
-            return None;
+            return FrameSubmission::Failed;
         };
         // The present's commit carries this feedback; it counts only if the present succeeds.
         let frame_feedback = state.globals.presentation.as_ref().map(|presentation| {
@@ -3997,7 +4001,11 @@ impl PlatformWindow for WaylandWindow {
         if let Some((client, surface_id)) = recovered {
             client.retry_failed_presents_except(&surface_id);
         }
-        receipt
+        if presented {
+            FrameSubmission::Presented(receipt)
+        } else {
+            FrameSubmission::Failed
+        }
     }
 
     fn schedule_frame(&self) {

@@ -86,6 +86,9 @@ pub(crate) struct DispatchNode {
     pub modifiers_changed_listeners: Vec<ModifiersChangedListener>,
     pub context: Option<KeyContext>,
     pub focus_id: Option<FocusId>,
+    pub(crate) modal_managed: bool,
+    pub(crate) modal_inert: bool,
+    pub(crate) modal_root: Option<DispatchNodeId>,
     view_id: Option<EntityId>,
     parent: Option<DispatchNodeId>,
 }
@@ -167,12 +170,36 @@ impl DispatchTree {
         let parent = self.node_stack.last().copied();
         let node_id = DispatchNodeId(self.nodes.len());
 
+        let inherited = parent.map(|id| &self.nodes[id.0]);
         self.nodes.push(DispatchNode {
             parent,
+            modal_managed: inherited.is_some_and(|node| node.modal_managed),
+            modal_inert: inherited.is_some_and(|node| node.modal_inert),
+            modal_root: inherited.and_then(|node| node.modal_root),
             ..Default::default()
         });
         self.node_stack.push(node_id);
         node_id
+    }
+
+    pub(crate) fn push_modal_branch(&mut self, inert: bool, overlay: bool) -> DispatchNodeId {
+        let id = self.push_node();
+        let node = &mut self.nodes[id.0];
+        node.modal_managed = true;
+        node.modal_inert |= inert;
+        if overlay {
+            node.modal_root = Some(id);
+        }
+        id
+    }
+
+    pub(crate) fn has_ancestor_in(&self, node: DispatchNodeId, range: Range<usize>) -> bool {
+        std::iter::successors(Some(node), |id| self.nodes[id.0].parent)
+            .any(|id| range.contains(&id.0))
+    }
+
+    pub(crate) fn contains_node(&self, parent: DispatchNodeId, child: DispatchNodeId) -> bool {
+        self.has_ancestor_in(child, parent.0..parent.0 + 1)
     }
 
     pub fn set_active_node(&mut self, node_id: DispatchNodeId) {
@@ -562,9 +589,13 @@ impl DispatchTree {
 
     pub fn dispatch_path(&self, target: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> {
         let mut dispatch_path: SmallVec<[DispatchNodeId; 32]> = SmallVec::new();
+        let modal_root = self.nodes.get(target.0).and_then(|node| node.modal_root);
         let mut current_node_id = Some(target);
         while let Some(node_id) = current_node_id {
             dispatch_path.push(node_id);
+            if Some(node_id) == modal_root {
+                break;
+            }
             current_node_id = self.nodes.get(node_id.0).and_then(|node| node.parent);
         }
         dispatch_path.reverse(); // Reverse the path so it goes from the root to the focused node.

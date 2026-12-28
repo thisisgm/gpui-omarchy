@@ -21,6 +21,10 @@ use std::{
 
 mod actions;
 #[cfg(feature = "profiler")]
+mod frame_stages;
+#[cfg(feature = "profiler")]
+pub use frame_stages::FrameStageSample;
+#[cfg(feature = "profiler")]
 pub mod hang;
 #[cfg(feature = "profiler")]
 pub mod journal;
@@ -1223,6 +1227,7 @@ pub struct WindowProfiler {
     animating_at_last_present: bool,
     throttled_since_present: bool,
     pending_frame: Option<FrameTiming>,
+    frame_stages: frame_stages::FrameStages,
     refresh_interval: Option<Duration>,
     frame_signal_at: Option<Instant>,
     by_refresh_interval: Vec<RefreshIntervalFrames>,
@@ -1265,6 +1270,7 @@ impl WindowProfiler {
             animating_at_last_present: false,
             throttled_since_present: false,
             pending_frame: None,
+            frame_stages: Default::default(),
             refresh_interval: None,
             frame_signal_at: None,
             by_refresh_interval: Vec::new(),
@@ -1463,13 +1469,60 @@ impl WindowProfiler {
         next_frame_scheduled: bool,
         scene_animating: bool,
     ) {
-        self.record_present_at(
+        self.record_submission(
             present_start,
             present_end,
             window_active,
             next_frame_scheduled,
             scene_animating,
+            true,
         );
+    }
+
+    pub(crate) fn record_submission(
+        &mut self,
+        present_start: Instant,
+        present_end: Instant,
+        window_active: bool,
+        next_frame_scheduled: bool,
+        scene_animating: bool,
+        presented: bool,
+    ) {
+        let scene_dirty = self
+            .pending_frame
+            .is_some_and(|frame| frame.invalidations != 0);
+        let idle = self.pending_input_count == 0
+            && self.first_input_at.is_none()
+            && !next_frame_scheduled
+            && !scene_animating
+            && !scene_dirty;
+        self.frame_stages.record(
+            self.window_id,
+            self.pending_frame.as_ref(),
+            present_start,
+            present_end,
+            presented,
+            idle,
+        );
+        if presented {
+            self.record_present_at(
+                present_start,
+                present_end,
+                window_active,
+                next_frame_scheduled,
+                scene_animating,
+            );
+        }
+    }
+
+    /// The most recent frame-stage samples, from oldest to newest.
+    pub fn frame_stage_samples(&self) -> impl ExactSizeIterator<Item = &FrameStageSample> {
+        self.frame_stages.samples()
+    }
+
+    /// Writes the retained frame stages in Chrome Trace Event format.
+    pub fn write_frame_trace(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+        self.frame_stages.write_trace(writer)
     }
 
     /// Returns a snapshot of the current input-latency histograms.

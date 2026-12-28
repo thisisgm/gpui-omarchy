@@ -4,11 +4,12 @@ use x11rb::connection::RequestConnection;
 use crate::linux::{X11ClientStatePtr, apply_xim_preedit, update_visibility};
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, FileDropEvent,
-    ForegroundExecutor, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, ScaledPixels, Scene, Size, Tiling, TrimLevel, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
+    ForegroundExecutor, FrameSubmission, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size, Tiling, TrimLevel,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
+    px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -1876,6 +1877,11 @@ impl PlatformWindow for X11Window {
     }
 
     fn draw(&self, scene: &Scene) {
+        let _ = self.submit_frame(scene);
+    }
+
+    fn submit_frame(&self, scene: &Scene) -> FrameSubmission {
+        let mut presented = false;
         run_draw_pass(
             &self.0.state,
             |inner| {
@@ -1905,13 +1911,18 @@ impl PlatformWindow for X11Window {
                         }
                     },
                     |renderer| {
-                        renderer.draw(scene);
+                        presented = renderer.draw(scene);
                         renderer.needs_redraw()
                     },
                 )
             },
             || self.schedule_frame(),
         );
+        if presented {
+            FrameSubmission::Presented(None)
+        } else {
+            FrameSubmission::Failed
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

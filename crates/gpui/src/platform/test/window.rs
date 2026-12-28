@@ -924,22 +924,33 @@ impl PlatformWindow for TestWindow {
     }
 
     fn draw_with_feedback(&self, scene: &Scene) -> Option<u64> {
+        self.submit_frame(scene).receipt()
+    }
+
+    fn submit_frame(&self, scene: &Scene) -> crate::FrameSubmission {
         if std::mem::take(&mut self.0.lock().skip_next_present) {
-            return None;
+            return crate::FrameSubmission::Failed;
         }
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
-        if let Some(renderer) = &mut state.renderer {
-            renderer.render_scene(scene, device_size).warn_on_err()?;
+        if let Some(renderer) = &mut state.renderer
+            && renderer
+                .render_scene(scene, device_size)
+                .warn_on_err()
+                .is_none()
+        {
+            return crate::FrameSubmission::Failed;
         }
-        let frames = state.feedback_frames.as_mut()?;
+        let Some(frames) = state.feedback_frames.as_mut() else {
+            return crate::FrameSubmission::Presented(None);
+        };
         frames.committed += 1;
         let id = frames.committed;
         state.feedback_pending.push(id);
-        Some(id)
+        crate::FrameSubmission::Presented(Some(id))
     }
 
     fn frame_feedback_supported(&self) -> bool {

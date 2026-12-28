@@ -37,6 +37,7 @@ allow = ["CC0-1.0"]
 
 # Unmaintained-only advisories inherited from upstream, the same five the Flea workspace ignores.
 [advisories]
+unsound = "all"
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "Unmaintained only, no vulnerability or patched release: gpui-pre -> image 0.25.10 -> exr 1.74.2 -> pulp 0.22.3 -> paste 1.0.15; pastey exists in another branch but this caller needs a migration." },
     { id = "RUSTSEC-2026-0192", reason = "Unmaintained only, no vulnerability or patched release: gpui-pre -> ttf-parser 0.25.1; skrifa exists through cosmic-text but replacing the direct parser requires an API migration." },
