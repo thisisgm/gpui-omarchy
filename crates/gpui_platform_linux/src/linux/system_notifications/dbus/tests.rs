@@ -11,11 +11,16 @@ use futures::channel::mpsc;
 use gpui::{SystemNotification, SystemNotificationAction, SystemNotificationResponse};
 use parking_lot::Mutex;
 use std::{
-    io::Read as _,
+    io::{self, Read as _},
+    mem,
     os::{
-        linux::net::SocketAddrExt as _,
-        unix::net::{SocketAddr, UnixListener},
+        fd::AsRawFd,
+        unix::{
+            fs::DirBuilderExt as _,
+            net::{UnixListener, UnixStream},
+        },
     },
+    path::PathBuf,
     sync::{Arc, mpsc as std_mpsc},
     time::{Duration, Instant},
 };
@@ -596,13 +601,92 @@ fn alone(name: &str, test: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Resul
 }
 
 fn open_sockets() -> anyhow::Result<usize> {
-    let mut sockets = 0;
-    for entry in std::fs::read_dir("/proc/self/fd")? {
-        // The directory itself is closed by the time it is looked at.
-        let target = std::fs::read_link(entry?.path()).unwrap_or_default();
-        sockets += usize::from(target.to_string_lossy().starts_with("socket:"));
+    let is_socket = |fd: &libc::c_int| {
+        // SAFETY: zeros are valid for every field, and `fstat` only writes to `stat`.
+        let (result, stat) = unsafe {
+            let mut stat: libc::stat = mem::zeroed();
+            (libc::fstat(*fd, &mut stat), stat)
+        };
+        result == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFSOCK
+    };
+    // The lowest free number is always taken, and no test comes near this many.
+    Ok((0..1024).filter(is_socket).count())
+}
+
+/// Threads that zbus started for calls that block.
+#[cfg(target_os = "linux")]
+fn blocking_threads() -> anyhow::Result<usize> {
+    let mut threads = 0;
+    for entry in std::fs::read_dir("/proc/self/task")? {
+        // A thread may end before it is looked at.
+        let name = std::fs::read_to_string(entry?.path().join("comm")).unwrap_or_default();
+        threads += usize::from(name.starts_with("blocking-"));
     }
-    Ok(sockets)
+    Ok(threads)
+}
+
+/// Sockets that a bus could have, and that nothing answers.
+struct SilentBuses {
+    directory: PathBuf,
+    /// With their addresses.
+    listeners: Vec<(UnixListener, String)>,
+}
+
+impl SilentBuses {
+    /// One with a path, and on Linux also one with an abstract name.
+    fn start(name: &str) -> anyhow::Result<Self> {
+        let name = format!("gpui-{name}-{}", std::process::id());
+        let directory = std::env::temp_dir().join(&name);
+        std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        let mut buses = Self {
+            directory,
+            listeners: Vec::new(),
+        };
+        let path = buses.directory.join("bus");
+        let address = format!("unix:path={}", path.display());
+        buses.listeners.push((UnixListener::bind(path)?, address));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::{linux::net::SocketAddrExt as _, unix::net::SocketAddr};
+            let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
+            let address = format!("unix:abstract={name}");
+            buses.listeners.push((listener, address));
+        }
+        Ok(buses)
+    }
+}
+
+impl Drop for SilentBuses {
+    fn drop(&mut self) {
+        std::fs::remove_file(self.directory.join("bus")).ok();
+        std::fs::remove_dir(&self.directory).ok();
+    }
+}
+
+/// Accepts a connection, if one comes in time.
+fn accept(listener: &UnixListener) -> anyhow::Result<UnixStream> {
+    listener.set_nonblocking(true)?;
+    let start = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((connection, _)) => {
+                connection.set_nonblocking(false)?;
+                connection.set_read_timeout(Some(PATIENCE))?;
+                return Ok(connection);
+            }
+            Err(error) if error.kind() != io::ErrorKind::WouldBlock => return Err(error.into()),
+            Err(_) => anyhow::ensure!(start.elapsed() < PATIENCE, "nothing connects"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Fills the queue of `listener`, until the result is accepted.
+fn fill_queue(listener: &UnixListener) -> anyhow::Result<UnixStream> {
+    // SAFETY: this takes no pointers. A socket that listens already gets a new limit.
+    let result = unsafe { libc::listen(AsRawFd::as_raw_fd(listener), 0) };
+    anyhow::ensure!(result == 0, io::Error::last_os_error());
+    Ok(UnixStream::connect_addr(&listener.local_addr()?)?)
 }
 
 /// Waits until `count` is back at `expected`. The thread and the bus take a moment to let go.
@@ -732,22 +816,100 @@ fn dropping_the_handle_ends_a_thread_that_is_stuck_in_a_write() -> anyhow::Resul
 
 #[test]
 fn a_bus_that_accepts_and_says_nothing_is_given_up() -> anyhow::Result<()> {
-    let name = format!("gpui-silent-bus-{}", std::process::id());
-    let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
+    let buses = SilentBuses::start("silent-bus")?;
     let limits = Limits {
         command: Duration::from_millis(200),
         ..Limits::default()
     };
-    let (mut worker, _responses, ended) =
-        worker_with_limits(&format!("unix:abstract={name}"), limits)?;
-    for _ in 0..2 {
-        worker.show(request("a"));
-        let (mut connection, _) = listener.accept()?;
-        connection.set_read_timeout(Some(Limits::default().command / 2))?;
-        // This is over once the thread closes its end.
-        connection.read_to_end(&mut Vec::new())?;
+    for (listener, address) in &buses.listeners {
+        let (mut worker, _responses, ended) = worker_with_limits(address, limits)?;
+        for _ in 0..2 {
+            worker.show(request("a"));
+            let mut connection = accept(listener)?;
+            connection.set_read_timeout(Some(Limits::default().command / 2))?;
+            // This is over once the thread closes its end.
+            connection.read_to_end(&mut Vec::new())?;
+        }
+        drop(worker);
+        wait_for_end(&ended);
     }
-    drop(worker);
-    wait_for_end(&ended);
+    Ok(())
+}
+
+/// Linux lets a connection wait for room in the queue. FreeBSD refuses it at once.
+#[test]
+fn a_bus_with_a_full_queue_is_given_up_without_a_trace() -> anyhow::Result<()> {
+    alone(
+        "a_bus_with_a_full_queue_is_given_up_without_a_trace",
+        || {
+            let buses = SilentBuses::start("full-bus")?;
+            let short = Limits {
+                command: Duration::from_millis(200),
+                ..Limits::default()
+            };
+            for (listener, address) in &buses.listeners {
+                let _queued = fill_queue(listener)?;
+                let sockets = open_sockets()?;
+                for (limits, shows) in [(short, 3), (Limits::default(), 1)] {
+                    let (entered, entries) = std_mpsc::channel();
+                    let (sender, _responses) = mpsc::unbounded();
+                    let address = address.clone();
+                    let connect = async move || {
+                        entered.send(()).ok();
+                        DbusServer::connect(Some(&address)).await
+                    };
+                    let mut worker = Worker::start(connect, limits, sender)?;
+                    let start = Instant::now();
+                    for _ in 0..shows {
+                        worker.show(request("a"));
+                    }
+                    for _ in 0..shows {
+                        entries.recv_timeout(PATIENCE)?;
+                    }
+                    if shows > 1 {
+                        // The thread still runs, and has given up on all of them.
+                        std::thread::sleep(2 * limits.command);
+                        settles("open sockets", sockets, open_sockets);
+                    }
+                    drop(worker);
+                    wait_for_end(&entries);
+                    let took = start.elapsed();
+                    assert!(took < Limits::default().command / 2, "it took {took:?}");
+                    settles("open sockets", sockets, open_sockets);
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(blocking_threads()?, 0);
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bus_with_a_full_queue_is_used_once_there_is_room() -> anyhow::Result<()> {
+    let buses = SilentBuses::start("busy-bus")?;
+    for (listener, address) in &buses.listeners {
+        let _queued = fill_queue(listener)?;
+        let (mut worker, _responses, _ended) = worker(address)?;
+        worker.show(request("a"));
+        std::thread::sleep(Duration::from_millis(100));
+        accept(listener)?;
+        let mut connection = accept(listener)?;
+        let mut start = [0; 5];
+        connection.read_exact(&mut start)?;
+        assert_eq!(&start, b"\0AUTH");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_bus_that_the_address_names_is_used() -> anyhow::Result<()> {
+    let (_bus, address) = TestBus::start()?;
+    zbus::block_on(DbusServer::connect(Some(&address)))?;
+    let (path, guid) = address.split_once(",guid=").context("no guid")?;
+    zbus::block_on(DbusServer::connect(Some(path)))?;
+    let other = format!("{path},guid={}", guid.chars().rev().collect::<String>());
+    assert!(zbus::block_on(DbusServer::connect(Some(&other))).is_err());
     Ok(())
 }

@@ -939,6 +939,9 @@ them all:
   have been sent. The next notification makes a new one, as it does after the bus was lost.
   What was shown over the old connection can't be replaced or dismissed any more. Without a
   bus, each notification logs a warning.
+- The thread opens the Unix socket of the bus itself and never blocks in `connect`. While the
+  queue of the bus is full, it tries again every 20 ms until the command is out of time. The
+  `connect` of `zbus` blocks a thread of a pool, which would stay there with its socket.
 - When the platform is dropped, the thread has 1 second to finish what it was sent. Then it
   ends, whatever the bus does. Nothing joins it, so quitting never waits for a bus.
 - The connection has one stream for everything that arrives, and asks for signals with

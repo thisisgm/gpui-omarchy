@@ -6,13 +6,30 @@ use super::{
 };
 use anyhow::Context as _;
 use ashpd::zbus::{
-    self, Connection, MatchRule, Message, MessageStream, connection, message::Type, zvariant::Value,
+    self, Address, Connection, MatchRule, Message, MessageStream,
+    address::transport::{Transport, UnixSocket},
+    connection,
+    message::Type,
+    zvariant::Value,
 };
 use futures::{
     FutureExt as _, StreamExt as _,
     future::{Either, select, try_join},
 };
-use std::{collections::HashMap, pin::pin};
+use std::{
+    collections::HashMap,
+    ffi::CString,
+    future::poll_fn,
+    io, mem,
+    os::{
+        fd::{AsRawFd as _, FromRawFd as _},
+        unix::{ffi::OsStrExt as _, net::UnixStream},
+    },
+    pin::pin,
+    task::Poll,
+    thread,
+    time::Duration,
+};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
@@ -21,6 +38,9 @@ const BUS: &str = "org.freedesktop.DBus";
 
 /// Signals that can wait while a call is underway. No reply is read while there is no room.
 const MAX_WAITING_SIGNALS: usize = 256;
+
+/// How long to wait before the next attempt to connect to a bus whose queue is full.
+const CONNECT_PAUSE: Duration = Duration::from_millis(20);
 
 pub(super) struct DbusServer {
     connection: Connection,
@@ -32,17 +52,33 @@ pub(super) struct DbusServer {
 impl DbusServer {
     /// Connects to the bus at `address`, or to the session bus.
     pub(super) async fn connect(address: Option<&str>) -> anyhow::Result<Self> {
-        let builder = match address {
-            Some(address) => connection::Builder::address(address),
-            None => connection::Builder::session(),
+        let address = match address {
+            Some(address) => address.try_into()?,
+            None => Address::session()?,
+        };
+        let guid = address.guid().map(|guid| guid.to_owned());
+        // zbus would connect on a thread of a pool. While the queue of the bus is full, that
+        // thread and its socket stay, even if the future is dropped.
+        let builder = match socket_name(&address)? {
+            Some(name) => {
+                let stream = connect_unix(&name).await;
+                let stream = stream.with_context(|| format!("no connection to {address}"))?;
+                connection::Builder::async_io_unix_stream(stream)
+            }
+            None => connection::Builder::address(address)?,
         };
         // An executor of its own would be one more thread. `drive` takes its place.
-        let connection = builder?
+        let connection = builder
             .internal_executor(false)
             .max_queued(MAX_WAITING_SIGNALS)
             .build()
             .await
             .context("no connection to the session bus")?;
+        // zbus only checks this if it gets the address.
+        anyhow::ensure!(
+            guid.is_none_or(|guid| *connection.server_guid() == guid),
+            "the bus is not the one in its address"
+        );
         let from_server = MatchRule::builder()
             .msg_type(Type::Signal)
             .interface(INTERFACE)?
@@ -81,6 +117,86 @@ impl DbusServer {
         }
         events
     }
+}
+
+/// What the kernel calls the Unix socket at `address`, if zbus would connect to one.
+fn socket_name(address: &Address) -> anyhow::Result<Option<Vec<u8>>> {
+    let Transport::Unix(unix) = address.transport() else {
+        return Ok(None);
+    };
+    Ok(match unix.path() {
+        UnixSocket::File(path) => {
+            Some(CString::new(path.as_os_str().as_bytes())?.into_bytes_with_nul())
+        }
+        #[cfg(target_os = "linux")]
+        UnixSocket::Abstract(name) => Some([b"\0", name.as_bytes()].concat()),
+        _ => None,
+    })
+}
+
+/// Connects without ever blocking in the kernel. The socket is closed if the future is dropped.
+async fn connect_unix(name: &[u8]) -> io::Result<UnixStream> {
+    // SAFETY: zeros are valid for every field.
+    let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
+    if name.len() > address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the path of the socket is too long",
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in address.sun_path.iter_mut().zip(name) {
+        *to = *from as libc::c_char;
+    }
+    let length = mem::offset_of!(libc::sockaddr_un, sun_path) + name.len();
+
+    let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    // SAFETY: this takes no pointers.
+    let socket = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    if socket < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the socket was just opened, and nothing else owns it.
+    let stream = unsafe { UnixStream::from_raw_fd(socket) };
+    loop {
+        // SAFETY: `address` is initialized for `length` bytes, and outlives the call.
+        let result = unsafe {
+            libc::connect(
+                stream.as_raw_fd(),
+                (&raw const address).cast(),
+                length as libc::socklen_t,
+            )
+        };
+        if result == 0 {
+            return Ok(stream);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EISCONN) => return Ok(stream),
+            // Linux says `EAGAIN` while the queue is full, and nothing tells when there is room.
+            // The others are for a connection that is underway. The next call has its outcome.
+            Some(libc::EAGAIN | libc::EINPROGRESS | libc::EALREADY | libc::EINTR) => {
+                pause().await;
+            }
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Waits for `CONNECT_PAUSE`, and then lets the thread look at its deadline. The thread sleeps
+/// here: zbus has no timer for others, and without a connection there is nothing else to do.
+async fn pause() {
+    let mut slept = false;
+    poll_fn(|context| {
+        if slept {
+            return Poll::Ready(());
+        }
+        thread::sleep(CONNECT_PAUSE);
+        slept = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 /// Runs the tasks of the connection, which read and write its socket, until `future` is done.
