@@ -9,7 +9,8 @@ use wayland_client::{
     protocol::{wl_compositor, wl_registry, wl_shm},
 };
 use wayland_protocols::xdg::{
-    decoration::zv1::client::zxdg_decoration_manager_v1, shell::client::xdg_wm_base,
+    activation::v1::client::xdg_activation_v1, decoration::zv1::client::zxdg_decoration_manager_v1,
+    shell::client::xdg_wm_base,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1;
 
@@ -146,24 +147,36 @@ fn wl_registry_for(connection: &Connection) -> wl_registry::WlRegistry {
 }
 
 impl Opened {
-    /// Reads what the window sent since the last call and returns every request made on its surface.
-    fn surface_requests(&mut self) -> &[u16] {
+    /// Reads what the window sent since the last call, as object ids, opcodes and arguments.
+    fn read_requests(&mut self) -> Vec<(u32, u16, Vec<u8>)> {
         self.connection.flush().unwrap();
         let mut bytes = Vec::new();
         match self.server.read_to_end(&mut bytes) {
             Ok(_) => panic!("Wayland connection closed"),
             Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
         }
-        let surface = self.window.0.surface().id().protocol_id();
         let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+        let mut requests = Vec::new();
         let mut at = 0;
         while at < bytes.len() {
             let (object, header) = (word(at), word(at + 4));
-            if object == surface {
-                self.surface_requests.push(header as u16);
-            }
-            at += (header >> 16) as usize;
+            let end = at + (header >> 16) as usize;
+            requests.push((object, header as u16, bytes[at + 8..end].to_vec()));
+            at = end;
         }
+        requests
+    }
+
+    /// Reads what the window sent since the last call and returns every request made on its surface.
+    fn surface_requests(&mut self) -> &[u16] {
+        let surface = self.window.0.surface().id().protocol_id();
+        let requests = self.read_requests();
+        self.surface_requests.extend(
+            requests
+                .into_iter()
+                .filter(|(object, ..)| *object == surface)
+                .map(|(_, opcode, _)| opcode),
+        );
         &self.surface_requests
     }
 
@@ -353,3 +366,67 @@ fn registering_window_callbacks_during_the_first_frame_does_not_panic(cx: &mut T
     assert!(callbacks.frame_presented.is_some());
     assert!(callbacks.frame_terminal.is_some());
 }
+
+#[gpui::test]
+fn leaving_maximized_takes_the_size_the_compositor_gives(cx: &mut TestAppContext) {
+    let opened = open(
+        cx,
+        params(WindowKind::Normal, WindowDecorations::Client),
+        true,
+    );
+    opened.window.set_client_inset(px(10.0));
+    let bounds = || opened.window.0.state.borrow().bounds.size;
+    let maximized = [xdg_toplevel::State::Maximized];
+
+    opened.configure(3200, 1800, &maximized);
+    assert_eq!(bounds(), size(px(3200.0), px(1800.0)));
+    opened.configure(1000, 700, &[]);
+    assert_eq!(bounds(), size(px(1020.0), px(720.0)));
+
+    // With no size from the compositor, the window returns to the one it had.
+    opened.configure(3200, 1800, &maximized);
+    opened.configure(0, 0, &[]);
+    assert_eq!(bounds(), size(px(1020.0), px(720.0)));
+}
+
+#[gpui::test]
+fn an_inactive_window_asks_for_attention_without_a_serial(cx: &mut TestAppContext) {
+    const GET_ACTIVATION_TOKEN: u16 = 1;
+    const TOKEN_SET_APP_ID: u16 = 1;
+    const TOKEN_SET_SURFACE: u16 = 2;
+    const TOKEN_COMMIT: u16 = 3;
+
+    let mut opened = open(
+        cx,
+        params(WindowKind::Normal, WindowDecorations::Server),
+        true,
+    );
+    let registry = wl_registry_for(&opened.connection);
+    let activation = {
+        let mut state = opened.window.0.state.borrow_mut();
+        let activation =
+            registry.bind::<xdg_activation_v1::XdgActivationV1, _, _>(5, 1, &state.globals.qh, ());
+        state.globals.activation = Some(activation.clone());
+        activation.id().protocol_id()
+    };
+    opened.read_requests();
+
+    opened.window.0.state.borrow_mut().active = true;
+    opened.window.request_attention();
+    assert_eq!(opened.read_requests(), []);
+
+    opened.window.0.state.borrow_mut().active = false;
+    opened.window.request_attention();
+    let surface = opened.window.0.surface().id().protocol_id();
+    let requests = opened.read_requests();
+    let [(object, GET_ACTIVATION_TOKEN, token), on_token @ ..] = requests.as_slice() else {
+        panic!("no activation token in {requests:?}");
+    };
+    assert_eq!(*object, activation);
+    let token = u32::from_ne_bytes(token[..4].try_into().unwrap());
+    assert!(on_token.iter().all(|(object, ..)| *object == token));
+    let opcodes: Vec<_> = on_token.iter().map(|(_, opcode, _)| *opcode).collect();
+    assert_eq!(opcodes, [TOKEN_SET_APP_ID, TOKEN_SET_SURFACE, TOKEN_COMMIT]);
+    assert_eq!(on_token[1].2, surface.to_ne_bytes());
+}
+

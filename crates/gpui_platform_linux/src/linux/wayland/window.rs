@@ -2796,7 +2796,7 @@ impl WaylandWindowStatePtr {
                 let mut state = self.state.borrow_mut();
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
-                    let got_unmaximized = state.maximized && !configure.maximized;
+                    let was_maximized = state.maximized;
                     let fullscreen_changed = state.fullscreen != configure.fullscreen;
                     let mode_changed = fullscreen_changed || state.maximized != configure.maximized;
                     state.fullscreen = configure.fullscreen;
@@ -2805,11 +2805,11 @@ impl WaylandWindowStatePtr {
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
                     if !configure.fullscreen && !configure.maximized {
-                        configure.size = if got_unmaximized {
-                            Some(state.window_bounds.size)
-                        } else {
+                        // Fall back to the saved outer size only when the compositor gave no
+                        // complete geometry.
+                        configure.size =
                             compute_outer_size(state.inset(), configure.size, state.tiling)
-                        };
+                                .or_else(|| was_maximized.then_some(state.window_bounds.size));
                     }
                     if configure.maximized || configure.fullscreen {
                         state.resize_throttle.pending = None;
@@ -3654,7 +3654,26 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
-    fn request_attention(&self) {}
+    fn request_attention(&self) {
+        let state = self.borrow();
+        if state.active {
+            return;
+        }
+        // A token asked for with no press's serial, as `activate` does when there was
+        // none: KWin and Mutter then mark the window as demanding attention instead of
+        // giving it focus. A serial from a recent press could let it take focus away from
+        // where the user is typing.
+        if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
+        {
+            let token = activation.get_activation_token(
+                &state.globals.qh,
+                PendingActivation::Window(state.surface.id()),
+            );
+            token.set_app_id(app_id);
+            token.set_surface(&state.surface);
+            token.commit();
+        }
+    }
 
     fn is_active(&self) -> bool {
         self.borrow().active
