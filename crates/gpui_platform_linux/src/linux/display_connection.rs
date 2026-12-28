@@ -145,7 +145,7 @@ impl DisplayConnection {
         dispatch!(
             self,
             connection => connection.open_window(handle, params),
-            headless(windows) => Ok(windows.open(params, appearance))
+            headless(windows) => windows.open(params, appearance)
         )
     }
 

@@ -1,7 +1,8 @@
 //! Windows for platforms that run without a display server or GPU.
 //!
 //! Layout, text shaping and entity plumbing run normally, `draw` discards the scene, and the
-//! sprite atlas hands out tiles without uploading pixels. A timer stands in for the compositor's
+//! sprite atlas hands out tiles without uploading pixels. With a renderer, the atlas holds real
+//! pixels and [`Window::render_to_image`](crate::Window::render_to_image) draws the scene. A timer stands in for the compositor's
 //! frame callbacks. This lets command-line tools drive real `Window`-based code paths.
 
 use crate::{
@@ -11,6 +12,8 @@ use crate::{
     RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControlArea, WindowParams, WindowVisibility,
 };
+#[cfg(any(test, feature = "headless-renderer"))]
+use crate::{DevicePixels, HeadlessRendererFactory, PlatformHeadlessRenderer};
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle};
@@ -28,6 +31,8 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 ///
 /// Platforms use this to open windows while they have no display server or GPU.
 pub struct HeadlessWindows {
+    #[cfg(any(test, feature = "headless-renderer"))]
+    renderer_factory: Option<HeadlessRendererFactory>,
     foreground_executor: ForegroundExecutor,
     background_executor: BackgroundExecutor,
     /// Cloned into every open window, so its count tells whether windows are open.
@@ -42,10 +47,20 @@ impl HeadlessWindows {
         background_executor: BackgroundExecutor,
     ) -> Self {
         Self {
+            #[cfg(any(test, feature = "headless-renderer"))]
+            renderer_factory: None,
             foreground_executor,
             background_executor,
             lease: Rc::new(()),
         }
+    }
+
+    /// Asks `renderer_factory` for a renderer for each window opened from now on. It draws only
+    /// when the window is rendered to an image.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub fn with_renderer(mut self, renderer_factory: HeadlessRendererFactory) -> Self {
+        self.renderer_factory = Some(renderer_factory);
+        self
     }
 
     /// Whether no window opened here is still open.
@@ -53,17 +68,32 @@ impl HeadlessWindows {
         Rc::strong_count(&self.lease) == 1
     }
 
-    /// Opens a window that keeps `appearance` for its lifetime.
+    /// Opens a window that keeps `appearance` for its lifetime. Fails if its renderer can't be
+    /// created.
     pub fn open(
         &self,
         params: WindowParams,
         appearance: WindowAppearance,
-    ) -> Box<dyn PlatformWindow> {
-        Box::new(HeadlessWindow {
+    ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        #[cfg(any(test, feature = "headless-renderer"))]
+        let renderer = match &self.renderer_factory {
+            Some(create_renderer) => create_renderer()?,
+            None => None,
+        };
+        let sprite_atlas: Arc<dyn PlatformAtlas> = cfg_select! {
+            any(test, feature = "headless-renderer") => match &renderer {
+                Some(renderer) => renderer.sprite_atlas(),
+                None => Arc::new(HeadlessAtlas::default()),
+            },
+            _ => Arc::new(HeadlessAtlas::default()),
+        };
+        Ok(Box::new(HeadlessWindow {
+            #[cfg(any(test, feature = "headless-renderer"))]
+            renderer: RefCell::new(renderer),
             foreground_executor: self.foreground_executor.clone(),
             background_executor: self.background_executor.clone(),
             appearance,
-            sprite_atlas: Arc::new(HeadlessAtlas::default()),
+            sprite_atlas,
             state: Rc::new(RefCell::new(HeadlessWindowState {
                 window_bounds: params.window_bounds,
                 title: params
@@ -78,15 +108,17 @@ impl HeadlessWindows {
                 on_resize: None,
             })),
             _lease: self.lease.clone(),
-        })
+        }))
     }
 }
 
 struct HeadlessWindow {
+    #[cfg(any(test, feature = "headless-renderer"))]
+    renderer: RefCell<Option<Box<dyn PlatformHeadlessRenderer>>>,
     foreground_executor: ForegroundExecutor,
     background_executor: BackgroundExecutor,
     appearance: WindowAppearance,
-    sprite_atlas: Arc<HeadlessAtlas>,
+    sprite_atlas: Arc<dyn PlatformAtlas>,
     state: Rc<RefCell<HeadlessWindowState>>,
     _lease: Rc<()>,
 }
@@ -397,6 +429,15 @@ impl PlatformWindow for HeadlessWindow {
 
     fn draw(&self, _scene: &Scene) {}
 
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        let size: Size<DevicePixels> = self.content_size().to_device_pixels(self.scale_factor());
+        match self.renderer.borrow_mut().as_mut() {
+            Some(renderer) => renderer.render_scene_to_image(scene, size),
+            None => anyhow::bail!("this headless window has no renderer"),
+        }
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.sprite_atlas.clone()
     }
@@ -423,34 +464,36 @@ mod tests {
     }
 
     fn open(windows: &HeadlessWindows, window_bounds: WindowBounds) -> Box<dyn PlatformWindow> {
-        windows.open(
-            WindowParams {
-                bounds: window_bounds.get_bounds(),
-                window_bounds,
-                window_background: WindowBackgroundAppearance::Opaque,
-                window_decorations: WindowDecorations::Server,
-                titlebar: Some(TitlebarOptions {
-                    title: Some("initial".into()),
-                    ..Default::default()
-                }),
-                kind: WindowKind::Normal,
-                is_movable: true,
-                app_owns_titlebar_drag: false,
-                is_resizable: true,
-                is_minimizable: true,
-                focus: false,
-                show: false,
-                display_id: None,
-                window_min_size: None,
-                app_id: None,
-                icon: None,
-                #[cfg(target_os = "macos")]
-                tabbing_identifier: None,
-                #[cfg(target_os = "macos")]
-                use_display_p3: false,
-            },
-            WindowAppearance::Light,
-        )
+        windows
+            .open(
+                WindowParams {
+                    bounds: window_bounds.get_bounds(),
+                    window_bounds,
+                    window_background: WindowBackgroundAppearance::Opaque,
+                    window_decorations: WindowDecorations::Server,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("initial".into()),
+                        ..Default::default()
+                    }),
+                    kind: WindowKind::Normal,
+                    is_movable: true,
+                    app_owns_titlebar_drag: false,
+                    is_resizable: true,
+                    is_minimizable: true,
+                    focus: false,
+                    show: false,
+                    display_id: None,
+                    window_min_size: None,
+                    app_id: None,
+                    icon: None,
+                    #[cfg(target_os = "macos")]
+                    tabbing_identifier: None,
+                    #[cfg(target_os = "macos")]
+                    use_display_p3: false,
+                },
+                WindowAppearance::Light,
+            )
+            .expect("no renderer can fail")
     }
 
     #[crate::test]

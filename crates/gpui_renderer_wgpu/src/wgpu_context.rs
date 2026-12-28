@@ -1,3 +1,5 @@
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+use crate::HeadlessBackend;
 #[cfg(not(target_family = "wasm"))]
 use crate::pipeline_cache::DiskPipelineCache;
 #[cfg(not(target_family = "wasm"))]
@@ -264,35 +266,54 @@ impl WgpuContext {
     }
 
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
-    pub(crate) fn new_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+    pub(crate) fn new_headless(
+        headless_backend: HeadlessBackend,
+    ) -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         // Creating a device takes tens of milliseconds, and benchmarks create a headless
-        // renderer for every window they open, so the process shares one device until it
-        // is lost. A static rather than a thread-local: the cached device is never dropped,
+        // renderer for every window they open, so the process shares one device for each backend
+        // until it is lost. A static rather than a thread-local: the cached device is never dropped,
         // because wgpu's queue reads its own thread-locals on drop and would panic if
         // dropped while a thread's thread-locals are being destroyed.
-        static HEADLESS: Mutex<Option<(WgpuContext, wgpu::TextureFormat)>> = Mutex::new(None);
+        static HEADLESS: Mutex<Vec<(HeadlessBackend, WgpuContext, wgpu::TextureFormat)>> =
+            Mutex::new(Vec::new());
         let mut headless = HEADLESS.lock();
-        if let Some((context, format)) = headless.as_ref()
-            && !context.device_lost()
+        headless.retain(|(_, context, _)| !context.device_lost());
+        if let Some((_, context, format)) = headless
+            .iter()
+            .find(|(backend, ..)| *backend == headless_backend)
         {
             return Ok((context.clone(), *format));
         }
-        let created = Self::create_headless()?;
-        *headless = Some(created.clone());
-        Ok(created)
+        let (context, format) = Self::create_headless(headless_backend)?;
+        headless.push((headless_backend, context.clone(), format));
+        Ok((context, format))
     }
 
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
-    fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
-        let instance = Self::instance(None);
+    fn create_headless(
+        headless_backend: HeadlessBackend,
+    ) -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+        anyhow::ensure!(
+            headless_backend != HeadlessBackend::Noop,
+            "the noop headless backend has no renderer"
+        );
+        // Shared by every backend and never dropped: the Vulkan loader can crash a thread that
+        // creates a device while another one destroys an instance.
+        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+        let instance = INSTANCE.get_or_init(|| Self::instance(None)).clone();
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
                 let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
                 Self::sort_adapters(&mut adapters, device_id_filter, None);
 
+                let mut skipped = Vec::new();
                 for adapter in adapters {
                     let adapter_info = adapter.get_info();
+                    if !headless_backend.accepts(adapter_info.device_type) {
+                        skipped.push(adapter_info.name);
+                        continue;
+                    }
                     let Some(target_format) = Self::headless_target_format(&adapter) else {
                         log::warn!(
                             "Adapter {:?} has no supported headless render target format",
@@ -329,7 +350,15 @@ impl WgpuContext {
                     }
                 }
 
-                anyhow::bail!("No usable headless GPU adapter found")
+                let hint = match headless_backend {
+                    HeadlessBackend::Hardware => "",
+                    _ => "; install Mesa's Lavapipe Vulkan driver to draw without a GPU",
+                };
+                anyhow::bail!(
+                    "No usable headless GPU adapter found for {}={} (skipped {skipped:?}){hint}",
+                    HeadlessBackend::ENV,
+                    headless_backend.name(),
+                )
             })?;
 
         let errors = DeviceErrorState::install(&device);

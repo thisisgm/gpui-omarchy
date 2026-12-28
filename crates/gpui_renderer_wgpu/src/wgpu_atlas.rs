@@ -778,7 +778,7 @@ mod tests {
     fn test_device_and_queue()
     -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>, ValidationCheck)> {
         // Avoid racing Vulkan debug-object naming against other tests destroying instances.
-        let (context, _) = WgpuContext::new_headless()?;
+        let (context, _) = WgpuContext::new_headless(crate::HeadlessBackend::Auto)?;
         let scope = context
             .device
             .push_error_scope(wgpu::ErrorFilter::Validation);

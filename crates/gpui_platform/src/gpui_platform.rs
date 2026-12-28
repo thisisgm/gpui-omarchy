@@ -24,6 +24,10 @@ pub fn application() -> gpui::Application {
 ///
 /// Enable the `text-system`, `wayland` or `x11` feature to shape text. Without them, every
 /// character has the same width.
+///
+/// With the `headless-renderer` feature on Linux, `GPUI_HEADLESS_BACKEND` lets
+/// `gpui::Window::render_to_image` draw these windows offscreen: `software` on the CPU, `hardware`
+/// on a GPU and `auto` on whichever works. If it is `noop` or unset, no graphics driver is loaded.
 pub fn headless() -> gpui::Application {
     gpui::Application::with_platform(current_platform(true))
 }
@@ -122,13 +126,15 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     }
 }
 
-/// Returns a platform for `gpui::VisualTestAppContext`, which opens native windows without
-/// running the platform's event loop.
+/// Returns a platform for `gpui::VisualTestAppContext`, which opens windows without running the
+/// platform's event loop.
+///
+/// On Linux and FreeBSD, windows belong to the Wayland or X11 display the environment names.
+/// Without one, or with `GPUI_HEADLESS_BACKEND` set, they are drawn offscreen.
 ///
 /// # Panics
 ///
-/// Panics if this process can't show windows, for example without a Wayland or X11 display on
-/// Linux and FreeBSD.
+/// Panics if the display server can't be reached.
 #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
 pub fn visual_test_platform() -> Rc<dyn Platform> {
     cfg_select! {
@@ -177,6 +183,9 @@ pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
 }
 
 /// Returns a new [`gpui::PlatformHeadlessRenderer`] for the current platform, if available.
+///
+/// On Linux, `GPUI_HEADLESS_BACKEND` picks its adapter: `software`, `hardware` or `auto`, the
+/// default. It returns `None` for `noop`, without loading a graphics driver.
 #[cfg(feature = "headless-renderer")]
 pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::PlatformHeadlessRenderer>>>
 {
@@ -189,8 +198,8 @@ pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::Platfo
 
     #[cfg(target_os = "linux")]
     {
-        gpui_renderer_wgpu::WgpuHeadlessRenderer::new()
-            .map(|renderer| Some(Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
+        let renderer = gpui_renderer_wgpu::WgpuHeadlessRenderer::from_env()?;
+        Ok(renderer.map(|renderer| Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

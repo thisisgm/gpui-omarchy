@@ -21,7 +21,9 @@ credentials = ["dep:oo7"]
 font-kit = ["gpui_renderer_wgpu?/font-kit"]
 # Desktop notifications through notify-rust.
 notifications = ["dep:notify-rust"]
-test-support = ["gpui/test-support", "gpui_renderer_wgpu?/test-support"]
+# Lets `GPUI_HEADLESS_BACKEND` give headless windows a renderer.
+headless-renderer = ["gpui/headless-renderer", "gpui_renderer_wgpu", "gpui_renderer_wgpu/headless-renderer"]
+test-support = ["gpui/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer"]
 # Shape text with cosmic-text. Without it, every character has the same width.
 text-system = ["gpui_renderer_wgpu"]
 # XDG desktop portals and logind through ashpd: file pickers, desktop settings,

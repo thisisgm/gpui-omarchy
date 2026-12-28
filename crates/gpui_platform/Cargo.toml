@@ -26,7 +26,7 @@ multithreaded = []
 bench-support = ["gpui/bench-support", "gpui_renderer_wgpu/bench-support", "headless-renderer", "text-system"]
 font-kit = ["gpui_platform_linux/font-kit"]
 # `current_headless_renderer`: a renderer that draws into an offscreen texture without a display.
-headless-renderer = ["gpui/headless-renderer", "gpui_renderer_wgpu/headless-renderer"]
+headless-renderer = ["gpui/headless-renderer", "gpui_platform_linux/headless-renderer", "gpui_renderer_wgpu/headless-renderer"]
 inspector = ["gpui/inspector"]
 # The platform's real text system, in headless apps without `wayland` or `x11` and, built
 # without a `Platform`, from `current_text_system`.
@@ -36,6 +36,10 @@ screen-capture = ["gpui/screen-capture", "gpui_platform_linux/screen-capture"]
 runtime_shaders = []
 wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]
+
+[[test]]
+name = "headless"
+required-features = ["test-support"]
 
 [[bench]]
 name = "atlas_upload"

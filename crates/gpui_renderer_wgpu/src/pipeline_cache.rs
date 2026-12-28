@@ -558,7 +558,7 @@ mod tests {
     fn a_second_launch_hits_the_cache_the_first_one_saved() -> anyhow::Result<()> {
         use crate::wgpu_renderer::{PrewarmedPipelines, create_storage_shader_module};
 
-        let (context, _) = crate::WgpuContext::new_headless()?;
+        let (context, _) = crate::WgpuContext::new_headless(crate::HeadlessBackend::Auto)?;
         let device = &context.device;
         if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
             return Ok(());

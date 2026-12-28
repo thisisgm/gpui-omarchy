@@ -3,6 +3,8 @@ mod cosmic_text_system;
 mod fontconfig_on_demand;
 #[cfg(not(target_family = "wasm"))]
 mod gpu_fence;
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+mod headless_backend;
 #[cfg(not(target_family = "wasm"))]
 mod pipeline_cache;
 mod wgpu_atlas;
@@ -16,6 +18,8 @@ pub use fontconfig_on_demand::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use gpu_fence::{FenceClock, GpuCompletionSink};
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+pub use headless_backend::HeadlessBackend;
 /// The pixels `render_to_image` returns.
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 pub use image::RgbaImage;

@@ -45,14 +45,16 @@ pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
     }
 }
 
-/// Returns a platform for `gpui::VisualTestAppContext`, already connected to a display server.
+/// Returns a platform for `gpui::VisualTestAppContext`, already able to open windows: on the
+/// display server the process environment names, or offscreen if it names none or
+/// `GPUI_HEADLESS_BACKEND` is set.
 ///
 /// # Panics
 ///
-/// Panics if the process environment names no supported display server or it can't be reached.
+/// Panics if the display server can't be reached.
 #[cfg(feature = "test-support")]
 pub fn visual_test_platform() -> Rc<dyn gpui::Platform> {
-    Rc::new(LinuxPlatform::connected_for_visual_test())
+    Rc::new(LinuxPlatform::for_visual_test())
 }
 
 /// Returns a platform that may switch among `allowed_modes`.

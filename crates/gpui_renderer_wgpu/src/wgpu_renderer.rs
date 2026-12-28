@@ -1,3 +1,5 @@
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+use crate::HeadlessBackend;
 #[cfg(not(target_family = "wasm"))]
 use crate::pipeline_cache::{DiskPipelineCache, PipelineKind, PipelineVariant};
 #[cfg(not(target_family = "wasm"))]
@@ -3740,8 +3742,23 @@ impl QueryPool {
 
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl WgpuHeadlessRenderer {
+    /// Creates a renderer on the backend `GPUI_HEADLESS_BACKEND` names, or on the best adapter if
+    /// the variable is unset. Fails for `noop`, which has no renderer; see [`Self::from_env`].
     pub fn new() -> anyhow::Result<Self> {
-        let (context, target_format) = WgpuContext::new_headless()?;
+        Self::with_backend(HeadlessBackend::from_env()?.unwrap_or(HeadlessBackend::Auto))
+    }
+
+    /// Like [`Self::new`], but returns `None` for `noop`, without loading a graphics driver.
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        match HeadlessBackend::from_env()?.unwrap_or(HeadlessBackend::Auto) {
+            HeadlessBackend::Noop => Ok(None),
+            backend => Self::with_backend(backend).map(Some),
+        }
+    }
+
+    /// Creates a renderer on `backend`, whatever the environment names.
+    pub fn with_backend(backend: HeadlessBackend) -> anyhow::Result<Self> {
+        let (context, target_format) = WgpuContext::new_headless(backend)?;
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
         let observed_error_generation = context.errors().current_generation();
@@ -3763,6 +3780,11 @@ impl WgpuHeadlessRenderer {
             #[cfg(feature = "bench-support")]
             gpu_frame_profiler,
         })
+    }
+
+    /// The adapter that draws.
+    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.core.adapter_info
     }
 
     fn ensure_render_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {
@@ -4439,6 +4461,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_backends_draw_on_the_adapter_they_name() -> anyhow::Result<()> {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 8.0, 8.0, gpui::red()));
+        scene.finish();
+
+        let mut software = WgpuHeadlessRenderer::with_backend(HeadlessBackend::Software)?;
+        assert_eq!(software.adapter_info().device_type, wgpu::DeviceType::Cpu);
+        let image = software.render_scene_to_image(&scene, device_size(8, 8))?;
+        assert_pixel(&image, 4, 4, RED);
+
+        let mut auto = WgpuHeadlessRenderer::with_backend(HeadlessBackend::Auto)?;
+        let image = auto.render_scene_to_image(&scene, device_size(8, 8))?;
+        assert_pixel(&image, 4, 4, RED);
+
+        match WgpuHeadlessRenderer::with_backend(HeadlessBackend::Hardware) {
+            Ok(hardware) => {
+                assert_ne!(hardware.adapter_info().device_type, wgpu::DeviceType::Cpu);
+                assert_ne!(
+                    auto.adapter_info().device_type,
+                    wgpu::DeviceType::Cpu,
+                    "auto prefers hardware"
+                );
+            }
+            Err(error) => {
+                let error = error.to_string();
+                assert!(error.contains("GPUI_HEADLESS_BACKEND=hardware"), "{error}");
+                assert_eq!(
+                    auto.adapter_info().device_type,
+                    wgpu::DeviceType::Cpu,
+                    "auto falls back to software"
+                );
+            }
+        }
+
+        assert!(WgpuHeadlessRenderer::with_backend(HeadlessBackend::Noop).is_err());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

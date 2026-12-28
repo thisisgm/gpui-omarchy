@@ -34,6 +34,9 @@ use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
+#[cfg(feature = "headless-renderer")]
+use gpui_renderer_wgpu::{HeadlessBackend, WgpuHeadlessRenderer};
+
 use crate::linux::{
     Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
 };
@@ -387,12 +390,29 @@ pub(crate) fn take_startup_environment_before_threads() {
     process_startup_environment();
 }
 
-fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
+fn headless_windows(common: &RefCell<LinuxCommon>) -> HeadlessWindows {
     let common = common.borrow();
-    DisplayConnection::Headless(HeadlessWindows::new(
+    HeadlessWindows::new(
         common.foreground_executor.clone(),
         common.background_executor.clone(),
-    ))
+    )
+}
+
+fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
+    let windows = headless_windows(common);
+    // An app that names no backend gets no renderer, so it never loads a graphics driver.
+    #[cfg(feature = "headless-renderer")]
+    let windows = windows.with_renderer(Box::new(|| match HeadlessBackend::from_env()? {
+        Some(_) => headless_renderer(),
+        None => Ok(None),
+    }));
+    DisplayConnection::Headless(windows)
+}
+
+#[cfg(feature = "headless-renderer")]
+fn headless_renderer() -> Result<Option<Box<dyn gpui::PlatformHeadlessRenderer>>> {
+    let renderer = WgpuHeadlessRenderer::from_env()?;
+    Ok(renderer.map(|renderer| Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
 }
 
 impl LinuxPlatform {
@@ -423,16 +443,23 @@ impl LinuxPlatform {
         }
     }
 
-    /// Creates a platform that is already connected to the display server the process
-    /// environment names, for opening windows without calling `run`.
+    /// Creates a platform that opens windows without calling `run`: on the display server the
+    /// process environment names, or offscreen if it names none or names a headless backend.
     ///
     /// # Panics
     ///
-    /// Panics if the environment names no supported display server or it can't be reached.
+    /// Panics if the display server can't be reached.
     #[cfg(feature = "test-support")]
-    pub(crate) fn connected_for_visual_test() -> Self {
-        let platform = Self::new(WindowingModes::WAYLAND | WindowingModes::X11);
-        platform.connect_initially();
+    pub(crate) fn for_visual_test() -> Self {
+        let platform = Self::new(WindowingModes::all());
+        if std::env::var_os(HeadlessBackend::ENV).is_none_or(|name| name.is_empty()) {
+            platform.connect_initially();
+        }
+        if platform.connection.borrow().is_headless() {
+            let windows =
+                headless_windows(&platform.common).with_renderer(Box::new(headless_renderer));
+            platform.replace_connection(DisplayConnection::Headless(windows));
+        }
         platform
     }
 
