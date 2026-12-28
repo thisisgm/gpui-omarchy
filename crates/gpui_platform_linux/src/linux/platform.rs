@@ -28,7 +28,9 @@ use ashpd::{
 };
 use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
 use futures::channel::oneshot;
-use gpui_util::{ResultExt as _, collections::FxHashMap, new_std_command};
+#[cfg(any(feature = "wayland", feature = "x11"))]
+use gpui_util::collections::FxHashMap;
+use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
@@ -99,7 +101,7 @@ pub(crate) enum SystemPowerEvent {
 }
 
 pub(crate) type LinuxTextSystem = cfg_select! {
-    any(feature = "wayland", feature = "x11") => crate::linux::CosmicTextSystem,
+    feature = "text-system" => crate::linux::CosmicTextSystem,
     _ => gpui::NoopTextSystem,
 };
 
@@ -152,7 +154,7 @@ impl LinuxCommon {
 
         let text_system = Arc::new(cfg_select! {
             // Omarchy: fonts are read through fontconfig when first used, not all parsed at startup.
-            any(feature = "wayland", feature = "x11") => {
+            feature = "text-system" => {
                 LinuxTextSystem::new_on_demand("IBM Plex Sans")
             }
             _ => LinuxTextSystem::new(),
@@ -922,10 +924,10 @@ impl Platform for LinuxPlatform {
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
-        #[cfg(all(not(feature = "xdg-portal"), any(feature = "wayland", feature = "x11")))]
+        #[cfg(not(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11"))))]
         let _ = (
             done_tx.send(Err(anyhow!(
-                "the file picker requires the xdg-portal feature"
+                "the file picker requires the xdg-portal feature and a display backend"
             ))),
             options,
         );
@@ -988,10 +990,10 @@ impl Platform for LinuxPlatform {
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
-        #[cfg(all(not(feature = "xdg-portal"), any(feature = "wayland", feature = "x11")))]
+        #[cfg(not(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11"))))]
         let _ = (
             done_tx.send(Err(anyhow!(
-                "the file picker requires the xdg-portal feature"
+                "the file picker requires the xdg-portal feature and a display backend"
             ))),
             directory,
             suggested_name,
@@ -2396,6 +2398,7 @@ async fn await_idle_sleep_prevention(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
 
     #[test]
@@ -2452,6 +2455,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
     fn test_is_within_click_distance() {
         let zero = Point::new(px(0.0), px(0.0));

@@ -54,7 +54,7 @@ use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::{DynamicImage, Frame, Rgba};
@@ -1713,14 +1713,21 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Renders the given scene to a texture and returns the pixel data as an RGBA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
 }
 
+/// Creates a renderer for each headless window as it opens, or `None` to draw nothing.
+#[cfg(any(test, feature = "headless-renderer"))]
+pub type HeadlessRendererFactory = Box<HeadlessRendererFn>;
+
+#[cfg(any(test, feature = "headless-renderer"))]
+pub(crate) type HeadlessRendererFn = dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>;
+
 /// A renderer for headless windows that can produce real rendered output.
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 pub trait PlatformHeadlessRenderer {
     /// Render a scene and return the result as an RGBA image.
     fn render_scene_to_image(

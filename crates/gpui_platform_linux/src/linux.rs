@@ -5,7 +5,7 @@ mod platform;
 #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 mod power;
 mod system_notifications;
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(feature = "text-system")]
 mod text_system;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod transfer;
@@ -21,7 +21,7 @@ pub use dispatcher::*;
 pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(feature = "text-system")]
 pub(crate) use text_system::*;
 #[cfg(feature = "wayland")]
 pub(crate) use wayland::*;
@@ -87,8 +87,15 @@ pub fn prewarm_gpu() {
     }
 }
 
-/// Resolves a fontconfig family query through the prewarmed process fontconfig.
+/// Resolves a fontconfig family query through the prewarmed process fontconfig, or returns `None`
+/// without the `text-system` feature.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn match_fontconfig_family(query: &str) -> Option<String> {
-    gpui_renderer_wgpu::match_fontconfig_family(query)
+    cfg_select! {
+        feature = "text-system" => gpui_renderer_wgpu::match_fontconfig_family(query),
+        _ => {
+            _ = query;
+            None
+        }
+    }
 }

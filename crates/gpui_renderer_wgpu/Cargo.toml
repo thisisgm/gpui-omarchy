@@ -16,9 +16,11 @@ doctest = false
 
 [features]
 default = []
-bench-support = ["gpui/bench-support", "dep:image"]
+bench-support = ["gpui/bench-support", "headless-renderer"]
 font-kit = ["dep:font-kit"]
-test-support = ["gpui/test-support", "dep:image"]
+# `WgpuHeadlessRenderer`: draws scenes into an offscreen texture without a surface.
+headless-renderer = ["gpui/headless-renderer", "dep:image"]
+test-support = ["gpui/test-support", "headless-renderer"]
 
 [dependencies]
 gpui.workspace = true

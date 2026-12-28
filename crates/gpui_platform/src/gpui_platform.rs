@@ -21,6 +21,9 @@ pub fn application() -> gpui::Application {
 ///
 /// Its windows lay out, shape text and run frames on a timer, but show nothing and receive no
 /// input from the system. Send them input with [`gpui::Window::dispatch_event`].
+///
+/// Enable the `text-system`, `wayland` or `x11` feature to shape text. Without them, every
+/// character has the same width.
 pub fn headless() -> gpui::Application {
     gpui::Application::with_platform(current_platform(true))
 }
@@ -119,6 +122,18 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     }
 }
 
+/// Returns a new instance of the current platform's real text system, built without a
+/// [`Platform`].
+#[cfg(feature = "text-system")]
+pub fn current_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
+    cfg_select! {
+        target_os = "linux" => std::sync::Arc::new(
+            gpui_renderer_wgpu::CosmicTextSystem::new_on_demand("IBM Plex Sans"),
+        ),
+        _ => current_platform(true).text_system(),
+    }
+}
+
 /// Returns the current platform's text system for benchmark contexts, built once per
 /// thread and shared by every context on it.
 ///
@@ -142,8 +157,8 @@ pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
     TEXT_SYSTEM.with(|text_system| text_system.clone())
 }
 
-/// Returns a new [`HeadlessRenderer`] for the current platform, if available.
-#[cfg(any(feature = "bench-support", feature = "test-support"))]
+/// Returns a new [`gpui::PlatformHeadlessRenderer`] for the current platform, if available.
+#[cfg(feature = "headless-renderer")]
 pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::PlatformHeadlessRenderer>>>
 {
     #[cfg(target_os = "macos")]

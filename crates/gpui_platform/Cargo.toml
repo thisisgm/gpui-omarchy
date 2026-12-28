@@ -23,10 +23,15 @@ xdg-portal = ["gpui_platform_linux/xdg-portal"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
 multithreaded = []
-bench-support = ["gpui/bench-support", "gpui_renderer_wgpu/bench-support", "font-kit"]
+bench-support = ["gpui/bench-support", "gpui_renderer_wgpu/bench-support", "headless-renderer", "text-system"]
 font-kit = ["gpui_platform_linux/font-kit"]
+# `current_headless_renderer`: a renderer that draws into an offscreen texture without a display.
+headless-renderer = ["gpui/headless-renderer", "gpui_renderer_wgpu/headless-renderer"]
 inspector = ["gpui/inspector"]
-test-support = ["gpui/test-support", "gpui_renderer_wgpu/test-support"]
+# The platform's real text system, in headless apps without `wayland` or `x11` and, built
+# without a `Platform`, from `current_text_system`.
+text-system = ["font-kit", "gpui_platform_linux/text-system", "gpui_renderer_wgpu"]
+test-support = ["gpui/test-support", "gpui_platform_linux/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer", "text-system"]
 screen-capture = ["gpui/screen-capture", "gpui_platform_linux/screen-capture"]
 runtime_shaders = []
 wayland = ["gpui_platform_linux/wayland"]
