@@ -2,4 +2,12 @@
 
 ## Unreleased
 
+- X11 drop targets answer drag sources with their real result: `XdndStatus` and `XdndFinished` reject a drag that has no local files, and an accepted drop is reported as a copy after it is delivered.
+- X11 file drops prefer `text/uri-list` and land at the position the source sent.
+- `Window::set_input_region` works on X11 through the SHAPE extension, and `Window::request_attention` works on Wayland through xdg-activation.
+- `Window::window_title` returns the title on X11 and Wayland, and in headless and test windows.
+- X11 windows open at the requested position, honor `window_min_size` in device pixels, stay maximized when minimized, and report themselves hidden when the window manager minimizes them without unmapping.
+- On Wayland, a window that leaves the maximized state takes the compositor's size at once, and keys that the keymap does not repeat no longer repeat.
+- With the `xdg-portal` feature, text in `TextRenderingMode::PlatformDefault` follows the desktop's `font-antialiasing` and `font-rgba-order` settings.
+- The error of a window that finds no usable GPU says why each adapter and each backend was rejected.
 - On X11 servers that enable detectable auto-repeat, GPUI marks repeat key presses as held so apps can distinguish them from fresh presses. The mark survives focus changes and slow input methods. `OMARCHY-PATCHES.md` names the cases in which it can be wrong.

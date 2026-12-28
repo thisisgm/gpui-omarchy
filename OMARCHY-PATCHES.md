@@ -454,3 +454,83 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   `fail_next_credentials_read`, and `fail_next_credentials_delete` each queue
   one failure that leaves the store unchanged. `reset_credentials` clears the
   store and the queued failures.
+
+## Wave 1C Linux X11, Wayland, and GPU diagnostics
+
+### X11 pointer and input method
+
+- [#1007](https://github.com/zed-industries/gpui/pull/1007) by Riccardo Bartoli reads XInput2 pointer positions as 16.16
+  fixed point: one pixel is 65,536 units, not 65,535.
+- [#836](https://github.com/zed-industries/gpui/pull/836) by BlueCannonBall keeps scroll valuators as 64-bit integers, so
+  small wheel movements survive a large cumulative position.
+- [#944](https://github.com/zed-industries/gpui/pull/944) by hiro-torii ignores an empty XIM preedit when the field has no
+  marked text. The fork has no shared `ImeInput` for X11, so
+  `apply_xim_preedit` holds the rule. Compose and dead keys are unchanged.
+
+### X11 drag and drop
+
+- [#533](https://github.com/zed-industries/gpui/pull/533) by Lukas Wirth prefers `text/uri-list` over plain text, for types
+  listed in `XdndEnter` and in `XdndTypeList`.
+- [#947](https://github.com/zed-industries/gpui/pull/947) by zzwong uses the position that the source sent, not the pointer
+  position at the time the message is handled.
+- Fork: `x11/dnd.rs` holds the state of the drag over a window and builds the
+  replies to its source. `XdndStatus` and `XdndFinished` now say whether the
+  drop is taken. A drag is rejected, with no action, when it offers no readable
+  type, when its source cannot convert the data, when the data holds no local
+  file, or when a modal child blocks the window. An accepted drop is always a
+  copy, because dropped files are only read. While the data is still on its way
+  the status accepts, and a second status takes that back if the read finds no
+  file. A drop that arrives before its data waits for it, and `XdndFinished`
+  follows the delivery. Messages and data of an earlier drag are ignored. The
+  data is requested once per drag and read whole.
+- `App::on_native_drop` still decides drops on Wayland only.
+
+### X11 windows
+
+- [#302](https://github.com/zed-industries/gpui/pull/302) by zzwong converts `window_min_size` to device pixels.
+- [#532](https://github.com/zed-industries/gpui/pull/532) by Lukas Wirth keeps a minimized window's maximized state.
+- [#710](https://github.com/zed-industries/gpui/pull/710) by Lukas Wirth opens a window at the requested X position, without
+  the 2-pixel offset.
+- [#714](https://github.com/zed-industries/gpui/pull/714) by itsfuad reports a window as hidden when the window manager sets
+  `_NET_WM_STATE_HIDDEN`. The fork parks its refresh timer on hidden windows,
+  and the tick that follows showing the window repaints what was exposed
+  meanwhile.
+- [#785](https://github.com/zed-industries/gpui/pull/785) by Lukas Wirth implements `Window::set_input_region` through the
+  SHAPE extension.
+
+### Wayland windows and keyboard
+
+- [#508](https://github.com/zed-industries/gpui/pull/508) by Lemmy takes the compositor's size when a window leaves the
+  maximized state. The saved size is used only when the compositor sends none.
+- [#307](https://github.com/zed-industries/gpui/pull/307) by sanford implements `Window::request_attention` through
+  xdg-activation, with no input serial, so the window is marked and not
+  focused.
+- Fork: a pressed key repeats only if the keymap says that it repeats. A key
+  that does not repeat leaves the repeat of another held key alone. A repeat
+  rate of zero starts no timer.
+
+### Both backends
+
+- [#776](https://github.com/zed-industries/gpui/pull/776) by Lukas Wirth returns the title of a window from
+  `Window::window_title` on X11, on Wayland, in headless windows, and in tests.
+- [#575](https://github.com/zed-industries/gpui/pull/575) by V follows the desktop's `font-antialiasing` and
+  `font-rgba-order` settings for text in `TextRenderingMode::PlatformDefault`.
+  It needs the `xdg-portal` feature; without it such text stays subpixel. The
+  fork shares the setting with every text epoch made from the platform's text
+  system, and X11 wakes the parked refresh timer to repaint. An application
+  that sets its own rendering mode sees no change.
+
+### GPU
+
+- [#919](https://github.com/zed-industries/gpui/pull/919) by Oliver Valiente names the reason each GPU adapter was rejected in
+  the error of a window that cannot open. The fork tries Vulkan before GL, so
+  the error also keeps the last failure of each backend. The order of attempts
+  is unchanged.
+- [#703](https://github.com/zed-industries/gpui/pull/703) by Lukas Wirth takes the texture size limit of the new device after
+  a device loss.
+
+### Not ported
+
+- [#914](https://github.com/zed-industries/gpui/pull/914) by zzwong is already covered. The fork records each Wayland drag
+  position while the dropped data is still being read, and
+  `pending_read_retains_latest_motion` tests it.
