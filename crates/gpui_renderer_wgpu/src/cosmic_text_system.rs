@@ -1155,11 +1155,23 @@ impl CosmicTextSystemState {
         };
         let mut layout_lines = std::mem::take(&mut self.layout_lines);
         layout_lines.clear();
+        // Cosmic-text 0.19's no-wrap path skips an initial span whose bidi level
+        // opposes the paragraph direction. Word wrapping without a width limit
+        // keeps the span on the same line with its original glyph indices.
+        let wrap = if line
+            .spans
+            .first()
+            .is_some_and(|span| span.level.is_rtl() != line.rtl)
+        {
+            cosmic_text::Wrap::Word
+        } else {
+            cosmic_text::Wrap::None
+        };
         line.layout_to_buffer(
             &mut self.scratch,
             f32::from(font_size),
             None, // We do our own wrapping
-            cosmic_text::Wrap::None,
+            wrap,
             Ellipsize::None,
             None,
             &mut layout_lines,
@@ -1169,7 +1181,7 @@ impl CosmicTextSystemState {
         let line_rtl = line.rtl;
         self.shape_line = shape_line;
 
-        let Some(layout) = layout_lines.first() else {
+        let Some(layout) = layout_lines.first_mut() else {
             self.layout_lines = layout_lines;
             return LineLayout {
                 font_size,
@@ -1181,6 +1193,10 @@ impl CosmicTextSystemState {
             };
         };
 
+        // GPUI hit-tests from the right of a line's glyphs in visual order.
+        if line_rtl {
+            layout.glyphs.reverse();
+        }
         let has_missing_glyph = layout.glyphs.iter().any(|glyph| glyph.glyph_id == 0);
         // Each character is looked up once, so this re-layout happens at most once per new script.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -3034,6 +3050,132 @@ mod tests {
             assert!(layout.width > Pixels::ZERO, "{text:?}");
         }
 
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
+    #[test]
+    fn rtl_leading_digits_keep_visual_positions_and_byte_indices() -> Result<()> {
+        let platform = CosmicTextSystem::new("DejaVu Sans");
+        let font_id = platform
+            .font_id(&gpui::font("DejaVu Sans"))
+            .context("DejaVu Sans is required; install fonts-dejavu-core")?;
+
+        for word in [
+            "\u{05e9}\u{05dc}\u{05d5}\u{05dd}",
+            "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}",
+        ] {
+            for text in [format!("2024 {word}"), format!("2024 {word} 1987")] {
+                let layout = platform.layout_line(
+                    &text,
+                    gpui::px(20.),
+                    &[FontRun {
+                        len: text.len(),
+                        font_id,
+                    }],
+                );
+                let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
+                assert_eq!(layout.len, text.len(), "{text}");
+                assert!(
+                    glyphs.iter().all(|glyph| {
+                        glyph.id.0 != 0
+                            && glyph.index < text.len()
+                            && text.is_char_boundary(glyph.index)
+                    }),
+                    "{text}"
+                );
+
+                for (index, _) in text.char_indices().filter(|(_, ch)| ch.is_ascii_digit()) {
+                    let glyph = glyphs
+                        .iter()
+                        .find(|glyph| glyph.index == index)
+                        .unwrap_or_else(|| panic!("missing digit at {index} in {text}"));
+                    assert_eq!(layout.x_for_index(index), glyph.position.x, "{text}");
+                    let x = glyph.position.x + gpui::px(0.1);
+                    assert_eq!(layout.index_for_x(x), Some(index), "{text}");
+                }
+                assert!(layout.x_for_index(0) < layout.x_for_index(3), "{text}");
+                assert!(layout.x_for_index(5) < layout.x_for_index(0), "{text}");
+                if let Some(trailing) = text.find("1987") {
+                    assert!(
+                        layout.x_for_index(trailing) < layout.x_for_index(trailing + 3),
+                        "{text}"
+                    );
+                    assert!(
+                        layout.x_for_index(trailing + 3) < layout.x_for_index(5),
+                        "{text}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
+    #[test]
+    fn wrapped_rtl_rows_keep_digit_carets() -> Result<()> {
+        use gpui::{TextRun, TextSystem, WindowTextSystem, point, px};
+
+        let platform = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
+        let font = gpui::font("DejaVu Sans");
+        platform
+            .font_id(&font)
+            .context("DejaVu Sans is required; install fonts-dejavu-core")?;
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+        let font_size = px(20.);
+        let line_height = px(24.);
+        for (first, second) in [
+            (
+                "2024 \u{05e9}\u{05dc}\u{05d5}\u{05dd} ",
+                "1987 \u{05e2}\u{05d5}\u{05dc}\u{05dd}",
+            ),
+            (
+                "2024 \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} ",
+                "1987 \u{0628}\u{0643}\u{0645}",
+            ),
+        ] {
+            let text = format!("{first}{second}");
+            let run_for = |text: &str| TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            };
+            let width_for = |text: &str| {
+                text_system
+                    .layout_line(text, font_size, &[run_for(text)], None)
+                    .width
+            };
+            let width = width_for(first).max(width_for(second)) + px(0.1);
+            let lines = text_system.shape_text(
+                text.clone().into(),
+                font_size,
+                &[run_for(&text)],
+                Some(width),
+                None,
+            )?;
+            let line = &lines[0];
+            let [boundary] = line.wrap_boundaries() else {
+                panic!("expected two rows for {text}");
+            };
+            assert_eq!(
+                line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index,
+                first.len(),
+                "{text}",
+            );
+            for (start, y) in [(0, Pixels::ZERO), (first.len(), line_height)] {
+                // A wrap boundary itself has its caret on the preceding row.
+                for index in start + 1..start + 4 {
+                    let caret = line.position_for_index(index, line_height).unwrap();
+                    assert_eq!(caret.y, y, "{text}");
+                    let hit = point(caret.x + px(0.1), caret.y);
+                    assert_eq!(
+                        line.index_for_position(hit, line_height).ok(),
+                        Some(index),
+                        "{text}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

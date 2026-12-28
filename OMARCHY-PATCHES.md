@@ -660,14 +660,13 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   turned off and expects one fault for each page. The old test touched a heap
   buffer, which a few 2 MiB huge page faults could cover.
 
-### Known limit
+### Right-to-left text
 
-- cosmic-text 0.19 lays out no glyph for a number that starts a right-to-left
-  line, such as a file name that begins with a year and goes on in Hebrew. The
-  new scenes found it. It is older than this change and is not fixed here. The
-  ignored test `a_right_to_left_line_keeps_the_number_it_starts_with` in
-  `crates/gpui_visual_tests/tests/fonts.rs` shows it. A leading right-to-left
-  mark (U+200F) avoids it.
+- cosmic-text 0.19's no-wrap layout skips a leading span whose direction
+  differs from the paragraph. GPUI uses cosmic-text's word-wrap path with
+  no width limit for those paragraphs. This keeps leading digits in Hebrew
+  and Arabic text and preserves their original UTF-8 byte indices. GPUI
+  still controls actual line breaks.
 
 ### Not ported
 

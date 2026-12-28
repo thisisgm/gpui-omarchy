@@ -990,6 +990,9 @@ mod tests {
     fn starting_the_hang_monitor_twice_is_rejected(cx: &mut TestAppContext) {
         use super::{HangMonitorConfig, HangMonitorError};
 
+        // The test harness flushes on quit and the monitor wakes it from its OS thread.
+        cx.executor().allow_parking();
+
         let config = HangMonitorConfig {
             threshold: HANG_THRESHOLD,
             frame_budget: FRAME_BUDGET,
@@ -1003,7 +1006,11 @@ mod tests {
             }));
             // Debug builds also assert, so misuse is caught during development.
             if cfg!(debug_assertions) {
-                assert!(second.is_err());
+                let panic = second.expect_err("starting twice should panic in debug builds");
+                assert_eq!(
+                    panic.downcast_ref::<&str>().copied(),
+                    Some("the hang monitor was started twice"),
+                );
             } else {
                 assert!(matches!(second, Ok(Err(HangMonitorError::AlreadyStarted))));
             }

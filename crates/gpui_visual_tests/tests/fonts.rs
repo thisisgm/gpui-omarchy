@@ -45,7 +45,6 @@ fn bundled_fonts_cover_every_script_sample() -> Result<()> {
 
 /// The number is a left-to-right run at the start of a right-to-left line.
 #[test]
-#[ignore = "cosmic-text 0.19 lays out no glyph for a number that starts a right-to-left line"]
 fn a_right_to_left_line_keeps_the_number_it_starts_with() -> Result<()> {
     let digits = laid_out("42 \u{5e9}\u{5dc}\u{5d5}\u{5dd}")?
         .into_iter()

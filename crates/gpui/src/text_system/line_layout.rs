@@ -298,14 +298,28 @@ impl LineLayout {
 
     /// The x position of the character at the given index
     pub fn x_for_index(&self, index: usize) -> Pixels {
+        let mut next_glyph: Option<&ShapedGlyph> = None;
         for run in &self.runs {
-            for glyph in &run.glyphs {
-                if glyph.index >= index {
+            let glyph = match run.glyphs.order {
+                GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending => run
+                    .glyphs
+                    .get(run.glyphs.partition_point(|glyph| glyph.index < index)),
+                GlyphIndexOrder::Descending | GlyphIndexOrder::Unordered => run
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| glyph.index >= index)
+                    .min_by_key(|glyph| glyph.index),
+            };
+            if let Some(glyph) = glyph {
+                if glyph.index == index {
                     return glyph.position.x;
+                }
+                if next_glyph.is_none_or(|next| glyph.index < next.index) {
+                    next_glyph = Some(glyph);
                 }
             }
         }
-        self.width
+        next_glyph.map_or(self.width, |glyph| glyph.position.x)
     }
 
     /// The corresponding Font at the given index
