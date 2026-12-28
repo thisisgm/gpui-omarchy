@@ -1576,7 +1576,12 @@ impl PresentedPointer {
     }
 
     fn uses_previous(&self, frame: &Frame) -> bool {
-        self.failed && self.frame_id != 0 && self.frame_id != frame.frame_id
+        // A capture on the shown frame takes precedence. A press accepted
+        // only by the drawn frame still needs that frame's release listener.
+        self.failed
+            && self.frame_id != 0
+            && self.frame_id != frame.frame_id
+            && (self.previous.capture.get().is_some() || frame.pointer.capture.get().is_none())
     }
 }
 
@@ -5406,9 +5411,13 @@ impl Window {
         if self.invalidator.painting_frame() {
             self.next_frame.pointer_capture_request = Some(PointerCaptureRequest::Release);
         } else {
+            let frame_id = self.pointer_frame_id();
             self.rendered_frame.pointer.capture.set(None);
             self.presented_pointer.previous.capture.set(None);
             self.presented_pointer.redraw_for_capture = false;
+            if self.pointer_frame_id() != frame_id {
+                self.update_pointer_hit_test();
+            }
             for dispatch in &self.mouse_dispatches {
                 if let Some(retired) = &dispatch.retired {
                     retired.capture.set(None);
@@ -5554,6 +5563,8 @@ impl Window {
         if self.platform_window.prepare_frame() {
             self.refresh();
         }
+        // A retained press with a different hitbox ID needs the owner to recapture.
+        self.refreshing |= self.presented_pointer.redraw_for_capture;
         // Dispatch holds the old frame's mouse callbacks, including deferred ranges.
         self.refreshing |= self
             .mouse_dispatches

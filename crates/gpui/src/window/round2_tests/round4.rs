@@ -169,6 +169,63 @@ fn d4_press_on_retained_frame_then_retry(cx: &mut TestAppContext) {
     assert_released(&state, &[OUTSIDE; 3], "retry after retained press");
 }
 
+fn unpresented_press_then_failed_present(cx: &mut TestAppContext, recapture: Recapture) {
+    let (window, state) = slider_window(cx, recapture, false);
+    redraw(cx, window);
+    notify(cx, window);
+    down(cx, window, INSIDE);
+    assert!(state.dragging.get(), "press reached the unpresented slider");
+    cx.skip_next_present(window.into());
+    present(cx, window);
+    move_pointer(cx, window, OUTSIDE);
+    up(cx, window, OUTSIDE);
+    assert_released(&state, &[OUTSIDE, OUTSIDE], "unpresented press");
+    window
+        .update(cx, |_, window, _| {
+            assert_eq!(window.pointer_frame_id(), window.presented_pointer.frame_id);
+            assert!(window.captured_hitbox().is_none());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn r5_unpresented_press_prepaint(cx: &mut TestAppContext) {
+    unpresented_press_then_failed_present(cx, Recapture::Prepaint);
+}
+
+#[gpui::test]
+fn r5_unpresented_press_paint(cx: &mut TestAppContext) {
+    unpresented_press_then_failed_present(cx, Recapture::Paint);
+}
+
+fn retained_press_then_memo_retry(cx: &mut TestAppContext, recapture: Recapture) {
+    let (window, state) = slider_window(cx, recapture, true);
+    redraw(cx, window);
+    cx.skip_next_present(window.into());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        window.present(cx);
+    })
+    .unwrap();
+    down(cx, window, INSIDE);
+    assert!(state.dragging.get(), "press reached the retained slider");
+    present(cx, window);
+    move_pointer(cx, window, OUTSIDE);
+    up(cx, window, OUTSIDE);
+    assert_released(&state, &[OUTSIDE, OUTSIDE], "cached recovery draw");
+}
+
+#[gpui::test]
+fn r5_retained_memo_prepaint(cx: &mut TestAppContext) {
+    retained_press_then_memo_retry(cx, Recapture::Prepaint);
+}
+
+#[gpui::test]
+fn r5_retained_memo_paint(cx: &mut TestAppContext) {
+    retained_press_then_memo_retry(cx, Recapture::Paint);
+}
+
 #[gpui::test]
 fn d7_release_after_redraw_is_visible_to_held_event(cx: &mut TestAppContext) {
     let released = Rc::new(Cell::new(None));
