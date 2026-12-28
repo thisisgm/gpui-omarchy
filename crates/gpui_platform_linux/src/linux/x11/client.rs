@@ -99,11 +99,13 @@ impl WindowRef {
         self.window.state.borrow().handle
     }
 
-    /// Whether the X server is presenting this window. Compositing window
-    /// managers rarely report `FULLY_OBSCURED`, so under them this is the
-    /// mapped state alone.
+    /// Compositing window managers can minimize a window without unmapping
+    /// it or sending a `VisibilityNotify`.
     fn visibility(&self) -> WindowVisibility {
-        if self.is_mapped && !matches!(self.last_visibility, Visibility::FULLY_OBSCURED) {
+        if self.is_mapped
+            && !self.is_hidden_by_wm()
+            && !matches!(self.last_visibility, Visibility::FULLY_OBSCURED)
+        {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -870,13 +872,7 @@ impl X11Client {
             }
 
             for x_window in windows_to_refresh {
-                let window = self
-                    .0
-                    .borrow()
-                    .windows
-                    .get(&x_window)
-                    .and_then(|window| window.is_mapped.then(|| window.window.clone()));
-                if let Some(window) = window {
+                if let Some(window) = self.get_window(x_window) {
                     window.refresh(RequestFrameOptions {
                         require_presentation: true,
                         force_render: false,
@@ -1181,6 +1177,10 @@ impl X11Client {
                     .property_notify(event)
                     .context("X11: Failed to handle property notify")
                     .log_err();
+                let state = self.0.borrow_mut();
+                if event.atom == state.atoms._NET_WM_STATE {
+                    handle_visibility_changed(state, event.window);
+                }
             }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
@@ -2509,7 +2509,7 @@ pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     Duration::from_micros(micros)
 }
 
-/// Applies a mapped/obscured change to the refresh loop and reports the
+/// Applies a visibility change to the refresh loop and reports the
 /// resulting visibility to the window. Consumes the client borrow because the
 /// visibility callback re-enters GPUI.
 fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xproto::Window) {
