@@ -1,11 +1,13 @@
 use crate::{
-    App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
-    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, PrecisePixels,
+    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
+    WrapBoundary, WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
 use std::{ops::Range, sync::Arc};
+
+use super::line_layout::VisualGlyph;
 
 /// Pre-computed glyph data for efficient painting without per-glyph cache lookups.
 ///
@@ -57,21 +59,15 @@ impl ShapedLine {
             self.text.len(),
             "cannot split a shaped line with an adjusted length"
         );
-        let byte_ordered = self
-            .layout
-            .runs
-            .iter()
-            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
-            .is_sorted();
         ShapedLineCursor {
             line: self,
-            unordered_remainder: (!byte_ordered).then(|| self.clone()),
+            visual_glyphs: self.layout.reordered_glyphs(),
             byte_index: 0,
             run_index: 0,
             glyph_index: 0,
             decoration_index: 0,
             decoration_offset: 0,
-            x_offset: px(0.),
+            x_offset: PrecisePixels::ZERO,
         }
     }
 
@@ -187,10 +183,9 @@ impl ShapedLine {
 
     /// Split this shaped line at a byte index, returning `(prefix, suffix)`.
     ///
-    /// - `prefix` contains glyphs for bytes `[0, byte_index)` with original positions.
-    ///   Its width equals the x-advance up to the split point.
-    /// - `suffix` contains glyphs for bytes `[byte_index, len)` with positions
-    ///   shifted left so the first glyph starts at x=0, and byte indices rebased to 0.
+    /// - `prefix` and `suffix` partition the glyphs by source byte. Each retains
+    ///   its glyphs in paint order, with their visual advances packed together.
+    /// - The suffix's byte indices are rebased to 0.
     /// - Decoration runs are partitioned at the boundary; a run that straddles it is
     ///   split into two with adjusted lengths.
     /// - `font_size`, `ascent`, and `descent` are copied to both halves.
@@ -206,7 +201,7 @@ impl ShapedLine {
         for decoration in &self.decoration_runs {
             let run_end = decoration_offset + decoration.len;
 
-            if run_end <= split_point {
+            if split_point != 0 && run_end <= split_point {
                 left_decorations.push(decoration.clone());
             } else if decoration_offset >= split_point {
                 right_decorations.push(decoration.clone());
@@ -263,19 +258,17 @@ impl ShapedLine {
 /// Incrementally splits a [`ShapedLine`] at increasing UTF-8 byte boundaries.
 ///
 /// Each piece preserves the original glyphs and decorations, rebased as in
-/// [`ShapedLine::split_at`]. Byte-ordered glyphs are advanced in linear time,
-/// copying each glyph and byte at most once; visually reordered glyphs fall
-/// back to the existing split operation.
+/// [`ShapedLine::split_at`]. Glyphs are visited in source byte order and copied
+/// once, with each piece emitted in paint order.
 pub struct ShapedLineCursor<'a> {
     line: &'a ShapedLine,
-    /// Bidirectional shaping can put glyphs out of byte order.
-    unordered_remainder: Option<ShapedLine>,
+    visual_glyphs: Option<Vec<VisualGlyph<'a>>>,
     byte_index: usize,
     run_index: usize,
     glyph_index: usize,
     decoration_index: usize,
     decoration_offset: u32,
-    x_offset: Pixels,
+    x_offset: PrecisePixels,
 }
 
 impl<'a> ShapedLineCursor<'a> {
@@ -298,47 +291,24 @@ impl<'a> ShapedLineCursor<'a> {
         );
         let previous_index = self.byte_index;
         let previous_x = self.x_offset;
-        if let Some(remainder) = &mut self.unordered_remainder {
-            let (piece, rest) = remainder.split_at(byte_index - previous_index);
-            *remainder = rest;
-            self.byte_index = byte_index;
-            self.x_offset = self.line.layout.x_for_index(byte_index);
-            return piece;
-        }
-        let mut runs = Vec::new();
-        let mut next_x = self.line.layout.width;
-        while let Some(run) = self.line.layout.runs.get(self.run_index) {
+        let (runs, width, next_x) = if let Some(glyphs) = &mut self.visual_glyphs {
             let start = self.glyph_index;
-            while let Some(glyph) = run.glyphs.get(self.glyph_index) {
-                if glyph.index >= byte_index {
-                    break;
-                }
-                self.glyph_index += 1;
-            }
-            let end = self.glyph_index;
-            if start < end {
-                runs.push(crate::ShapedRun {
-                    font_id: run.font_id,
-                    glyphs: run.glyphs[start..end]
-                        .iter()
-                        .map(|glyph| crate::ShapedGlyph {
-                            id: glyph.id,
-                            position: point(glyph.position.x - previous_x, glyph.position.y),
-                            index: glyph.index - previous_index,
-                            is_emoji: glyph.is_emoji,
-                        })
-                        .collect(),
-                });
-            }
-            if let Some(glyph) = run.glyphs.get(self.glyph_index) {
-                next_x = glyph.position.x;
-                break;
-            }
-            self.run_index += 1;
-            self.glyph_index = 0;
-        }
+            self.glyph_index += glyphs[start..]
+                .iter()
+                .take_while(|cell| cell.glyph.index < byte_index)
+                .count();
+            let (runs, width) = self
+                .line
+                .layout
+                .pack_visual_glyphs(&mut glyphs[start..self.glyph_index], previous_index);
+            (runs, width.into(), previous_x + width)
+        } else {
+            let (runs, next_x) = self.take_ordered_runs(byte_index);
+            (runs, next_x - Pixels::from(previous_x), next_x.into())
+        };
         let mut decorations = SmallVec::new();
         while let Some(decoration) = self.line.decoration_runs.get(self.decoration_index)
+            && byte_index != 0
             && (self.decoration_offset < byte_index as u32
                 || (decoration.len == 0 && self.decoration_offset == byte_index as u32))
         {
@@ -366,7 +336,7 @@ impl<'a> ShapedLineCursor<'a> {
         ShapedLine {
             layout: Arc::new(LineLayout {
                 font_size: self.line.layout.font_size,
-                width: next_x - previous_x,
+                width,
                 ascent: self.line.layout.ascent,
                 descent: self.line.layout.descent,
                 runs,
@@ -377,9 +347,51 @@ impl<'a> ShapedLineCursor<'a> {
         }
     }
 
-    /// Returns the original line's x position at the current boundary.
+    fn take_ordered_runs(&mut self, byte_index: usize) -> (Vec<crate::ShapedRun>, Pixels) {
+        let mut runs = Vec::new();
+        let previous_x = self.x_offset();
+        let mut next_x = self.line.layout.width;
+        while let Some(run) = self.line.layout.runs.get(self.run_index) {
+            let start = self.glyph_index;
+            while let Some(glyph) = run.glyphs.get(self.glyph_index) {
+                if glyph.index >= byte_index {
+                    break;
+                }
+                self.glyph_index += 1;
+            }
+            let end = self.glyph_index;
+            if start < end {
+                runs.push(crate::ShapedRun {
+                    font_id: run.font_id,
+                    glyphs: run.glyphs[start..end]
+                        .iter()
+                        .map(|glyph| crate::ShapedGlyph {
+                            id: glyph.id,
+                            position: point(glyph.position.x - previous_x, glyph.position.y),
+                            index: glyph.index - self.byte_index,
+                            is_emoji: glyph.is_emoji,
+                        })
+                        .collect(),
+                });
+            }
+            if let Some(glyph) = run.glyphs.get(self.glyph_index) {
+                next_x = glyph.position.x;
+                break;
+            }
+            self.run_index += 1;
+            self.glyph_index = 0;
+        }
+        let next_x = if byte_index == 0 {
+            Pixels::ZERO
+        } else {
+            next_x.clamp(previous_x, self.line.layout.width)
+        };
+        (runs, next_x)
+    }
+
+    /// Returns the cumulative advance of the pieces taken so far.
     pub fn x_offset(&self) -> Pixels {
-        self.x_offset
+        self.x_offset.into()
     }
 }
 
@@ -2187,6 +2199,15 @@ mod tests {
 
         for split in 0..=6 {
             let (left, right) = line.split_at(split);
+            assert_eq!(left.width(), px(10.) * split, "prefix at split={split}");
+            assert_eq!(right.width(), px(10.) * (6 - split));
+            for piece in [&left, &right] {
+                for (visual_index, glyph) in
+                    piece.runs.iter().flat_map(|run| &run.glyphs).enumerate()
+                {
+                    assert_eq!(glyph.position.x, px(10.) * visual_index, "split={split}");
+                }
+            }
 
             let left_indices: Vec<usize> = left
                 .runs
@@ -2215,17 +2236,34 @@ mod tests {
             );
             assert_eq!(left.width() + right.width(), line.width());
         }
+
+        let mut cursor = line.cursor();
+        for boundary in 1..=line.len() {
+            let piece = cursor.take_until(boundary);
+            assert_eq!(piece.width(), px(10.));
+            assert_eq!(piece.runs[0].glyphs[0].position.x, Pixels::ZERO);
+            assert_eq!(cursor.x_offset(), px(10.) * boundary);
+        }
     }
 
     #[test]
     fn test_cursor_preserves_existing_visual_order_splitting() {
         let line = make_shaped_line("abc", &[(0, 0.0), (2, 10.0), (1, 20.0)], 30.0, &[]);
         let mut cursor = line.cursor();
+        for boundary in [0, 1, 2, 3] {
+            assert!(
+                cursor.take_until(boundary).width() >= Pixels::ZERO,
+                "negative width at byte {boundary}"
+            );
+        }
+
+        let mut cursor = line.cursor();
         let mut remainder = line.clone();
         let mut previous_boundary = 0;
-        for boundary in [0, 1, 2, 3] {
+        for (boundary, width) in [(0, 0.), (1, 10.), (1, 0.), (2, 10.), (3, 10.), (3, 0.)] {
             let (expected, rest) = remainder.split_at(boundary - previous_boundary);
             let actual = cursor.take_until(boundary);
+            assert_eq!(actual.width(), px(width), "piece ending at byte {boundary}");
             assert_eq!(actual.text, expected.text);
             assert_eq!(actual.width(), expected.width());
             assert_eq!(actual.runs.len(), expected.runs.len());
@@ -2238,7 +2276,7 @@ mod tests {
                     assert_eq!(actual.position, expected.position);
                 }
             }
-            assert_eq!(cursor.x_offset(), line.x_for_index(boundary));
+            assert_eq!(cursor.x_offset(), px(10.) * boundary);
             remainder = rest;
             previous_boundary = boundary;
         }
@@ -2278,7 +2316,7 @@ mod tests {
 
     #[test]
     fn test_cursor_matches_successive_splits_at_ordered_boundaries() {
-        let decorations: Vec<_> = [2, 0, 3, 1]
+        let decorations: Vec<_> = [0, 2, 0, 3, 1]
             .into_iter()
             .map(|len| DecorationRun {
                 len,

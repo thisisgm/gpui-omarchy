@@ -1,4 +1,7 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, PrecisePixels, SharedString, Size, point,
+    px,
+};
 use gpui_util::collections::FxHashMap;
 
 use smallvec::SmallVec;
@@ -193,6 +196,28 @@ impl ShapedGlyphs {
             },
         )
     }
+
+    fn glyph_at_or_after(&self, index: usize) -> Option<&ShapedGlyph> {
+        let first = self.first()?;
+        match self.order {
+            GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending => {
+                if first.index >= index {
+                    Some(first)
+                } else {
+                    self.get(self.partition_point(|glyph| glyph.index < index))
+                }
+            }
+            GlyphIndexOrder::Descending => {
+                let end = self.partition_point(|glyph| glyph.index >= index);
+                let next_index = self.get(end.checked_sub(1)?)?.index;
+                self.get(self[..end].partition_point(|glyph| glyph.index > next_index))
+            }
+            GlyphIndexOrder::Unordered => self
+                .iter()
+                .filter(|glyph| glyph.index >= index)
+                .min_by_key(|glyph| glyph.index),
+        }
+    }
 }
 
 impl std::ops::Deref for ShapedGlyphs {
@@ -248,6 +273,14 @@ pub struct ShapedGlyph {
     pub is_emoji: bool,
 }
 
+pub(super) struct VisualGlyph<'a> {
+    pub(super) glyph: &'a ShapedGlyph,
+    run_index: usize,
+    paint_index: usize,
+    start_x: Pixels,
+    end_x: Pixels,
+}
+
 impl LineLayout {
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
@@ -298,51 +331,166 @@ impl LineLayout {
 
     /// The x position of the character at the given index
     pub fn x_for_index(&self, index: usize) -> Pixels {
-        let mut next_glyph: Option<&ShapedGlyph> = None;
-        for run in &self.runs {
-            let glyph = match run.glyphs.order {
-                GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending => run
-                    .glyphs
-                    .get(run.glyphs.partition_point(|glyph| glyph.index < index)),
-                GlyphIndexOrder::Descending | GlyphIndexOrder::Unordered => run
-                    .glyphs
-                    .iter()
-                    .filter(|glyph| glyph.index >= index)
-                    .min_by_key(|glyph| glyph.index),
-            };
-            if let Some(glyph) = glyph {
-                if glyph.index == index {
-                    return glyph.position.x;
-                }
-                if next_glyph.is_none_or(|next| glyph.index < next.index) {
-                    next_glyph = Some(glyph);
-                }
-            }
-        }
-        next_glyph.map_or(self.width, |glyph| glyph.position.x)
+        self.glyph_at_or_after(index)
+            .map_or(self.width, |(glyph, _)| glyph.position.x)
     }
 
     /// The corresponding Font at the given index
     pub fn font_id_for_index(&self, index: usize) -> Option<FontId> {
+        self.glyph_at_or_after(index).map(|(_, font_id)| font_id)
+    }
+
+    fn glyph_at_or_after(&self, index: usize) -> Option<(&ShapedGlyph, FontId)> {
+        let mut next_glyph: Option<(&ShapedGlyph, FontId)> = None;
         for run in &self.runs {
-            for glyph in &run.glyphs {
-                if glyph.index >= index {
-                    return Some(run.font_id);
+            if let Some(glyph) = run.glyphs.glyph_at_or_after(index) {
+                if glyph.index == index {
+                    return Some((glyph, run.font_id));
+                }
+                if next_glyph.is_none_or(|(next, _)| glyph.index < next.index) {
+                    next_glyph = Some((glyph, run.font_id));
                 }
             }
         }
-        None
+        next_glyph
+    }
+
+    /// Index reordered glyphs once so successive splits only visit the glyphs they take.
+    pub(super) fn reordered_glyphs(&self) -> Option<Vec<VisualGlyph<'_>>> {
+        let mut previous_index = 0;
+        if self.runs.iter().all(|run| {
+            let Some(first) = run.glyphs.first() else {
+                return true;
+            };
+            let ordered = matches!(
+                run.glyphs.order,
+                GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending
+            ) && first.index >= previous_index;
+            previous_index = run.glyphs.last().unwrap().index;
+            ordered
+        }) {
+            return None;
+        }
+
+        let glyphs = self
+            .runs
+            .iter()
+            .enumerate()
+            .flat_map(|(run_index, run)| run.glyphs.iter().map(move |glyph| (run_index, glyph)))
+            .enumerate();
+        let mut glyphs = glyphs.peekable();
+        let mut start_x = Pixels::ZERO;
+        let mut visual = Vec::new();
+        while let Some((paint_index, (run_index, glyph))) = glyphs.next() {
+            let end_x = glyphs
+                .peek()
+                .map_or(self.width, |(_, (_, next))| next.position.x)
+                .clamp(start_x, self.width);
+            visual.push(VisualGlyph {
+                glyph,
+                run_index,
+                paint_index,
+                start_x,
+                end_x,
+            });
+            start_x = end_x;
+        }
+        if visual
+            .iter()
+            .rev()
+            .is_sorted_by_key(|cell| cell.glyph.index)
+        {
+            visual.reverse();
+        } else {
+            visual.sort_unstable_by_key(|cell| cell.glyph.index);
+        }
+        Some(visual)
+    }
+
+    /// Pack the selected visual advances into one fragment, retaining paint order.
+    pub(super) fn pack_visual_glyphs(
+        &self,
+        glyphs: &mut [VisualGlyph<'_>],
+        start_byte: usize,
+    ) -> (Vec<ShapedRun>, PrecisePixels) {
+        if glyphs
+            .iter()
+            .rev()
+            .is_sorted_by_key(|cell| cell.paint_index)
+        {
+            glyphs.reverse();
+        } else {
+            glyphs.sort_unstable_by_key(|cell| cell.paint_index);
+        }
+        let mut runs: Vec<ShapedRun> = Vec::new();
+        let mut last_run_index = None;
+        let mut width = PrecisePixels::ZERO;
+        for cell in glyphs {
+            if last_run_index != Some(cell.run_index) {
+                runs.push(ShapedRun {
+                    font_id: self.runs[cell.run_index].font_id,
+                    glyphs: ShapedGlyphs::default(),
+                });
+                last_run_index = Some(cell.run_index);
+            }
+            let mut glyph = cell.glyph.clone();
+            glyph.index -= start_byte;
+            let start_x = PrecisePixels::from(cell.start_x);
+            let glyph_offset = PrecisePixels::from(glyph.position.x) - start_x;
+            glyph.position.x = (width + glyph_offset).into();
+            runs.last_mut().unwrap().glyphs.push(glyph);
+            width += PrecisePixels::from(cell.end_x) - start_x;
+        }
+        (runs, width)
     }
 
     /// Split this layout at a byte index, returning `(prefix, suffix)`.
     ///
-    /// - `prefix` contains glyphs for bytes `[0, byte_index)` with original positions.
-    ///   Its width equals the x-advance up to the split point.
-    /// - `suffix` contains glyphs for bytes `[byte_index, len)` with positions
-    ///   shifted left so the first glyph starts at x=0, and byte indices rebased to 0.
+    /// - `prefix` and `suffix` partition the glyphs by source byte. Each retains
+    ///   its glyphs in paint order, with their visual advances packed together.
+    /// - The suffix's byte indices are rebased to 0.
     /// - `font_size`, `ascent`, and `descent` are copied to both halves.
     pub fn split_at(&self, byte_index: usize) -> (LineLayout, LineLayout) {
-        let x_offset = self.x_for_index(byte_index);
+        let (left_runs, left_width, right_runs) = if byte_index == 0 {
+            (Vec::new(), Pixels::ZERO, self.runs.clone())
+        } else if let Some(mut glyphs) = self.reordered_glyphs() {
+            let boundary = glyphs.partition_point(|cell| cell.glyph.index < byte_index);
+            let (left, right) = glyphs.split_at_mut(boundary);
+            let (left, left_width) = self.pack_visual_glyphs(left, 0);
+            let (right, _) = self.pack_visual_glyphs(right, byte_index);
+            (left, left_width.into(), right)
+        } else {
+            self.split_ordered_runs(byte_index)
+        };
+
+        let left = LineLayout {
+            font_size: self.font_size,
+            width: left_width,
+            ascent: self.ascent,
+            descent: self.descent,
+            runs: left_runs,
+            len: byte_index,
+        };
+
+        let right = LineLayout {
+            font_size: self.font_size,
+            width: self.width - left_width,
+            ascent: self.ascent,
+            descent: self.descent,
+            runs: right_runs,
+            len: self.len - byte_index,
+        };
+
+        (left, right)
+    }
+
+    fn split_ordered_runs(&self, byte_index: usize) -> (Vec<ShapedRun>, Pixels, Vec<ShapedRun>) {
+        let x_offset = self
+            .runs
+            .iter()
+            .find_map(|run| run.glyphs.glyph_at_or_after(byte_index))
+            .map_or(self.width, |glyph| glyph.position.x)
+            .clamp(Pixels::ZERO, self.width);
 
         // Partition glyph runs. A single run may contribute glyphs to both halves.
         let mut left_runs = Vec::new();
@@ -366,25 +514,7 @@ impl LineLayout {
             }
         }
 
-        let left = LineLayout {
-            font_size: self.font_size,
-            width: x_offset,
-            ascent: self.ascent,
-            descent: self.descent,
-            runs: left_runs,
-            len: byte_index,
-        };
-
-        let right = LineLayout {
-            font_size: self.font_size,
-            width: self.width - x_offset,
-            ascent: self.ascent,
-            descent: self.descent,
-            runs: right_runs,
-            len: self.len - byte_index,
-        };
-
-        (left, right)
+        (left_runs, x_offset, right_runs)
     }
 
     fn compute_wrap_boundaries(
@@ -713,8 +843,7 @@ impl WrappedLineLayout {
             let Some(line_start_boundary) = self.wrap_boundaries.get(wrapped_line_ix - 1) else {
                 return Err(0);
             };
-            let run = &self.unwrapped_layout.runs[line_start_boundary.run_ix];
-            let glyph = &run.glyphs[line_start_boundary.glyph_ix];
+            let glyph = self.glyph_at_boundary(line_start_boundary);
             wrapped_line_start_index = glyph.index;
             wrapped_line_start_x = glyph.position.x;
         } else {
@@ -725,10 +854,7 @@ impl WrappedLineLayout {
         let wrapped_line_end_index;
         let wrapped_line_end_x;
         if wrapped_line_ix < self.wrap_boundaries.len() {
-            let next_wrap_boundary_ix = wrapped_line_ix;
-            let next_wrap_boundary = self.wrap_boundaries[next_wrap_boundary_ix];
-            let run = &self.unwrapped_layout.runs[next_wrap_boundary.run_ix];
-            let glyph = &run.glyphs[next_wrap_boundary.glyph_ix];
+            let glyph = self.glyph_at_boundary(&self.wrap_boundaries[wrapped_line_ix]);
             wrapped_line_end_index = glyph.index;
             wrapped_line_end_x = glyph.position.x;
         } else {
@@ -773,32 +899,26 @@ impl WrappedLineLayout {
             return Some(point(row.x_for_index(local), line_height * row_ix));
         }
 
-        let mut line_start_ix = 0;
-        let line_end_indices = self
+        let mut line_start_x = Pixels::ZERO;
+        let line_ends = self
             .wrap_boundaries
             .iter()
-            .map(|wrap_boundary| {
-                let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
-                let glyph = &run.glyphs[wrap_boundary.glyph_ix];
-                glyph.index
-            })
-            .chain([self.len()])
-            .enumerate();
-        for (ix, line_end_ix) in line_end_indices {
-            let line_y = ix as f32 * line_height;
-            if index < line_start_ix {
-                break;
-            } else if index > line_end_ix {
-                line_start_ix = line_end_ix;
-                continue;
-            } else {
-                let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
+            .map(|boundary| self.glyph_at_boundary(boundary))
+            .map(|glyph| (glyph.index, glyph.position.x))
+            .chain([(self.len(), self.unwrapped_layout.width)]);
+        for (ix, (line_end_ix, line_end_x)) in line_ends.enumerate() {
+            if index <= line_end_ix {
                 let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
-                return Some(point(x, line_y));
+                return Some(point(x, line_height * ix));
             }
+            line_start_x = line_end_x;
         }
 
         None
+    }
+
+    fn glyph_at_boundary(&self, boundary: &WrapBoundary) -> &ShapedGlyph {
+        &self.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
     }
 }
 

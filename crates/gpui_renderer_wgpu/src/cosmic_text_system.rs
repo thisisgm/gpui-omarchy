@@ -3113,6 +3113,160 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "font-kit"))]
     #[test]
+    fn rtl_shape_text_digit_carets_use_the_row_origin() -> Result<()> {
+        use gpui::{TextRun, TextSystem, WindowTextSystem, point, px};
+
+        let platform = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
+        let font = gpui::font("DejaVu Sans");
+        platform
+            .font_id(&font)
+            .context("DejaVu Sans is required; install fonts-dejavu-core")?;
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+        let font_size = px(20.);
+        let line_height = px(24.);
+        for word in [
+            "\u{05e9}\u{05dc}\u{05d5}\u{05dd}",
+            "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}",
+        ] {
+            let text = format!("2024 {word} 1987");
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            };
+            let runs = std::slice::from_ref(&run);
+            let width = text_system
+                .layout_line(text.as_str(), font_size, runs, None)
+                .width;
+            let trailing = text.find("1987").unwrap();
+            for wrap_width in [None, Some(width + px(1.)), Some(width - px(1.))] {
+                let lines = text_system.shape_text(
+                    text.clone().into(),
+                    font_size,
+                    runs,
+                    wrap_width,
+                    None,
+                )?;
+                let line = &lines[0];
+                let wrapped = wrap_width.is_some_and(|wrap_width| wrap_width < width);
+                assert_eq!(line.wrap_boundaries().len(), usize::from(wrapped));
+                if let [boundary] = line.wrap_boundaries() {
+                    assert_eq!(
+                        line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index,
+                        trailing
+                    );
+                }
+                let leading = line.position_for_index(0, line_height).unwrap();
+                let word_start = line.position_for_index(5, line_height).unwrap();
+                assert!(
+                    leading.x > word_start.x && leading.x > Pixels::ZERO,
+                    "{text}"
+                );
+
+                for index in [0, 5, trailing + usize::from(wrapped)] {
+                    let caret = line.position_for_index(index, line_height).unwrap();
+                    assert!(caret.x >= Pixels::ZERO && caret.x <= line.width(), "{text}");
+                    let row_y = if wrapped && index > trailing {
+                        line_height
+                    } else {
+                        Pixels::ZERO
+                    };
+                    assert_eq!(caret.y, row_y, "{text}");
+                    // Wrapped RTL carets sit on the right edge of their glyph.
+                    let dx = if wrapped && index == 5 {
+                        assert_eq!(
+                            line.closest_index_for_position(
+                                point(caret.x + px(0.1), caret.y),
+                                line_height
+                            ),
+                            std::result::Result::Ok(index)
+                        );
+                        px(-0.1)
+                    } else {
+                        px(0.1)
+                    };
+                    assert_eq!(
+                        line.index_for_position(point(caret.x + dx, caret.y), line_height),
+                        std::result::Result::Ok(index),
+                        "{text}, width {wrap_width:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
+    #[test]
+    fn rtl_font_lookup_follows_logical_indices() -> Result<()> {
+        let platform = CosmicTextSystem::new("DejaVu Sans");
+        let first = platform.font_id(&gpui::font("DejaVu Sans"))?;
+        let second = platform.font_id(&gpui::Font {
+            weight: gpui::FontWeight::BOLD,
+            ..gpui::font("DejaVu Sans")
+        })?;
+        assert_ne!(first, second);
+        let shape = |text: &str, font_id| {
+            platform.layout_line(
+                text,
+                gpui::px(20.),
+                &[FontRun {
+                    len: text.len(),
+                    font_id,
+                }],
+            )
+        };
+        // Shape the two faces independently, then place the letters in RTL paint order.
+        let mut layout = shape("\u{05d1}", second);
+        let mut right = shape("\u{05d0}", first);
+        layout.runs[0].glyphs.translate(right.len, Pixels::ZERO);
+        right.runs[0].glyphs.translate(0, layout.width);
+        layout.runs.append(&mut right.runs);
+        layout.width += right.width;
+        layout.len += right.len;
+        let glyphs: Vec<_> = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| (glyph.index, run.font_id)))
+            .collect();
+        assert_eq!(glyphs, [(2, second), (0, first)], "{layout:?}");
+        for (index, font_id) in [(0, first), (1, second), (2, second)] {
+            assert_eq!(
+                layout.font_id_for_index(index),
+                Some(font_id),
+                "byte {index}"
+            );
+            let run = layout
+                .runs
+                .iter()
+                .find(|run| run.font_id == font_id)
+                .unwrap();
+            assert_eq!(layout.x_for_index(index), run.glyphs[0].position.x);
+        }
+        assert_eq!(layout.font_id_for_index(4), None);
+
+        let layout = platform.layout_line(
+            "\u{05d0} \u{05d1}",
+            gpui::px(20.),
+            &[
+                FontRun {
+                    len: 3,
+                    font_id: first,
+                },
+                FontRun {
+                    len: 2,
+                    font_id: second,
+                },
+            ],
+        );
+        assert!(layout.x_for_index(0) > layout.x_for_index(3));
+        assert_eq!(layout.font_id_for_index(0), Some(first));
+        assert_eq!(layout.font_id_for_index(3), Some(second));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
+    #[test]
     fn wrapped_rtl_rows_keep_digit_carets() -> Result<()> {
         use gpui::{TextRun, TextSystem, WindowTextSystem, point, px};
 
