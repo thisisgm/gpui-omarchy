@@ -190,6 +190,10 @@ impl Element for Text {
         node.set_value(self.text.to_string());
     }
 
+    fn is_translation_safe(&self) -> bool {
+        true
+    }
+
     fn request_layout(
         &mut self,
         id: Option<&GlobalElementId>,
@@ -253,6 +257,10 @@ impl Element for &'static str {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    fn is_translation_safe(&self) -> bool {
+        true
     }
 
     fn request_layout(
@@ -319,6 +327,10 @@ impl Element for SharedString {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    fn is_translation_safe(&self) -> bool {
+        true
     }
 
     fn request_layout(

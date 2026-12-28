@@ -378,14 +378,8 @@ impl gpui::Render for ShiftedPaint {
         _: &mut gpui::Window,
         _: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
-        use gpui::{
-            Bounds, Corners, ParentElement as _, PathBuilder, RenderImage, Styled as _,
-            UnderlineStyle, canvas, div, hsla, rgb, size,
-        };
+        use gpui::{ParentElement as _, Styled as _, div, hsla, rgb};
 
-        let image = std::sync::Arc::new(
-            RenderImage::from_bgra(4, 4, [220, 115, 20, 255].repeat(16)).unwrap(),
-        );
         div()
             .relative()
             .size_full()
@@ -399,44 +393,99 @@ impl gpui::Render for ShiftedPaint {
             .shadow_md()
             .backdrop_blur(px(4.))
             .child(div().pl(px(4.)).pt(px(1.)).child("Shifted text"))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| {
-                        window.paint_underline(
-                            bounds.origin + point(px(6.), px(18.)),
-                            px(45.),
-                            &UnderlineStyle {
-                                thickness: px(1.),
-                                color: Some(rgb(0xcedbfa).into()),
-                                wavy: false,
-                            },
-                        );
-                        let mut path = PathBuilder::fill();
-                        path.move_to(bounds.origin + point(px(8.), px(53.)));
-                        path.line_to(bounds.origin + point(px(38.), px(41.)));
-                        path.line_to(bounds.origin + point(px(52.), px(59.)));
-                        path.close();
-                        window.paint_path(path.build().unwrap(), rgb(0x8dea44));
-                        let image_bounds = Bounds::new(
-                            bounds.origin + point(px(35.), px(23.)),
-                            size(px(20.), px(17.)),
-                        );
-                        window
-                            .paint_image(
-                                image_bounds,
-                                image_bounds,
-                                Corners::default(),
-                                image,
-                                0,
-                                false,
-                            )
-                            .unwrap();
-                    },
-                )
-                .absolute()
-                .size_full(),
+            .child(ShiftedPrimitives)
+    }
+}
+
+struct ShiftedPrimitives;
+
+impl gpui::Element for ShiftedPrimitives {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn is_translation_safe(&self) -> bool {
+        true
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        let full = gpui::relative(1.);
+        let style = gpui::Style {
+            position: gpui::Position::Absolute,
+            size: gpui::size(full.into(), full.into()),
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut gpui::Window,
+        _: &mut gpui::App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut gpui::Window,
+        _: &mut gpui::App,
+    ) {
+        use gpui::{Bounds, Corners, PathBuilder, RenderImage, UnderlineStyle, rgb, size};
+
+        let image = std::sync::Arc::new(
+            RenderImage::from_bgra(4, 4, [220, 115, 20, 255].repeat(16)).unwrap(),
+        );
+        window.paint_underline(
+            bounds.origin + point(px(6.), px(18.)),
+            px(45.),
+            &UnderlineStyle {
+                thickness: px(1.),
+                color: Some(rgb(0xcedbfa).into()),
+                wavy: false,
+            },
+        );
+        let mut path = PathBuilder::fill();
+        path.move_to(bounds.origin + point(px(8.), px(53.)));
+        path.line_to(bounds.origin + point(px(38.), px(41.)));
+        path.line_to(bounds.origin + point(px(52.), px(59.)));
+        path.close();
+        window.paint_path(path.build().unwrap(), rgb(0x8dea44));
+        let image_bounds = Bounds::new(
+            bounds.origin + point(px(35.), px(23.)),
+            size(px(20.), px(17.)),
+        );
+        window
+            .paint_image(
+                image_bounds,
+                image_bounds,
+                Corners::default(),
+                image,
+                0,
+                false,
             )
+            .unwrap();
     }
 }
 

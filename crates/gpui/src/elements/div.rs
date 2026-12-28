@@ -2104,6 +2104,12 @@ impl Element for Div {
         (layout_id, DivFrameState { child_layout_ids })
     }
 
+    fn is_translation_safe(&self) -> bool {
+        self.prepaint_listener.is_none()
+            && self.image_cache.is_none()
+            && self.interactivity.is_translation_safe()
+    }
+
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
     fn prepaint(
         &mut self,
@@ -2120,9 +2126,6 @@ impl Element for Div {
             .map(|provider| provider.provide(window, cx));
 
         let has_prepaint_listener = self.prepaint_listener.is_some();
-        if has_prepaint_listener || self.interactivity.scroll_anchor.is_some() {
-            window.record_absolute_prepaint();
-        }
         let mut children_bounds = Vec::with_capacity(if has_prepaint_listener {
             request_layout.child_layout_ids.len()
         } else {
@@ -2465,6 +2468,12 @@ impl Interactivity {
         )
     }
 
+    pub(crate) fn is_translation_safe(&self) -> bool {
+        self.tracked_scroll_handle.is_none()
+            && self.scroll_anchor.is_none()
+            && self.tooltip_builder.is_none()
+    }
+
     /// Commit the bounds of this element according to this interactivity state's configured styles.
     pub fn prepaint<R>(
         &mut self,
@@ -2476,10 +2485,6 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
     ) -> R {
-        if self.tracked_scroll_handle.is_some() {
-            window.record_absolute_prepaint();
-        }
-
         #[cfg(any(feature = "inspector", debug_assertions))]
         window.with_inspector_state(
             _inspector_id,
@@ -2597,6 +2602,7 @@ impl Interactivity {
             || self.tracked_focus_handle.is_some()
             || self.hover_style.is_some()
             || self.group_hover_style.is_some()
+            || self.group_active_style.is_some()
             || self.hover_listener.is_some()
             || !self.mouse_listeners.is_empty()
             || !self.click_listeners.is_empty()
@@ -2717,7 +2723,7 @@ impl Interactivity {
                         .record_debug_bounds(debug_selector.clone(), bounds);
                 }
 
-                self.paint_hover_group_handler(window, cx);
+                self.paint_hover_handlers(hitbox, element_state.as_ref(), window, cx);
 
                 if style.visibility == Visibility::Hidden {
                     return ((), element_state);
@@ -2763,7 +2769,7 @@ impl Interactivity {
                                             }
 
                                             if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(group, hitbox.id, cx);
+                                                window.push_group_hitbox(group, hitbox.id, cx);
                                             }
 
                                             if let Some(area) = self.window_control {
@@ -2975,49 +2981,6 @@ impl Interactivity {
 
         for listener in self.mouse_listeners.drain(..) {
             window.on_element_mouse_event(hitbox, listener);
-        }
-
-        if self.hover_style.is_some()
-            && let Some(hover_state) = element_state
-                .as_ref()
-                .and_then(|state| state.hover_state.clone())
-        {
-            let hitbox_id = hitbox.id;
-            let notify = window.view_state_notifier();
-
-            window.on_replayable_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture {
-                    return;
-                }
-                let hovered = hitbox_id.is_hovered(window);
-                if hovered != hover_state.borrow().element {
-                    hover_state.borrow_mut().element = hovered;
-                    notify(cx);
-                }
-            });
-        }
-
-        if let Some(group_hover) = self.group_hover_style.as_ref() {
-            if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
-                let hover_state = element_state
-                    .as_ref()
-                    .and_then(|element| element.hover_state.as_ref())
-                    .cloned();
-                let notify = window.view_state_notifier();
-
-                window.on_replayable_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                    let group_hovered = group_hitbox_id.is_hovered(window);
-                    let was_group_hovered = hover_state
-                        .as_ref()
-                        .is_some_and(|state| state.borrow().group);
-                    if phase == DispatchPhase::Capture && group_hovered != was_group_hovered {
-                        if let Some(hover_state) = &hover_state {
-                            hover_state.borrow_mut().group = group_hovered;
-                            notify(cx);
-                        }
-                    }
-                });
-            }
         }
 
         let (mut drag_listener, drop_listeners, can_drop_predicate) = self
@@ -3377,44 +3340,16 @@ impl Interactivity {
                 );
             }
 
-            // We unconditionally bind both the mouse up and mouse down active state handlers
-            // Because we might not get a chance to render a frame before the mouse up event arrives.
+            // Track both edges so a release before the next frame still clears the state.
             let active_state = element_state
                 .clicked_state
                 .get_or_insert_with(Default::default)
                 .clone();
-
-            {
-                let active_state = active_state.clone();
-                window.on_replayable_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
-                        *active_state.borrow_mut() = ElementClickedState::default();
-                        window.refresh();
-                    }
-                });
-            }
-
-            {
-                let active_group_hitbox = self
-                    .group_active_style
-                    .as_ref()
-                    .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
-                let hitbox = hitbox.clone();
-                window.on_replayable_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Bubble && !window.default_prevented() {
-                        let group_hovered = active_group_hitbox
-                            .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
-                        let element_hovered = hitbox.is_hovered(window);
-                        if group_hovered || element_hovered {
-                            *active_state.borrow_mut() = ElementClickedState {
-                                group: group_hovered,
-                                element: element_hovered,
-                            };
-                            window.refresh();
-                        }
-                    }
-                });
-            }
+            let active_group = self
+                .group_active_style
+                .as_ref()
+                .map(|style| style.group.clone());
+            window.on_active_mouse(hitbox.id, active_group, active_state, cx);
         }
     }
 
@@ -3449,19 +3384,46 @@ impl Interactivity {
         }
     }
 
-    fn paint_hover_group_handler(&self, window: &mut Window, cx: &mut App) {
-        let group_hitbox = self
-            .group_hover_style
-            .as_ref()
-            .and_then(|group_hover| GroupHitboxes::get(&group_hover.group, cx));
+    fn own_group_hitbox(&self, name: &SharedString, hitbox: Option<&Hitbox>) -> Option<HitboxId> {
+        hitbox
+            .filter(|_| self.group.as_ref() == Some(name))
+            .map(|hitbox| hitbox.id)
+    }
 
-        if let Some(group_hitbox) = group_hitbox {
-            let was_hovered = group_hitbox.is_hovered(window);
-            let notify = window.view_state_notifier();
+    fn paint_hover_handlers(
+        &self,
+        hitbox: Option<&Hitbox>,
+        state: Option<&InteractiveElementState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let state = state.and_then(|state| state.hover_state.as_ref());
+        if let Some(group_hover) = &self.group_hover_style {
+            let own_hitbox = self.own_group_hitbox(&group_hover.group, hitbox);
+            window.on_group_hover(group_hover.group.clone(), own_hitbox, state.cloned(), cx);
+        }
+        if self.hover_style.is_some()
+            && let Some(hitbox) = hitbox
+        {
+            let view = window.current_view();
+            let hitbox = hitbox.id;
+            let mut was_hovered = hitbox.is_hovered(window);
+            let state = state.cloned();
+            if let Some(state) = &state {
+                state.borrow_mut().element = was_hovered;
+            }
+
             window.on_replayable_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                let hovered = group_hitbox.is_hovered(window);
-                if phase == DispatchPhase::Capture && hovered != was_hovered {
-                    notify(cx);
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let hovered = hitbox.is_hovered(window);
+                if hovered != was_hovered {
+                    was_hovered = hovered;
+                    if let Some(state) = &state {
+                        state.borrow_mut().element = hovered;
+                    }
+                    cx.notify(view);
                 }
             });
         }
@@ -3481,7 +3443,7 @@ impl Interactivity {
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
-            let notify = window.view_state_notifier();
+            let view = window.current_view();
             let scroll_max = self.scroll_max;
             window.on_replayable_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
@@ -3533,7 +3495,7 @@ impl Interactivity {
                             .clamp(-scroll_max.x, PrecisePixels::ZERO);
                     }
                     if *scroll_offset != old_scroll_offset {
-                        notify(cx);
+                        cx.notify(view);
                     }
                 }
             });
@@ -3590,19 +3552,22 @@ impl Interactivity {
 
         if !cx.has_active_drag() {
             if let Some(group_hover) = self.group_hover_style.as_ref() {
-                let is_group_hovered =
-                    if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
-                        !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
-                    } else if let Some(element_state) = element_state.as_ref() {
-                        !window.last_input_was_touch()
-                            && element_state
-                                .hover_state
-                                .as_ref()
-                                .map(|state| state.borrow().group)
-                                .unwrap_or(false)
-                    } else {
-                        false
-                    };
+                let group_hitbox = GroupHitboxes::get(&group_hover.group, cx)
+                    .or_else(|| self.own_group_hitbox(&group_hover.group, hitbox));
+                let is_group_hovered = if let Some(group_hitbox) = group_hitbox {
+                    !window.last_input_was_touch() && group_hitbox.is_hovered(window)
+                } else if hitbox.is_none()
+                    && let Some(element_state) = element_state.as_ref()
+                {
+                    !window.last_input_was_touch()
+                        && element_state
+                            .hover_state
+                            .as_ref()
+                            .map(|state| state.borrow().group)
+                            .unwrap_or(false)
+                } else {
+                    false
+                };
 
                 if is_group_hovered {
                     style.refine(&group_hover.style);
@@ -3808,7 +3773,7 @@ pub struct ElementClickedState {
 }
 
 impl ElementClickedState {
-    fn is_clicked(&self) -> bool {
+    pub(crate) fn is_clicked(&self) -> bool {
         self.group || self.element
     }
 }
@@ -4219,26 +4184,36 @@ fn handle_tooltip_check_visible_and_update(
     active_tooltip.borrow().is_some()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct GroupHitbox {
+    pub id: HitboxId,
+    pub paint_index: usize,
+}
+
 #[derive(Default)]
-pub(crate) struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[HitboxId; 1]>>);
+pub(crate) struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[GroupHitbox; 1]>>);
 
 impl Global for GroupHitboxes {}
 
 impl GroupHitboxes {
     pub fn get(name: &SharedString, cx: &mut App) -> Option<HitboxId> {
+        Self::binding(name, cx).map(|hitbox| hitbox.id)
+    }
+
+    pub fn binding(name: &SharedString, cx: &mut App) -> Option<GroupHitbox> {
         cx.default_global::<Self>()
             .0
             .get(name)
             .and_then(|bounds_stack| bounds_stack.last())
-            .cloned()
+            .copied()
     }
 
-    pub fn push(name: SharedString, hitbox_id: HitboxId, cx: &mut App) {
+    pub fn push(name: SharedString, hitbox: GroupHitbox, cx: &mut App) {
         cx.default_global::<Self>()
             .0
             .entry(name)
             .or_default()
-            .push(hitbox_id);
+            .push(hitbox);
     }
 
     pub fn pop(name: &SharedString, cx: &mut App) {
@@ -4305,6 +4280,10 @@ where
         builder: &mut crate::A11ySubtreeBuilder,
     ) {
         self.element.a11y_synthetic_children(prepaint, builder);
+    }
+
+    fn is_translation_safe(&self) -> bool {
+        self.element.is_translation_safe()
     }
 
     fn request_layout(

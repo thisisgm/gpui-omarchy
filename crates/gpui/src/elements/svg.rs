@@ -98,6 +98,10 @@ impl Element for Svg {
         self.interactivity.source_location()
     }
 
+    fn is_translation_safe(&self) -> bool {
+        self.interactivity.is_translation_safe()
+    }
+
     fn request_layout(
         &mut self,
         global_id: Option<&GlobalElementId>,

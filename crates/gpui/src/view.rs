@@ -9,13 +9,10 @@ use crate::{Empty, Window};
 use anyhow::Result;
 use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
-use std::mem;
 use std::{
     any::{TypeId, type_name},
-    cell::{Cell, RefCell},
     fmt,
     ops::Range,
-    rc::Rc,
 };
 
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
@@ -43,9 +40,7 @@ impl<V: Render> From<Entity<V>> for AnyView {
 impl AnyView {
     /// Embed this view as a cached [`ViewElement`] laid out at `style`.
     ///
-    /// The rendered subtree is recycled from the previous frame unless
-    /// [Context::notify] was called on the backing entity since it was rendered
-    /// (or [Window::refresh] is called, which ignores caching).
+    /// See [`Entity::cached`] for the reuse and invalidation contract.
     pub fn cached(self, style: StyleRefinement) -> ViewElement<AnyView> {
         self.into_element().cached(style)
     }
@@ -255,11 +250,14 @@ impl<T: Render> View for Entity<T> {
 impl<T: Render> Entity<T> {
     /// Embed this entity as a cached [`ViewElement`] laid out at `style`.
     ///
-    /// The rendered subtree is reused until the entity is notified (or the
-    /// cached bounds / text style change). Caching requires a definite size:
-    /// a cached view is laid out from `style` and is *not* measured from its
-    /// contents. Use [`ViewElement::new`] (or `.child(entity)`) for the
-    /// uncached case.
+    /// Notifications to the view, its descendants, or entities read while drawing
+    /// invalidate reuse. [`Window::refresh`] bypasses caching for the whole window.
+    /// Moving a cached subtree can reuse it at whole device-pixel offsets if every
+    /// element opts into [`Element::is_translation_safe`] and the recorded geometry
+    /// can be translated safely under the viewport clip.
+    ///
+    /// A cached view requires a definite size from `style`. Use
+    /// [`ViewElement::new`] or `.child(entity)` to measure the contents.
     #[track_caller]
     pub fn cached(self, style: StyleRefinement) -> ViewElement<Entity<T>> {
         ViewElement::with_type_name(self, type_name::<T>()).cached(style)
@@ -318,24 +316,8 @@ impl<V: View> ViewElement<V> {
     }
 }
 
-pub(crate) struct SubtreeInvalidation {
-    dirty: Cell<bool>,
-    parent: RefCell<Option<Rc<Self>>>,
-}
-
-impl SubtreeInvalidation {
-    pub(crate) fn invalidate(&self) {
-        if !self.dirty.replace(true)
-            && let Some(parent) = self.parent.borrow().as_deref()
-        {
-            parent.invalidate();
-        }
-    }
-}
-
 struct CachedSubtree<S> {
     stamp: S,
-    invalidation: Rc<SubtreeInvalidation>,
     // Both ranges belong to the frame that completed paint.
     frame_id: u64,
     prepaint_range: Range<PrepaintStateIndex>,
@@ -456,6 +438,10 @@ impl<V: View> Element for ViewElement<V> {
 
         #[cfg(not(debug_assertions))]
         return None;
+    }
+
+    fn is_translation_safe(&self) -> bool {
+        true
     }
 
     fn request_layout(
@@ -659,8 +645,9 @@ fn prepaint_cached<S: PartialEq + 'static>(
             && state.stamp == stamp
             && !invalidated
             && !window.refreshing
-            && !state.invalidation.dirty.get()
-            && state.accessed_entities.is_disjoint(&window.dirty_views)
+            && state
+                .accessed_entities
+                .is_disjoint(&window.directly_notified)
             && !window.deferred_draws_are_dirty(&state.prepaint_range)
             && let Some(offset) = cache_key.offset_from(&state.cache_key)
             && window.can_shift_replay(
@@ -675,11 +662,6 @@ fn prepaint_cached<S: PartialEq + 'static>(
                 window.next_frame.cache_stats.hits += 1;
             }
             let start = window.prepaint_index();
-            // A deferred draw can reuse this cache even after its enclosing cache rebuilt.
-            state
-                .invalidation
-                .parent
-                .replace(window.subtree_invalidation.clone());
             window.reuse_prepaint(state.prepaint_range.clone(), offset);
             cx.entities
                 .extend_accessed(state.accessed_entities.iter().copied());
@@ -696,26 +678,17 @@ fn prepaint_cached<S: PartialEq + 'static>(
         {
             window.next_frame.cache_stats.misses += 1;
         }
-        let refreshing = mem::replace(&mut window.refreshing, true);
         let start = window.prepaint_index();
-        let invalidation = Rc::new(SubtreeInvalidation {
-            dirty: Cell::new(false),
-            parent: RefCell::new(window.subtree_invalidation.clone()),
-        });
         let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
-            window.with_subtree_invalidation(Some(invalidation.clone()), |window| {
-                let mut element = render(window, cx);
-                element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
-                element.prepaint_at(bounds.origin, window, cx);
-                element
-            })
+            let mut element = render(window, cx);
+            element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
+            element.prepaint_at(bounds.origin, window, cx);
+            element
         });
-        window.refreshing = refreshing;
         (
             Some(element),
             CachedSubtree {
                 stamp,
-                invalidation,
                 frame_id: 0,
                 accessed_entities,
                 prepaint_range: start..window.prepaint_index(),
@@ -775,22 +748,18 @@ fn paint_cached<S: 'static>(
         // Hover and outer unmirrored regions are resolved at paint time. As
         // with cached views, a late change forces a fresh frame.
         if let Some(element) = element {
-            let refreshing = mem::replace(&mut window.refreshing, true);
             let outer = window.next_frame.scene.begin_replay_bounds();
             window.record_clipped_paint_bounds(state.cache_key.bounds);
             let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                window.with_subtree_invalidation(Some(state.invalidation.clone()), |window| {
-                    element.paint(window, cx);
-                });
+                element.paint(window, cx);
             });
             state.coverage = window.next_frame.scene.end_replay_bounds(outer);
             state.accessed_entities.extend(accessed_entities);
-            window.refreshing = refreshing;
             state.cache_key.opacity = opacity;
             state.cache_key.unmirrored_region_delta = region_delta;
         } else {
             window.next_frame.scene.record_replay_bounds(state.coverage);
-            window.reuse_paint(state.paint_range.clone(), state.offset);
+            window.reuse_paint(state.paint_range.clone(), state.offset, cx);
         }
 
         state.paint_range = start..window.paint_index();
@@ -806,8 +775,9 @@ fn paint_cached<S: 'static>(
 
 /// Caches a subtree under a stable element ID and stamp.
 ///
-/// Updates to entities read while drawing the subtree and built-in interactions
-/// such as hover and wheel scrolling also invalidate the cache.
+/// Notifications to [`Window::current_view`] inside the subtree and to entities
+/// read while drawing it invalidate the memo. Moving it follows the same
+/// translation rules as [`Entity::cached`].
 ///
 /// The closure runs only when the subtree must be built. Give the memo a layout
 /// size with [`Styled`] or let its parent stretch it. Like [`Entity::cached`],
@@ -832,7 +802,7 @@ where
     }
 }
 
-/// An entity-free cached element created by [`memo`].
+/// A cached element created by [`memo`], with its own notification identity.
 pub struct Memo<S, F> {
     id: ElementId,
     stamp: Option<S>,
@@ -840,6 +810,8 @@ pub struct Memo<S, F> {
     build: Option<F>,
     location: &'static core::panic::Location<'static>,
 }
+
+struct MemoNotifier;
 
 impl<S, F> Styled for Memo<S, F> {
     fn style(&mut self) -> &mut StyleRefinement {
@@ -853,7 +825,7 @@ where
     F: FnOnce(&mut Window, &mut App) -> E + 'static,
     E: IntoElement,
 {
-    type RequestLayoutState = Option<AnyElement>;
+    type RequestLayoutState = (EntityId, Option<AnyElement>);
     type PrepaintState = Option<AnyElement>;
 
     fn id(&self) -> Option<ElementId> {
@@ -864,18 +836,33 @@ where
         Some(self.location)
     }
 
+    fn is_translation_safe(&self) -> bool {
+        true
+    }
+
     fn request_layout(
         &mut self,
-        _: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        use crate::AppContext as _;
+
+        let view = window.with_element_state(id.unwrap(), |state, _| {
+            let notifier = state.unwrap_or_else(|| cx.new(|_| MemoNotifier));
+            // Register this identity even when the entire memo is replayed.
+            notifier.read(cx);
+            (notifier.entity_id(), notifier)
+        });
+
         if window.is_inspector_picking(cx) {
-            let mut element = self.build.take().unwrap()(window, cx).into_any_element();
-            (element.request_layout(window, cx), Some(element))
+            window.with_rendered_view(view, |window| {
+                let mut element = self.build.take().unwrap()(window, cx).into_any_element();
+                (element.request_layout(window, cx), (view, Some(element)))
+            })
         } else {
-            (request_cache_layout(&self.style, window, cx), None)
+            (request_cache_layout(&self.style, window, cx), (view, None))
         }
     }
 
@@ -884,24 +871,30 @@ where
         id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        layout: &mut Self::RequestLayoutState,
+        (view, element): &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        if let Some(mut element) = layout.take() {
-            element.prepaint(window, cx);
-            return Some(element);
-        }
-        let build = self.build.take().unwrap();
-        prepaint_cached(
-            id.unwrap(),
-            bounds,
-            self.stamp.take().unwrap(),
-            false,
-            window,
-            cx,
-            |window, cx| build(window, cx).into_any_element(),
-        )
+        let view = *view;
+        window.set_view_id(view);
+        #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
+        window.a11y.record_view_type_name(view, "Memo");
+        window.with_rendered_view(view, |window| {
+            if let Some(mut element) = element.take() {
+                element.prepaint(window, cx);
+                return Some(element);
+            }
+            let build = self.build.take().unwrap();
+            prepaint_cached(
+                id.unwrap(),
+                bounds,
+                self.stamp.take().unwrap(),
+                window.dirty_views.contains(&view),
+                window,
+                cx,
+                |window, cx| build(window, cx).into_any_element(),
+            )
+        })
     }
 
     fn paint(
@@ -909,16 +902,18 @@ where
         id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
+        (view, _): &mut Self::RequestLayoutState,
         element: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        if window.is_inspector_picking(cx) {
-            element.as_mut().unwrap().paint(window, cx);
-        } else {
-            paint_cached::<S>(id.unwrap(), element, window, cx);
-        }
+        window.with_rendered_view(*view, |window| {
+            if window.is_inspector_picking(cx) {
+                element.as_mut().unwrap().paint(window, cx);
+            } else {
+                paint_cached::<S>(id.unwrap(), element, window, cx);
+            }
+        });
     }
 }
 
@@ -1776,7 +1771,8 @@ mod tests {
                     !frame
                         .element_states
                         .keys()
-                        .any(|(_, ty)| *ty == TypeId::of::<CachedSubtree<u32>>())
+                        .any(|(_, ty)| *ty == TypeId::of::<CachedSubtree<u32>>()
+                            || *ty == TypeId::of::<Entity<MemoNotifier>>())
                 );
             }
             assert!(hitboxes(window, b).is_empty());
@@ -2185,3 +2181,6 @@ mod tests {
         check_a11y_redraw(cx, true);
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod round3_tests;

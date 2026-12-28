@@ -70,6 +70,16 @@ pub trait Element: 'static + Sized {
     /// inspector and navigate to their source code.
     fn source_location(&self) -> Option<&'static panic::Location<'static>>;
 
+    /// Opts this element into nonzero translated replay inside a cached subtree.
+    ///
+    /// Return true only if moving the element leaves its layout and prepaint
+    /// side effects valid and its recorded paint and input can be translated.
+    /// In particular, externally observable absolute bounds must stay current.
+    /// Child elements drawn during prepaint are checked separately.
+    fn is_translation_safe(&self) -> bool {
+        false
+    }
+
     /// Before an element can be painted, we need to know where it's going to be and how big it is.
     /// Use this method to request a layout from Taffy and initialize the element's state.
     fn request_layout(
@@ -488,6 +498,9 @@ impl<E: Element> Drawable<E> {
 
                 let node_id = window.next_frame.dispatch_tree.push_node();
                 let mirror_hitbox_start = window.next_frame.hitboxes.len();
+                if !self.element.is_translation_safe() {
+                    window.record_non_translatable_prepaint();
+                }
                 let mut prepaint = window.with_prepaint_layout(layout_id, |window| {
                     self.element.prepaint(
                         global_id.as_ref(),
@@ -864,6 +877,10 @@ impl Element for AnyElement {
         None
     }
 
+    fn is_translation_safe(&self) -> bool {
+        true
+    }
+
     fn request_layout(
         &mut self,
         _: Option<&GlobalElementId>,
@@ -918,6 +935,10 @@ impl Element for Empty {
 
     fn source_location(&self) -> Option<&'static panic::Location<'static>> {
         None
+    }
+
+    fn is_translation_safe(&self) -> bool {
+        true
     }
 
     fn request_layout(

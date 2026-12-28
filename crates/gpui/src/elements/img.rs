@@ -285,6 +285,12 @@ impl Element for Img {
         self.interactivity.source_location()
     }
 
+    fn is_translation_safe(&self) -> bool {
+        // Resources can use an application cache, and custom sources run application code.
+        matches!(self.source, ImageSource::Render(_) | ImageSource::Image(_))
+            && self.interactivity.is_translation_safe()
+    }
+
     fn request_layout(
         &mut self,
         global_id: Option<&GlobalElementId>,
