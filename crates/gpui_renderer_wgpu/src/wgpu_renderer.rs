@@ -1,7 +1,7 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::pipeline_cache::{DiskPipelineCache, PipelineKind, PipelineVariant};
 #[cfg(not(target_family = "wasm"))]
-use crate::wgpu_context::{backend_attempts, opengl_forced, vulkan_drivers_named};
+use crate::wgpu_context::{BackendFailures, backend_attempts, opengl_forced, vulkan_drivers_named};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -606,7 +606,7 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        let mut last_error = None;
+        let mut failures = BackendFailures::default();
         // Bringing up a backend loads its driver, so the software pass reuses the instances of the hardware pass.
         let mut instances: Vec<(wgpu::Backends, wgpu::Instance)> = Vec::new();
         for &(backends, reject_software) in
@@ -661,11 +661,11 @@ impl WgpuRenderer {
                 Err(error) => {
                     let kind = if reject_software { "hardware " } else { "" };
                     warn!("No usable {kind}{backends:?} adapter for this window: {error:#}");
-                    last_error = Some(error);
+                    failures.record(backends, error);
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no GPU backend was tried")))
+        Err(failures.into_error())
     }
 
     #[cfg(target_family = "wasm")]
