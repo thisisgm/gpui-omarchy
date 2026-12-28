@@ -166,6 +166,8 @@ impl ModalScope {
         cx: &mut App,
     ) -> ModalPrepaintState {
         let mut nodes = SmallVec::new();
+        // Idle hosts keep ancestry so opening a modal can restore an unmounted opener.
+        let host = window.register_modal_host(id.expect("modal host has an ID").clone());
         if self.overlays.is_empty() {
             for child in &mut self.children {
                 child.prepaint(window, cx);
@@ -173,7 +175,6 @@ impl ModalScope {
             return ModalPrepaintState(nodes);
         }
 
-        let host = window.register_modal_host(id.expect("modal host has an ID").clone());
         let content = window.push_modal_branch(true, false);
         window.with_modal_a11y(|window| {
             for child in &mut self.children {

@@ -291,8 +291,9 @@ impl Window {
     }
 
     pub(crate) fn mirror_owner(&self, position: Point<Pixels>) -> Option<usize> {
-        let frame = self.pointer_frame();
-        self.captured_hitbox
+        let frame = self.pointer_for_read();
+        self.pointer_capture_for_read()
+            .map(|capture| capture.hitbox)
             .or_else(|| frame.hit_test(position).ids.first().copied())
             .and_then(|id| frame.mirror_input.hit_scope(&frame.hitboxes, id))
     }

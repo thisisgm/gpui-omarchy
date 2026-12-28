@@ -779,3 +779,5 @@ fn round2_active_pointer_sustain_does_not_count_as_idle(cx: &mut TestAppContext)
         .unwrap();
     assert_eq!(streak, 0);
 }
+
+mod round3;

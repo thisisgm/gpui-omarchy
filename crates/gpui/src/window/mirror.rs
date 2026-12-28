@@ -34,7 +34,6 @@ pub(crate) struct Mirror {
     masks: Vec<Bounds<Pixels>>,
     unit: Option<MirrorUnit>,
     pub(crate) scope: Option<usize>,
-    pub(crate) event_scope: Option<usize>,
     pub(crate) hitbox_start: usize,
     pub(crate) hitbox_end: usize,
     viewport: Size<Pixels>,
@@ -49,7 +48,6 @@ impl Mirror {
         self.masks.clear();
         self.unit = None;
         self.scope = None;
-        self.event_scope = None;
         self.hitbox_start = 0;
         self.hitbox_end = 0;
     }

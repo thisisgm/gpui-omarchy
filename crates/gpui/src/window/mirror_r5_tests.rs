@@ -162,7 +162,12 @@ fn capture_prefers_a_containing_line_before_other_same_y_lines(cx: &mut TestAppC
         let physical = point(width - px(5.), px(10.));
         let before = window.mirror_point_for_scope(physical, Some(owner));
         assert_eq!(before, point(px(5.), px(10.)));
-        window.captured_hitbox = Some(HitboxId(40));
+        window.rendered_frame.pointer.capture = Some(crate::window::MirrorCapture {
+            hitbox: HitboxId(40),
+            reflected: false,
+            delta: px(0.),
+            unmirrored: false,
+        });
         assert_eq!(window.mirror_point_for_scope(physical, Some(owner)), before);
     });
 }

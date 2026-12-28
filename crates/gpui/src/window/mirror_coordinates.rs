@@ -23,71 +23,22 @@ impl Window {
         owner: Option<usize>,
         scroll: bool,
     ) -> (Point<Pixels>, bool) {
-        let captured = self.captured_hitbox.map(|hitbox| {
-            self.captured_mirror
-                .filter(|capture| capture.hitbox == hitbox)
-                .unwrap_or(MirrorCapture {
-                    hitbox,
-                    reflected: false,
-                    delta: px(0.),
-                    unmirrored: false,
-                })
-        });
-        let (point, unmirrored, _) = self.mirror_mapping(position, owner, scroll, captured);
-        (point, unmirrored)
-    }
-
-    pub(crate) fn mirror_mapping(
-        &self,
-        position: Point<Pixels>,
-        owner: Option<usize>,
-        scroll: bool,
-        capture: Option<MirrorCapture>,
-    ) -> (Point<Pixels>, bool, bool) {
         let frame = self.pointer_for_read();
-        if !frame.mirror_input.enabled {
-            return (position, false, false);
-        }
-        let input = &frame.mirror_input;
-        let captured = capture
-            .and_then(|capture| {
-                input
-                    .hit_scope(&frame.hitboxes, capture.hitbox)
-                    .map(|scope| (scope, capture))
-            })
-            .filter(|(scope, _)| input.branches(owner, Some(*scope)));
         let queried;
-        let hits = if position == self.mouse_position {
-            &self.mouse_hit_test
+        let hits = if position == self.pointer_position_for_read() {
+            self.pointer_hits_for_read()
         } else {
             queried = frame.hit_test(position);
             &queried
         };
-        let count = if scroll {
-            hits.indices.len()
-        } else {
-            hits.hover_hitbox_count
-        };
-        let anchor = captured
-            .map(|(scope, _)| scope)
-            .or_else(|| {
-                hits.indices.iter().take(count).find_map(|index| {
-                    let scope = input
-                        .hits
-                        .get(*index)
-                        .and_then(Option::as_ref)
-                        .map(|hit| hit.scope);
-                    scope.filter(|scope| input.branches(owner, Some(*scope)))
-                })
-            })
-            .or(owner);
-        input.point(
+        let (point, unmirrored, _) = frame.mirror_mapping(
             position,
             owner,
-            &frame.mirror_units,
-            captured.map(|(_, capture)| capture),
-            anchor,
-        )
+            scroll,
+            self.pointer_capture_for_read(),
+            hits,
+        );
+        (point, unmirrored)
     }
 
     pub(crate) fn record_mirror_quad(&mut self, logical: Bounds<ScaledPixels>, quad: Quad) {
@@ -147,5 +98,68 @@ impl Window {
         if !visible.logical.is_empty() {
             self.next_frame.pointer.mirror_units.push(visible);
         }
+    }
+}
+
+impl PointerFrame {
+    pub(super) fn capture_at(&self, hitbox: HitboxId, position: Point<Pixels>) -> MirrorCapture {
+        let (logical, unmirrored, reflected) = if self.mirror_input.enabled {
+            let owner = self.mirror_input.hit_scope(&self.hitboxes, hitbox);
+            self.mirror_mapping(position, owner, false, None, &self.hit_test(position))
+        } else {
+            (position, false, false)
+        };
+        MirrorCapture {
+            hitbox,
+            reflected,
+            delta: position.x - logical.x,
+            unmirrored,
+        }
+    }
+
+    fn mirror_mapping(
+        &self,
+        position: Point<Pixels>,
+        owner: Option<usize>,
+        scroll: bool,
+        capture: Option<MirrorCapture>,
+        hits: &HitTest,
+    ) -> (Point<Pixels>, bool, bool) {
+        if !self.mirror_input.enabled {
+            return (position, false, false);
+        }
+        let input = &self.mirror_input;
+        let captured = capture
+            .and_then(|capture| {
+                input
+                    .hit_scope(&self.hitboxes, capture.hitbox)
+                    .map(|scope| (scope, capture))
+            })
+            .filter(|(scope, _)| input.branches(owner, Some(*scope)));
+        let count = if scroll {
+            hits.indices.len()
+        } else {
+            hits.hover_hitbox_count
+        };
+        let anchor = captured
+            .map(|(scope, _)| scope)
+            .or_else(|| {
+                hits.indices.iter().take(count).find_map(|index| {
+                    let scope = input
+                        .hits
+                        .get(*index)
+                        .and_then(Option::as_ref)
+                        .map(|hit| hit.scope);
+                    scope.filter(|scope| input.branches(owner, Some(*scope)))
+                })
+            })
+            .or(owner);
+        input.point(
+            position,
+            owner,
+            &self.mirror_units,
+            captured.map(|(_, capture)| capture),
+            anchor,
+        )
     }
 }

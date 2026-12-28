@@ -67,7 +67,7 @@ impl Element for Probe {
                     "cached hit index belongs to next_frame during paint"
                 );
             }
-            let previous = window.captured_hitbox;
+            let previous = window.next_frame.pointer_capture_request.take();
             if self.capture {
                 window.capture_pointer(hit.id);
             }
@@ -84,7 +84,7 @@ impl Element for Probe {
             );
             assert_eq!(logical.y, px(10.));
             assert_eq!(in_region, self.unmirrored);
-            window.captured_hitbox = previous;
+            window.next_frame.pointer_capture_request = previous;
             self.checks.set(self.checks.get() + 1);
         }
         child.paint(window, cx);

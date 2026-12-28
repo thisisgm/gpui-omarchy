@@ -8,6 +8,21 @@ pub(super) struct ModalHost {
     layers: SmallVec<[ModalLayer; 1]>,
 }
 
+impl ModalHost {
+    pub(super) fn is_active(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
+    pub(super) fn replayed(&self, node: DispatchNodeId) -> Self {
+        debug_assert!(!self.is_active());
+        Self {
+            id: self.id.clone(),
+            node,
+            layers: SmallVec::new(),
+        }
+    }
+}
+
 struct ModalLayer {
     id: ElementId,
     node: DispatchNodeId,
@@ -61,29 +76,22 @@ impl Window {
         result
     }
 
-    pub(super) fn release_inert_modal_capture(&mut self) {
-        let Some(captured) = self.captured_hitbox else {
-            return;
-        };
-        let next = &self.next_frame.pointer;
-        let any_scope =
-            !self.next_frame.modal_hosts.is_empty() || !self.rendered_frame.modal_hosts.is_empty();
-        if next.inert_hitboxes.contains(&captured)
-            || (any_scope && !next.hitboxes.iter().any(|hitbox| hitbox.id == captured))
-        {
-            self.release_pointer();
-        }
-    }
-
     pub(super) fn reconcile_modal_focus(&mut self, cx: &mut App) {
         let old = &self.rendered_frame;
         let new = &mut self.next_frame;
-        if old.modal_hosts.is_empty() && new.modal_hosts.is_empty() {
+        if !old
+            .modal_hosts
+            .iter()
+            .chain(&new.modal_hosts)
+            .any(ModalHost::is_active)
+        {
             return;
         }
 
         let original_focus = self.focus;
-        let old_node = original_focus.and_then(|id| old.dispatch_tree.focusable_node_id(id));
+        let old_node = old
+            .focus
+            .and_then(|id| old.dispatch_tree.focusable_node_id(id));
         let new_node = original_focus.and_then(|id| new.dispatch_tree.focusable_node_id(id));
         let old_contains =
             |parent| old_node.is_some_and(|node| old.dispatch_tree.contains_node(parent, node));
@@ -98,7 +106,7 @@ impl Window {
             FocusHandle::for_id(id, &cx.focus_handles)
         };
 
-        for host in &mut new.modal_hosts {
+        for host in new.modal_hosts.iter_mut().filter(|host| host.is_active()) {
             let previous = old.modal_hosts.iter().find(|old| old.id == host.id);
             let owns_focus =
                 previous.is_some_and(|host| old_contains(host.node)) || new_contains(host.node);
@@ -114,46 +122,59 @@ impl Window {
             // Rewrite restore links before throwing away a covered layer's focus history.
             let surviving_ids: SmallVec<[ElementId; 1]> =
                 host.layers.iter().map(|layer| layer.id.clone()).collect();
-            for layer in &mut host.layers {
-                let previous_layer = previous.and_then(|host| {
-                    let index = host.layers.iter().position(|old| old.id == layer.id)?;
-                    Some((&host.layers[index], &host.layers[..index]))
-                });
-                layer.restore = match previous_layer {
-                    Some((layer, covered)) => {
-                        let mut restore = layer.restore;
-                        for removed in covered.iter().rev() {
-                            if surviving_ids.contains(&removed.id) {
-                                continue;
-                            }
-                            if let Some(id) = restore
-                                && new.dispatch_tree.focusable_node_id(id).is_none()
-                                && old.dispatch_tree.focusable_node_id(id).is_some_and(|node| {
-                                    old.dispatch_tree.contains_node(removed.node, node)
-                                })
-                            {
-                                restore = removed.restore;
-                            }
-                        }
-                        restore
+            let old_layers = previous.map_or(&[][..], |host| host.layers.as_slice());
+            let restore_through_removed = |mut restore, layers: &[ModalLayer]| {
+                for removed in layers
+                    .iter()
+                    .rev()
+                    .filter(|layer| !surviving_ids.contains(&layer.id))
+                {
+                    if let Some(id) = restore
+                        && new.dispatch_tree.focusable_node_id(id).is_none()
+                        && old
+                            .dispatch_tree
+                            .focusable_node_id(id)
+                            .is_some_and(|node| old.dispatch_tree.contains_node(removed.node, node))
+                    {
+                        restore = removed.restore;
                     }
-                    None => underlying_focus,
-                };
-                if !previous_layer.is_some_and(|(layer, _)| old_contains(layer.node)) {
-                    underlying_focus = Some(layer.initial_focus);
                 }
+                restore
+            };
+            underlying_focus = restore_through_removed(underlying_focus, old_layers);
+            for layer in &mut host.layers {
+                let previous_layer = old_layers.iter().position(|old| old.id == layer.id);
+                layer.restore = if let Some(index) = previous_layer {
+                    restore_through_removed(old_layers[index].restore, &old_layers[..index])
+                } else {
+                    underlying_focus
+                };
+                let focused_in_layer = if previous_layer
+                    .is_some_and(|index| old_contains(old_layers[index].node))
+                {
+                    old.focus
+                } else {
+                    underlying_focus.filter(|id| {
+                        new.dispatch_tree
+                            .focusable_node_id(*id)
+                            .is_some_and(|node| new.dispatch_tree.contains_node(layer.node, node))
+                    })
+                };
+                underlying_focus = focused_in_layer.or(Some(layer.initial_focus));
             }
         }
 
         // Restore down the old stack when multiple layers disappeared in one
         // frame. A sibling that currently owns focus always keeps it.
+        let explicit_focus =
+            original_focus != old.focus && original_focus.and_then(mounted).is_some();
         for host in old.modal_hosts.iter().rev() {
             let current = new.modal_hosts.iter().find(|new| new.id == host.id);
             for (index, layer) in host.layers.iter().enumerate().rev() {
                 let survives =
                     current.is_some_and(|host| host.layers.iter().any(|new| new.id == layer.id));
                 let owned_focus = old_contains(layer.node);
-                if !survives && (owned_focus || original_focus.is_none()) {
+                if !survives && !explicit_focus && (owned_focus || original_focus.is_none()) {
                     desired = host.layers[..=index]
                         .iter()
                         .rev()
@@ -177,19 +198,28 @@ impl Window {
             let in_host =
                 new_contains(host.node) || prior_host.is_some_and(|host| old_contains(host.node));
             if (in_host || original_focus.is_none()) && desired.and_then(mounted).is_none() {
-                desired = mounted(top.initial_focus)
-                    .filter(|focus| {
-                        new.dispatch_tree
-                            .focusable_node_id(focus.id)
-                            .is_some_and(|node| new.dispatch_tree.contains_node(top.node, node))
-                    })
-                    .map(|focus| focus.id);
+                desired = [old.focus, Some(top.initial_focus)]
+                    .into_iter()
+                    .flatten()
+                    .find(|id| {
+                        mounted(*id).is_some()
+                            && new
+                                .dispatch_tree
+                                .focusable_node_id(*id)
+                                .is_some_and(|node| new.dispatch_tree.contains_node(top.node, node))
+                    });
             }
         }
 
         let focus_vanished = desired.is_some_and(|id| mounted(id).is_none());
-        let belongs_to_modal_host = old.modal_hosts.iter().any(|host| old_contains(host.node))
-            || new.modal_hosts.iter().any(|host| new_contains(host.node));
+        let belongs_to_modal_host = old
+            .modal_hosts
+            .iter()
+            .any(|host| host.is_active() && old_contains(host.node))
+            || new
+                .modal_hosts
+                .iter()
+                .any(|host| host.is_active() && new_contains(host.node));
         if focus_vanished && belongs_to_modal_host {
             desired = None;
         }
@@ -222,7 +252,7 @@ impl Window {
         let tree = &frame.dispatch_tree;
         let scope = node_id.and_then(|id| tree.node(id).modal_root);
         let accepts = |id| {
-            frame.modal_hosts.is_empty()
+            !frame.modal_hosts.iter().any(ModalHost::is_active)
                 || tree.focusable_node_id(id).is_some_and(|id| {
                     let node = tree.node(id);
                     !node.modal_inert && scope.is_none_or(|root| node.modal_root == Some(root))

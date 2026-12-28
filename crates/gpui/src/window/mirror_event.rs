@@ -6,7 +6,7 @@ use crate::{
 
 impl Window {
     pub(crate) fn mirror_event(&self, event: &dyn Any) -> Option<PlatformInput> {
-        if !self.pointer_frame().mirror_input.enabled {
+        if !self.pointer_for_read().mirror_input.enabled {
             return None;
         }
         let input = if let Some(event) = event.downcast_ref::<MouseMoveEvent>() {
@@ -31,7 +31,10 @@ impl Window {
             return None;
         };
         let scroll = matches!(input, PlatformInput::Scroll(_));
-        let logical = |position| self.mirror_coordinates(position, self.mirror.event_scope, scroll);
+        let scope = self
+            .mouse_dispatch_for_read()
+            .and_then(|dispatch| dispatch.scope);
+        let logical = |position| self.mirror_coordinates(position, scope, scroll);
         let map = |position| logical(position).0;
         Some(match input {
             PlatformInput::MouseMove(mut event) => {

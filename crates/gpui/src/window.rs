@@ -322,6 +322,13 @@ impl WindowInvalidator {
         self.inner.borrow().draw_phase == DrawPhase::None
     }
 
+    fn painting_frame(&self) -> bool {
+        matches!(
+            self.inner.borrow().draw_phase,
+            DrawPhase::Prepaint | DrawPhase::Paint
+        )
+    }
+
     #[track_caller]
     pub fn debug_assert_paint(&self) {
         debug_assert!(
@@ -1004,7 +1011,7 @@ pub(crate) struct CursorStyleRequest {
     pub(crate) style: CursorStyle,
 }
 
-#[derive(Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct HitTest {
     pub(crate) ids: SmallVec<[HitboxId; 8]>,
     pub(crate) indices: SmallVec<[usize; 8]>,
@@ -1048,10 +1055,14 @@ impl HitboxId {
     /// See [`Hitbox::is_hovered`] for details.
     pub fn is_hovered(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
-        if window.captured_hitbox == Some(self) {
+        if window.captured_hitbox() == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
+        let keyboard = window.mouse_dispatch_for_read().map_or_else(
+            || window.last_input_was_keyboard(),
+            |dispatch| dispatch.keyboard,
+        );
+        if keyboard {
             return false;
         }
         self.hit_test(window)
@@ -1063,14 +1074,14 @@ impl HitboxId {
     /// See [`HitboxId::is_hovered`] for more details.
     pub(crate) fn is_hovered_ignoring_last_input(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
-        if window.captured_hitbox == Some(self) {
+        if window.captured_hitbox() == Some(self) {
             return true;
         }
         self.hit_test(window)
     }
 
     fn hit_test(self, window: &Window) -> bool {
-        let hit_test = &window.mouse_hit_test;
+        let hit_test = window.pointer_hits_for_read();
         for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
             if self == *id {
                 return true;
@@ -1084,7 +1095,7 @@ impl HitboxId {
     /// `is_hovered` should be used. See the documentation of `Hitbox::is_hovered` for details about
     /// this distinction.
     pub fn should_handle_scroll(self, window: &Window) -> bool {
-        window.mouse_hit_test.ids.contains(&self)
+        window.pointer_hits_for_read().ids.contains(&self)
     }
 
     pub(crate) fn next(self) -> HitboxId {
@@ -1361,6 +1372,7 @@ pub(crate) struct Frame {
     pub(crate) scene: Scene,
     pub(crate) pointer: PointerFrame,
     modal_hosts: Vec<modal::ModalHost>,
+    pointer_capture_request: Option<PointerCaptureRequest>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     non_translatable_prepaint_count: usize,
     group_hitbox_count: usize,
@@ -1475,6 +1487,7 @@ pub(crate) struct PointerFrame {
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     pub(crate) hitboxes: Vec<Hitbox>,
     inert_hitboxes: FxHashSet<HitboxId>,
+    capture: Option<MirrorCapture>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     cursor_styles: Vec<CursorStyleRequest>,
     pub(crate) mirror_units: Vec<MirrorUnit>,
@@ -1482,14 +1495,58 @@ pub(crate) struct PointerFrame {
 }
 
 impl PointerFrame {
+    fn release_unavailable_capture(&mut self) {
+        if let Some(capture) = self.capture
+            && (self.inert_hitboxes.contains(&capture.hitbox)
+                || !self
+                    .hitboxes
+                    .iter()
+                    .any(|hitbox| hitbox.id == capture.hitbox))
+        {
+            self.capture = None;
+        }
+    }
+
     fn clear(&mut self) {
         self.mouse_listeners.clear();
         self.hitboxes.clear();
         self.inert_hitboxes.clear();
+        self.capture = None;
         self.window_control_hitboxes.clear();
         self.cursor_styles.clear();
         self.mirror_units.clear();
         self.mirror_input.clear();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PointerCaptureRequest {
+    Capture {
+        hitbox: HitboxId,
+        position: Point<Pixels>,
+    },
+    Release,
+}
+
+struct MouseDispatch {
+    frame_id: u64,
+    position: Point<Pixels>,
+    hits: HitTest,
+    keyboard: bool,
+    scope: Option<usize>,
+    retired: Option<Rc<PointerFrame>>,
+}
+
+impl MouseDispatch {
+    fn retain_retired(dispatches: &mut [Self], frame_id: u64, pointer: &mut PointerFrame) {
+        let mut retired = None;
+        for dispatch in dispatches
+            .iter_mut()
+            .filter(|dispatch| dispatch.frame_id == frame_id)
+        {
+            let frame = retired.get_or_insert_with(|| Rc::new(mem::take(pointer)));
+            dispatch.retired = Some(frame.clone());
+        }
     }
 }
 
@@ -1501,9 +1558,12 @@ struct PresentedPointer {
 }
 
 impl PresentedPointer {
-    fn preserve(&mut self, frame: &mut Frame) {
+    fn preserve(&mut self, frame: &mut Frame) -> bool {
         if self.frame_id != 0 && self.frame_id == frame.frame_id {
             mem::swap(&mut self.previous, &mut frame.pointer);
+            true
+        } else {
+            false
         }
     }
 
@@ -1560,6 +1620,7 @@ impl Frame {
             scene: Scene::default(),
             pointer: PointerFrame::default(),
             modal_hosts: Vec::new(),
+            pointer_capture_request: None,
             deferred_draws: Vec::new(),
             non_translatable_prepaint_count: 0,
             group_hitbox_count: 0,
@@ -1597,6 +1658,7 @@ impl Frame {
         self.tooltip_requests.clear();
         self.painted_images.clear();
         self.modal_hosts.clear();
+        self.pointer_capture_request = None;
         self.deferred_draws.clear();
         self.non_translatable_prepaint_count = 0;
         self.group_hitbox_count = 0;
@@ -2057,7 +2119,7 @@ pub struct Window {
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
     next_draw_id: u64,
-    mouse_dispatch_frame: Option<u64>,
+    mouse_dispatches: SmallVec<[MouseDispatch; 1]>,
     hover_repaints: SmallVec<[EntityId; 4]>,
     /// The app asked for another size, which the platform may apply later.
     resize_requested: bool,
@@ -2130,8 +2192,6 @@ pub struct Window {
     pub(crate) client_inset: Option<Pixels>,
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
-    captured_hitbox: Option<HitboxId>,
-    captured_mirror: Option<MirrorCapture>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -3367,7 +3427,7 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_draw_id: 0,
-            mouse_dispatch_frame: None,
+            mouse_dispatches: SmallVec::new(),
             hover_repaints: SmallVec::new(),
             resize_requested: false,
             next_frame_callbacks,
@@ -3430,8 +3490,6 @@ impl Window {
             prompt: None,
             client_inset: None,
             image_cache_stack: Vec::new(),
-            captured_hitbox: None,
-            captured_mirror: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             #[cfg(feature = "profiler")]
@@ -5281,20 +5339,19 @@ impl Window {
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
+        let position = self.pointer_position_for_read();
         if !self.pointer_for_read().mirror_input.enabled {
-            return self.mouse_position;
+            return position;
         }
-        if let Some(scope) = self.mirror.scope {
-            return self
-                .mirror_coordinates(self.mouse_position, Some(scope), false)
-                .0;
-        }
-        self.mirror_point_for_scope(
-            self.mouse_position,
-            self.mirror
-                .event_scope
-                .or_else(|| self.mirror_owner(self.mouse_position)),
-        )
+        let event_scope = self
+            .mouse_dispatch_for_read()
+            .and_then(|dispatch| dispatch.scope);
+        let scope = self
+            .mirror
+            .scope
+            .or(event_scope)
+            .or_else(|| self.mirror_owner(position));
+        self.mirror_point_for_scope(position, scope)
     }
 
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
@@ -5304,30 +5361,37 @@ impl Window {
     ///
     /// The capture is automatically released on mouse up.
     pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
-        self.captured_mirror = self.pointer_for_read().mirror_input.enabled.then(|| {
-            let frame = self.pointer_for_read();
-            let owner = frame.mirror_input.hit_scope(&frame.hitboxes, hitbox_id);
-            let (position, unmirrored, reflected) =
-                self.mirror_mapping(self.mouse_position, owner, false, None);
-            MirrorCapture {
+        if self.invalidator.painting_frame() {
+            self.next_frame.pointer_capture_request = Some(PointerCaptureRequest::Capture {
                 hitbox: hitbox_id,
-                reflected,
-                delta: self.mouse_position.x - position.x,
-                unmirrored,
-            }
-        });
-        self.captured_hitbox = Some(hitbox_id);
+                position: self.mouse_position,
+            });
+        } else {
+            let position = self.mouse_position;
+            let frame = self.pointer_frame_mut();
+            let capture = frame.capture_at(hitbox_id, position);
+            frame.capture = Some(capture);
+        }
     }
 
     /// Releases any active pointer capture.
     pub fn release_pointer(&mut self) {
-        self.captured_hitbox = None;
-        self.captured_mirror = None;
+        if self.invalidator.painting_frame() {
+            self.next_frame.pointer_capture_request = Some(PointerCaptureRequest::Release);
+        } else {
+            self.rendered_frame.pointer.capture = None;
+            self.rendered_frame.pointer_capture_request = None;
+            self.presented_pointer.previous.capture = None;
+        }
     }
 
     /// Returns the hitbox that has captured the pointer, if any.
     pub fn captured_hitbox(&self) -> Option<HitboxId> {
-        self.captured_hitbox
+        match self.next_frame.pointer_capture_request {
+            Some(PointerCaptureRequest::Capture { hitbox, .. }) => Some(hitbox),
+            Some(PointerCaptureRequest::Release) => None,
+            None => self.active_pointer_capture().map(|capture| capture.hitbox),
+        }
     }
 
     /// Captures the current long press for the given entity.
@@ -5459,7 +5523,10 @@ impl Window {
             self.refresh();
         }
         // Dispatch holds the old frame's mouse callbacks, including deferred ranges.
-        self.refreshing |= self.mouse_dispatch_frame == Some(self.rendered_frame.frame_id);
+        self.refreshing |= self
+            .mouse_dispatches
+            .iter()
+            .any(|dispatch| dispatch.frame_id == self.rendered_frame.frame_id);
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -5563,7 +5630,13 @@ impl Window {
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
-        self.presented_pointer.preserve(&mut self.next_frame);
+        if !self.presented_pointer.preserve(&mut self.next_frame) {
+            MouseDispatch::retain_retired(
+                &mut self.mouse_dispatches,
+                self.next_frame.frame_id,
+                &mut self.next_frame.pointer,
+            );
+        }
         self.next_frame.clear();
         if self.presented_pointer.failed {
             self.update_pointer_hit_test();
@@ -5698,8 +5771,27 @@ impl Window {
         let presented = matches!(submission, crate::FrameSubmission::Presented(_));
         let was_failed = std::mem::replace(&mut self.presented_pointer.failed, !presented);
         if presented {
-            self.presented_pointer.frame_id = self.rendered_frame.frame_id;
-            self.presented_pointer.previous.clear();
+            let frame = &mut self.rendered_frame;
+            let previous = &mut self.presented_pointer.previous;
+            let old_id = self.presented_pointer.frame_id;
+            let pointer = &mut frame.pointer;
+            // A paint-time request refers to the new hitboxes and commits with them.
+            match frame.pointer_capture_request.take() {
+                Some(PointerCaptureRequest::Capture { hitbox, position }) => {
+                    pointer.capture = Some(pointer.capture_at(hitbox, position));
+                }
+                Some(PointerCaptureRequest::Release) => pointer.capture = None,
+                None if frame.frame_id != old_id => {
+                    pointer.capture = pointer.capture.or(previous.capture);
+                }
+                None => {}
+            }
+            pointer.release_unavailable_capture();
+            if frame.frame_id != old_id {
+                MouseDispatch::retain_retired(&mut self.mouse_dispatches, old_id, previous);
+            }
+            self.presented_pointer.frame_id = frame.frame_id;
+            previous.clear();
         }
         if !presented || was_failed {
             self.update_pointer_hit_test();
@@ -5881,7 +5973,6 @@ impl Window {
         }
 
         self.prepaint_deferred_draws_from(overlay_deferred_start, cx);
-        self.release_inert_modal_capture();
         self.next_frame.pointer.mirror_input.enabled = self.mirror.enabled;
         self.next_frame.pointer.mirror_input.width = self.viewport_size.width;
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
@@ -6272,6 +6363,13 @@ impl Window {
             }
         }
 
+        self.next_frame.modal_hosts.extend(
+            self.rendered_frame.modal_hosts
+                [range.start.modal_hosts_index..range.end.modal_hosts_index]
+                .iter()
+                .map(|host| host.replayed(rebase_parent(host.node))),
+        );
+
         if reused_subtree.contains_focus() {
             self.next_frame.focus = self.focus;
         }
@@ -6336,10 +6434,11 @@ impl Window {
         let old_tree = &old.dispatch_tree;
         let active_modal_range = old_tree.is_modal_managed(prepaint.start.dispatch_parent)
             || old.modal_hosts.iter().any(|host| {
-                old.dispatch_tree.has_ancestor_in(
-                    host.node,
-                    prepaint.start.dispatch_tree_index..prepaint.end.dispatch_tree_index,
-                )
+                host.is_active()
+                    && old_tree.has_ancestor_in(
+                        host.node,
+                        prepaint.start.dispatch_tree_index..prepaint.end.dispatch_tree_index,
+                    )
             });
         // Modal interaction and a11y are rebuilt together, including deferred branches.
         if managed || active_modal_range {
@@ -6678,6 +6777,7 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
         let a11y_checkpoint = self.a11y.checkpoint();
+        let pointer_capture_request = self.next_frame.pointer_capture_request;
         #[cfg(any(test, feature = "test-support", feature = "devtools"))]
         let cache_stats = self.next_frame.cache_stats;
         let result = f(self);
@@ -6686,6 +6786,7 @@ impl Window {
             {
                 self.next_frame.cache_stats = cache_stats;
             }
+            self.next_frame.pointer_capture_request = pointer_capture_request;
             let pointer = &mut self.next_frame.pointer;
             for hitbox in pointer.hitboxes.drain(index.hitboxes_index..) {
                 pointer.inert_hitboxes.remove(&hitbox.id);
@@ -9190,11 +9291,66 @@ impl Window {
         }
     }
 
+    fn pointer_frame_mut(&mut self) -> &mut PointerFrame {
+        if self.presented_pointer.uses_previous(&self.rendered_frame) {
+            &mut self.presented_pointer.previous
+        } else {
+            &mut self.rendered_frame.pointer
+        }
+    }
+
+    fn mouse_dispatch_for_read(&self) -> Option<&MouseDispatch> {
+        self.mouse_dispatches
+            .last()
+            .filter(|_| self.invalidator.not_drawing())
+    }
+
+    fn dispatch_pointer<'a>(&'a self, dispatch: &'a MouseDispatch) -> &'a PointerFrame {
+        if let Some(retired) = &dispatch.retired {
+            retired
+        } else if dispatch.frame_id == self.rendered_frame.frame_id {
+            &self.rendered_frame.pointer
+        } else {
+            debug_assert_eq!(dispatch.frame_id, self.presented_pointer.frame_id);
+            &self.presented_pointer.previous
+        }
+    }
+
     fn pointer_for_read(&self) -> &PointerFrame {
         if self.mirror.scope.is_some() {
             &self.next_frame.pointer
+        } else if let Some(dispatch) = self.mouse_dispatch_for_read() {
+            self.dispatch_pointer(dispatch)
         } else {
             self.pointer_frame()
+        }
+    }
+
+    fn pointer_position_for_read(&self) -> Point<Pixels> {
+        self.mouse_dispatch_for_read()
+            .map_or(self.mouse_position, |dispatch| dispatch.position)
+    }
+
+    fn pointer_hits_for_read(&self) -> &HitTest {
+        self.mouse_dispatch_for_read()
+            .map_or(&self.mouse_hit_test, |dispatch| &dispatch.hits)
+    }
+
+    fn active_pointer_capture(&self) -> Option<MirrorCapture> {
+        if self.mirror.scope.is_some() {
+            self.pointer_frame().capture
+        } else {
+            self.pointer_for_read().capture
+        }
+    }
+
+    fn pointer_capture_for_read(&self) -> Option<MirrorCapture> {
+        match self.next_frame.pointer_capture_request {
+            Some(PointerCaptureRequest::Capture { hitbox, position }) => {
+                Some(self.next_frame.pointer.capture_at(hitbox, position))
+            }
+            Some(PointerCaptureRequest::Release) => None,
+            None => self.active_pointer_capture(),
         }
     }
 
@@ -9223,37 +9379,41 @@ impl Window {
         }
 
         let frame_id = self.pointer_frame_id();
-        let outer_dispatch_frame = self.mouse_dispatch_frame.replace(frame_id);
-        let mut mouse_listeners = if self.presented_pointer.uses_previous(&self.rendered_frame) {
-            mem::take(&mut self.presented_pointer.previous.mouse_listeners)
-        } else {
-            mem::take(&mut self.rendered_frame.pointer.mouse_listeners)
-        };
+        self.mouse_dispatches.push(MouseDispatch {
+            frame_id,
+            position: self.mouse_position,
+            hits: self.mouse_hit_test.clone(),
+            keyboard: self.last_input_was_keyboard(),
+            scope: None,
+            retired: None,
+        });
+        let mut mouse_listeners = mem::take(&mut self.pointer_frame_mut().mouse_listeners);
         let released_drag_id = cx.active_drag_id().filter(|_| event.is::<MouseUpEvent>());
         let outer_released_drag_id = mem::replace(&mut self.released_drag_id, released_drag_id);
 
-        let outer_scope = self.mirror.event_scope;
+        // Keep this event's geometry and listener scopes even if a callback draws again.
         // Capture runs back to front, then bubble runs front to back.
         let count = mouse_listeners.len();
         for (index, phase) in (0..count)
             .map(|index| (index, DispatchPhase::Capture))
             .chain((0..count).rev().map(|index| (index, DispatchPhase::Bubble)))
         {
-            if !cx.propagate_event || self.pointer_frame_id() != frame_id {
+            if !cx.propagate_event {
                 break;
             }
-            self.mirror.event_scope = self
-                .pointer_frame()
+            let dispatch = self.mouse_dispatches.last().unwrap();
+            let scope = self
+                .dispatch_pointer(dispatch)
                 .mirror_input
                 .listeners
                 .get(index)
                 .copied()
                 .flatten();
+            self.mouse_dispatches.last_mut().unwrap().scope = scope;
             mouse_listeners[index].dispatch(event, phase, self, cx);
         }
 
-        self.mirror.event_scope = outer_scope;
-        self.mouse_dispatch_frame = outer_dispatch_frame;
+        self.mouse_dispatches.pop();
         if self.rendered_frame.frame_id == frame_id {
             self.rendered_frame.pointer.mouse_listeners = mouse_listeners;
         } else if self.presented_pointer.frame_id == frame_id {
@@ -9278,10 +9438,8 @@ impl Window {
             cx.forget_restored_platform_drag(self.handle.window_id());
         }
 
-        // Auto-release pointer capture on mouse up
-        if event.is::<MouseUpEvent>() && self.captured_hitbox.is_some() {
-            self.captured_hitbox = None;
-            self.captured_mirror = None;
+        if event.is::<MouseUpEvent>() {
+            self.release_pointer();
         }
 
         // Runs after the listeners so that a drag they start takes effect in this event. Resolving
