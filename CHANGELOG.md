@@ -4,6 +4,7 @@
 
 - X11 drop targets answer drag sources with their real result: `XdndStatus` and `XdndFinished` reject a drag that has no local files, and an accepted drop is reported as a copy after it is delivered. A source that sends no data within 2 seconds is rejected, and a drag that ends cannot leave its files to the next one.
 - When a window closes while dragged files are over it, the app forgets those files, even if it was the last window or closed while another window was drawn. Closing another window does not end the drag.
+- When the app starts or stops a drag while the platform still drags an earlier one, or while a window is drawn, the earlier drag can no longer come back, drop the new drag's value, or end it. A payload callback that replaces its drag no longer sends its payload out with the new one. A release drops or ends only the drag it began with, not one that a listener starts during it.
 - X11 file drops prefer `text/uri-list` and land at the position the source sent.
 - `Window::set_input_region` works on X11 through the SHAPE extension, and `Window::request_attention` works on Wayland through xdg-activation, where the compositor decides how to show it.
 - `Window::window_title` returns the title on X11 and Wayland, and in headless and test windows.

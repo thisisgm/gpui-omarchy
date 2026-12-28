@@ -948,7 +948,16 @@ impl GpuiMode {
     }
 }
 
+/// Names the active drag, also while a draw has it out of `App::active_drag`.
+struct ActiveDragSession {
+    id: u64,
+    /// The window that the platform dragged files into; `None` for a drag that began in the app.
+    receiving_window: Option<WindowId>,
+}
+
 struct PlatformOwnedDrag {
+    /// The drag that the platform took. Another active drag is not the platform's to drop or end.
+    id: u64,
     source_window: WindowId,
     state: PlatformOwnedDragState,
     // The platform draws the payload's image under the pointer, so the window does not draw the drag view too.
@@ -972,6 +981,8 @@ pub struct App {
 
     pub(crate) actions: Rc<ActionRegistry>,
     pub(crate) active_drag: Option<AnyDrag>,
+    active_drag_session: Option<ActiveDragSession>,
+    last_drag_id: u64,
     platform_owned_drag: Option<PlatformOwnedDrag>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
@@ -1119,6 +1130,8 @@ impl App {
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
                 active_drag: None,
+                active_drag_session: None,
+                last_drag_id: 0,
                 platform_owned_drag: None,
                 background_executor,
                 foreground_executor,
@@ -3317,6 +3330,7 @@ impl App {
     }
 
     /// Starts an in-app drag without a pointer gesture; it drops through `on_drop::<T>` like a pointer drag.
+    /// It replaces the active drag. If the platform still drags the old one, that can neither drop nor end the new one.
     pub fn start_drag<T: 'static, W: Render>(
         &mut self,
         value: T,
@@ -3324,27 +3338,72 @@ impl App {
         cursor_offset: Point<Pixels>,
         external_payload: Option<ExternalDragPayloadSource>,
     ) {
-        self.active_drag = Some(AnyDrag {
+        self.begin_drag(AnyDrag {
             view: view.into(),
             value: Arc::new(value),
             cursor_offset,
             cursor_style: None,
             external_payload_source: external_payload,
             external_at_start: false,
-            receiving_window: None,
         });
+    }
+
+    /// Makes `drag`, which began in the app, the active drag. The platform's drag loses its claim to the slot.
+    pub(crate) fn begin_drag(&mut self, drag: AnyDrag) {
+        self.platform_owned_drag = None;
+        self.activate_drag(drag, None);
+    }
+
+    /// Makes files that the platform dragged into `window` the active drag, unless a drag that began in the app is active.
+    /// They may be this app's own platform drag over another window, so a suspended drag stays with the platform.
+    pub(crate) fn begin_incoming_drag(&mut self, drag: AnyDrag, window: WindowId) {
+        // A quick platform drag leaves its source window before that window hears of it.
+        let source = self.platform_owned_drag.as_ref().map(|d| d.source_window);
+        if let Some(source) = source.filter(|source| *source != window) {
+            self.hand_restored_drag_to_platform(source);
+        }
+        if self
+            .active_drag_session
+            .as_ref()
+            .is_none_or(|session| session.receiving_window.is_some())
+        {
+            self.activate_drag(drag, Some(window));
+        }
+    }
+
+    fn activate_drag(&mut self, drag: AnyDrag, receiving_window: Option<WindowId>) {
+        self.last_drag_id += 1;
+        self.active_drag_session = Some(ActiveDragSession {
+            id: self.last_drag_id,
+            receiving_window,
+        });
+        self.active_drag = Some(drag);
+    }
+
+    /// The ID of the active drag, also while a draw has it out of its slot. No two drags share an ID.
+    pub(crate) fn active_drag_id(&self) -> Option<u64> {
+        self.active_drag_session.as_ref().map(|session| session.id)
+    }
+
+    /// Takes the active drag if it is still the one that `id` names.
+    pub(crate) fn take_active_drag(&mut self, id: Option<u64>) -> Option<AnyDrag> {
+        if self.active_drag_id() != id {
+            return None;
+        }
+        self.active_drag_session = None;
+        self.active_drag.take()
     }
 
     /// Stops active drag and clears any related effects.
     pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
-        if self.active_drag.is_some() {
-            self.active_drag = None;
-            self.forget_restored_platform_drag(window.window_handle().window_id());
-            window.refresh();
-            true
-        } else {
-            false
-        }
+        let Some(session) = self.active_drag_session.take() else {
+            return false;
+        };
+        self.active_drag = None;
+        self.platform_owned_drag
+            .take_if(|drag| drag.id == session.id);
+        window.refresh();
+        true
     }
 
     pub(crate) fn hand_active_drag_to_platform(
@@ -3352,10 +3411,15 @@ impl App {
         source_window: WindowId,
         image: bool,
     ) -> bool {
+        let Some(id) = self.active_drag_id() else {
+            return false;
+        };
         let Some(drag) = self.active_drag.take() else {
             return false;
         };
+        self.active_drag_session = None;
         self.platform_owned_drag = Some(PlatformOwnedDrag {
+            id,
             source_window,
             state: PlatformOwnedDragState::Suspended(drag),
             image,
@@ -3369,10 +3433,11 @@ impl App {
         source_window: WindowId,
         image: bool,
     ) -> bool {
-        if self.active_drag.is_none() {
+        let Some(id) = self.active_drag_id() else {
             return false;
-        }
+        };
         self.platform_owned_drag = Some(PlatformOwnedDrag {
+            id,
             source_window,
             state: PlatformOwnedDragState::RestoredInSourceWindow,
             image,
@@ -3391,11 +3456,20 @@ impl App {
 
     /// Whether this window's active drag is a platform drag restored in its source window.
     pub(crate) fn platform_drag_restored_in(&self, window: WindowId) -> bool {
-        self.active_drag.is_some()
-            && self.platform_owned_drag.as_ref().is_some_and(|drag| {
-                drag.source_window == window
-                    && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-            })
+        self.platform_owned_drag.as_ref().is_some_and(|drag| {
+            drag.source_window == window
+                && self.active_drag_id() == Some(drag.id)
+                && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
+        })
+    }
+
+    /// Whether a platform drop in `window` may drop the active drag: no other drag replaced the platform's.
+    pub(crate) fn platform_may_drop_in(&self, window: WindowId) -> bool {
+        self.platform_drag_restored_in(window)
+            || self
+                .active_drag_session
+                .as_ref()
+                .is_none_or(|session| session.receiving_window == Some(window))
     }
 
     /// Whether the platform already draws this window's active drag image.
@@ -3422,58 +3496,54 @@ impl App {
         let PlatformOwnedDragState::Suspended(drag) = state else {
             return false;
         };
+        self.active_drag_session = Some(ActiveDragSession {
+            id: platform_drag.id,
+            receiving_window: None,
+        });
         self.active_drag = Some(drag);
         true
     }
 
     pub(crate) fn hand_restored_drag_to_platform(&mut self, source_window: WindowId) -> bool {
-        let Some(platform_drag) = self.platform_owned_drag.as_mut().filter(|drag| {
-            drag.source_window == source_window
-                && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-        }) else {
+        if !self.platform_drag_restored_in(source_window) {
             return false;
-        };
-        let Some(drag) = self.active_drag.take() else {
-            return false;
-        };
-        platform_drag.state = PlatformOwnedDragState::Suspended(drag);
-        true
+        }
+        let image = self.platform_draws_drag_in(source_window);
+        self.hand_active_drag_to_platform(source_window, image)
     }
 
     pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {
-        if !self
+        let Some(ended) = self
             .platform_owned_drag
-            .as_ref()
-            .is_some_and(|drag| drag.source_window == source_window)
-        {
+            .take_if(|drag| drag.source_window == source_window)
+        else {
             return false;
-        }
-        self.platform_owned_drag = None;
-        self.active_drag = None;
+        };
+        self.take_active_drag(Some(ended.id));
         true
     }
 
-    /// Forgets the files that the platform dragged into a window that closes.
-    /// The window cannot hear of the end of that drag any more.
-    fn end_incoming_drag(&mut self, window: WindowId) {
-        self.active_drag
-            .take_if(|drag| drag.receiving_window == Some(window));
+    /// Forgets the files that the platform dragged into `window`, because they left it or it closes.
+    pub(crate) fn end_incoming_drag(&mut self, window: WindowId) {
+        if self
+            .active_drag_session
+            .take_if(|session| session.receiving_window == Some(window))
+            .is_some()
+        {
+            self.active_drag = None;
+        }
     }
 
     /// Calls `f` with the active drag out of its slot, so that `f` can use the app, then puts it back.
-    /// A drag that `f` started stays. A drag that `f` ended, as by closing the window it is over, stays ended.
+    /// Only the drag that is still active goes back, not one that `f` ended, replaced, or handed to the platform.
     pub(crate) fn with_active_drag<R>(
         &mut self,
         f: impl FnOnce(&AnyDrag, &mut Self) -> R,
     ) -> Option<R> {
+        let id = self.active_drag_id();
         let drag = self.active_drag.take()?;
-        let platform_owned = self.platform_owned_drag.is_some();
         let result = f(&drag, self);
-        let platform_ended = platform_owned && self.platform_owned_drag.is_none();
-        let receiver_closed = drag
-            .receiving_window
-            .is_some_and(|window| !self.windows.contains_key(window));
-        if self.active_drag.is_none() && !platform_ended && !receiver_closed {
+        if self.active_drag_id() == id && self.active_drag.is_none() {
             self.active_drag = Some(drag);
         }
         Some(result)
@@ -3977,9 +4047,6 @@ pub struct AnyDrag {
 
     /// Offers the payload to the platform at the first drag move, not at viewport exit; one attempt.
     pub(crate) external_at_start: bool,
-
-    /// The window that the platform dragged these files into; `None` for a drag that began in the app.
-    pub(crate) receiving_window: Option<WindowId>,
 }
 
 /// Lazily resolves the payload handed to the platform when an internal drag is

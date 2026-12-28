@@ -493,14 +493,19 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   window closes, or a new drag arrives, or the data does not come, the source
   gets a negative `XdndFinished`. The app forgets the files even when a modal
   child blocks the window, so they cannot join the next drop.
-- Fork: `AnyDrag` records the window that dragged files entered. When that
+- Fork: `App` records the window that dragged files entered. When that
   window closes, GPUI forgets the files before the close observers run, so
   they cannot reach a window that opens later. Closing another window leaves
   the drag alone. This applies on every platform.
 - Fork: a draw takes the active drag out of `App` while it runs `can_drop`, the
   drag-over styles and the drag's view. `App::with_active_drag` puts it back
-  only if that code neither ended the drag, as by closing its window, nor
-  started another one.
+  only if it is still the active drag: that code neither stopped it, closed
+  its window, started another one, nor gave another one to the platform.
+- Fork: every drag has an ID that is never used again, and a drag that the
+  platform takes keeps its ID there. A drag that starts in the app replaces the
+  platform's one, whose drop, exit, end and closed source window then leave the
+  new drag alone. A payload goes out only with the drag that it was made for,
+  and a mouse up drops or ends only the drag that was active when it began.
 - `App::on_native_drop` still decides drops on Wayland only.
 
 ### X11 windows

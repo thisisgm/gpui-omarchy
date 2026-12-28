@@ -1701,6 +1701,8 @@ pub struct Window {
     modifiers: Modifiers,
     // The pointer leave taken at the start of a platform drag over this window, delivered when the drag leaves.
     held_drag_exit: Option<crate::MouseExitEvent>,
+    /// The drag that was active when the current mouse up began, the only one that it drops or ends.
+    pub(crate) released_drag_id: Option<u64>,
     capslock: Capslock,
     scale_factor: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
@@ -2995,6 +2997,7 @@ impl Window {
             mouse_hit_test: HitTest::default(),
             modifiers,
             held_drag_exit: None,
+            released_drag_id: None,
             capslock,
             scale_factor,
             bounds_observers: SingleSubscriberSet::new(),
@@ -7786,17 +7789,17 @@ impl Window {
             PlatformInput::FileDrop(file_drop) => match file_drop {
                 FileDropEvent::Entered { position, paths } => {
                     self.mouse_position = position;
-                    let source_window = self.handle.window_id();
-                    if !cx.restore_platform_drag(source_window) && cx.active_drag.is_none() {
-                        cx.active_drag = Some(AnyDrag {
+                    let window_id = self.handle.window_id();
+                    if !cx.restore_platform_drag(window_id) {
+                        let drag = AnyDrag {
                             value: Arc::new(paths.clone()),
                             view: cx.new(|_| paths).into(),
                             cursor_offset: self.mirror_point_in(position),
                             cursor_style: None,
                             external_payload_source: None,
                             external_at_start: false,
-                            receiving_window: Some(source_window),
-                        });
+                        };
+                        cx.begin_incoming_drag(drag, window_id);
                     }
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
@@ -7815,16 +7818,21 @@ impl Window {
                 FileDropEvent::Submit { position } => {
                     cx.activate(true);
                     self.mouse_position = position;
-                    PlatformInput::MouseUp(MouseUpEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers: self.own_drag_modifiers(cx),
-                        click_count: 1,
-                    })
+                    if cx.platform_may_drop_in(self.handle.window_id()) {
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers: self.own_drag_modifiers(cx),
+                            click_count: 1,
+                        })
+                    } else {
+                        // A mouse up would drop the app's own drag in place of the platform's.
+                        PlatformInput::FileDrop(FileDropEvent::Submit { position })
+                    }
                 }
                 FileDropEvent::Exited => {
                     if !cx.hand_restored_drag_to_platform(self.handle.window_id()) {
-                        cx.active_drag.take();
+                        cx.end_incoming_drag(self.handle.window_id());
                     }
                     self.refresh();
                     PlatformInput::FileDrop(FileDropEvent::Exited)
@@ -7899,6 +7907,7 @@ impl Window {
 
     /// A synchronous platform refusal leaves the drag in-app; a later compositor cancel ends it as Cancelled.
     pub fn start_keyboard_external_drag(&mut self, cx: &mut App) -> bool {
+        let drag_id = cx.active_drag_id();
         let Some(payload_source) = cx
             .active_drag
             .as_mut()
@@ -7909,7 +7918,10 @@ impl Window {
         let Some(payload) = payload_source(self, cx) else {
             return false;
         };
-        // The resolver had the App, so the drag it served may be gone; never start a native drag nothing owns.
+        // The resolver had the App, so the drag it served may be gone or replaced; its payload serves no other drag.
+        if cx.active_drag_id() != drag_id {
+            return false;
+        }
         let Some(drag) = cx.active_drag.as_mut() else {
             return false;
         };
@@ -7963,6 +7975,7 @@ impl Window {
         if !self.platform_window.can_start_external_drag() {
             return;
         }
+        let drag_id = cx.active_drag_id();
         let Some(drag) = cx.active_drag.as_mut() else {
             return;
         };
@@ -7973,7 +7986,10 @@ impl Window {
         let Some(payload) = payload_source(self, cx) else {
             return;
         };
-        // The resolver had the App, so the drag it served may be gone; never start a native drag nothing owns.
+        // The resolver had the App, so the drag it served may be gone or replaced; its payload serves no other drag.
+        if cx.active_drag_id() != drag_id {
+            return;
+        }
         let Some(drag) = cx.active_drag.as_mut() else {
             return;
         };
@@ -8150,6 +8166,8 @@ impl Window {
         }
 
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
+        let released_drag_id = cx.active_drag_id().filter(|_| event.is::<MouseUpEvent>());
+        let outer_released_drag_id = mem::replace(&mut self.released_drag_id, released_drag_id);
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
@@ -8188,6 +8206,7 @@ impl Window {
 
         self.mirror.event_scope = None;
         self.rendered_frame.mouse_listeners = mouse_listeners;
+        self.released_drag_id = outer_released_drag_id;
 
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {
@@ -8195,9 +8214,9 @@ impl Window {
                 // active drag can follow the mouse cursor.
                 self.refresh();
             } else if event.is::<MouseUpEvent>() {
-                // If this was a mouse up event, cancel the active drag and redraw
-                // the window.
-                cx.active_drag = None;
+                // If this was a mouse up event, cancel the drag that it released and
+                // redraw the window. A drag that a listener started stays.
+                cx.take_active_drag(released_drag_id);
                 self.refresh();
             }
         }
@@ -13930,6 +13949,351 @@ mod tests {
         assert_eq!(dragged(cx), Some(2));
         cx.update_window(window, |_, window, cx| assert!(cx.stop_active_drag(window)))
             .unwrap();
+    }
+
+    fn file_payload(path: &str) -> ExternalDragPayload {
+        ExternalDragPayload::Files(FileDragPaths::new([(PathBuf::from(path), false)]))
+    }
+
+    /// Starts an in-app drag of `path`, which can also go to the platform.
+    fn start_path_drag(cx: &mut App, path: &'static str) {
+        let view = cx.new(|_| Empty);
+        let payload: crate::ExternalDragPayloadSource =
+            Box::new(move |_, _| Some(file_payload(path)));
+        cx.start_drag(PathBuf::from(path), view, Point::default(), Some(payload));
+    }
+
+    fn dragged_path(cx: &mut TestAppContext) -> Option<PathBuf> {
+        cx.update(|cx| cx.active_drag.as_ref()?.value.downcast_ref().cloned())
+    }
+
+    fn stop_drag(cx: &mut App, window: AnyWindowHandle) {
+        window
+            .update(cx, |_, window, cx| cx.stop_active_drag(window))
+            .unwrap();
+    }
+
+    /// Runs its hook once, when it is drawn as the view of a drag.
+    struct HookDragView(Option<Box<dyn FnOnce(&mut Window, &mut App)>>);
+
+    impl Render for HookDragView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if let Some(hook) = self.0.take() {
+                hook(window, cx);
+            }
+            Empty
+        }
+    }
+
+    /// Draws `window` with a drag of `path` whose view calls `hook`.
+    fn draw_drag_view(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        path: &str,
+        hook: impl FnOnce(&mut Window, &mut App) + 'static,
+    ) {
+        cx.update(|cx| {
+            let view = cx.new(|_| HookDragView(Some(Box::new(hook))));
+            cx.start_drag(PathBuf::from(path), view, Point::default(), None);
+        });
+        draw(cx, window);
+    }
+
+    /// Lifts `/tmp/at-start` with the platform, then starts `/tmp/b` while another window is drawn.
+    fn replace_platform_drag(cx: &mut TestAppContext) -> AtStart {
+        let drag = lift_at_start(cx, true, true);
+        draw_with_predicate(cx, |cx| start_path_drag(cx, "/tmp/b"));
+        draw(cx, drag.window);
+        drag
+    }
+
+    fn end_drag(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        cx.update(|cx| stop_drag(cx, window));
+        assert_eq!(dragged_path(cx), None);
+    }
+
+    #[gpui::test]
+    fn a_replaced_platform_drag_does_not_drop_the_new_one(cx: &mut TestAppContext) {
+        let drag = replace_platform_drag(cx);
+        let position = point(px(30.), px(30.));
+        let submit = FileDropEvent::Submit { position };
+        input(cx, drag.window, submit.to_platform_input());
+        assert!(drag.drops.borrow().is_empty(), "the platform offered no b");
+        assert_eq!(dragged_path(cx), Some(PathBuf::from("/tmp/b")));
+
+        // A release of its own still drops the new drag.
+        draw(cx, drag.window);
+        let release = MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 1,
+        };
+        input(cx, drag.window, release.to_platform_input());
+        assert_eq!(*drag.drops.borrow(), [(PathBuf::from("/tmp/b"), false)]);
+        assert_eq!(dragged_path(cx), None);
+    }
+
+    #[gpui::test]
+    fn a_replaced_platform_drag_does_not_end_the_new_one(cx: &mut TestAppContext) {
+        let source = replace_platform_drag(cx).window;
+        let entered = FileDropEvent::Entered {
+            position: point(px(30.), px(30.)),
+            paths: ExternalPaths([PathBuf::from("/tmp/at-start")].into_iter().collect()),
+        };
+        for event in [FileDropEvent::Ended, FileDropEvent::Exited, entered] {
+            input(cx, source, event.clone().to_platform_input());
+            let b = Some(PathBuf::from("/tmp/b"));
+            assert_eq!(dragged_path(cx), b, "after {event:?}");
+        }
+        end_drag(cx, source);
+    }
+
+    #[gpui::test]
+    fn closing_the_source_of_a_replaced_drag_keeps_the_new_one(cx: &mut TestAppContext) {
+        let source = replace_platform_drag(cx).window;
+        close_window(cx, source);
+        assert_eq!(dragged_path(cx), Some(PathBuf::from("/tmp/b")));
+        let last = file_drop_window(cx, &Rc::default());
+        end_drag(cx, last);
+    }
+
+    #[gpui::test]
+    fn a_predicate_that_replaces_a_drag_and_closes_its_source_keeps_the_new_one(
+        cx: &mut TestAppContext,
+    ) {
+        let source = lift_at_start(cx, true, true).window;
+        draw_with_predicate(cx, move |cx| {
+            start_path_drag(cx, "/tmp/b");
+            remove_window(cx, source);
+        });
+        assert_eq!(dragged_path(cx), Some(PathBuf::from("/tmp/b")));
+        let last = file_drop_window(cx, &Rc::default());
+        end_drag(cx, last);
+    }
+
+    #[gpui::test]
+    fn a_replaced_platform_drag_that_comes_back_leaves_the_new_one(cx: &mut TestAppContext) {
+        let source = file_drop_window(cx, &Rc::default());
+        cx.update(|cx| {
+            start_path_drag(cx, "/tmp/a");
+            assert!(cx.hand_active_drag_to_platform(source.window_id(), false));
+            start_path_drag(cx, "/tmp/b");
+        });
+        drag_file_in(cx, source, "/tmp/a");
+        assert_eq!(dragged_path(cx), Some(PathBuf::from("/tmp/b")));
+        end_drag(cx, source);
+    }
+
+    #[gpui::test]
+    fn the_end_of_a_platform_drag_keeps_files_over_another_window(cx: &mut TestAppContext) {
+        let drops = Rc::default();
+        let source = file_drop_window(cx, &drops);
+        let target = file_drop_window(cx, &drops);
+        cx.update(|cx| {
+            start_path_drag(cx, "/tmp/a");
+            assert!(cx.hand_active_drag_to_platform(source.window_id(), false));
+        });
+        // The first drag was dropped in another app, which reports the end late.
+        drag_file_in(cx, target, "/tmp/next");
+        file_drop_event(cx, source, FileDropEvent::Ended);
+        drop_file(cx, target);
+        assert_eq!(*drops.borrow(), [PathBuf::from("/tmp/next")]);
+    }
+
+    #[gpui::test]
+    fn a_platform_drag_that_skips_its_exit_drops_files_in_the_next_window(cx: &mut TestAppContext) {
+        let drops = Rc::default();
+        let source = file_drop_window(cx, &drops);
+        let target = file_drop_window(cx, &drops);
+        cx.update(|cx| {
+            start_path_drag(cx, "/tmp/a");
+            assert!(cx.keep_active_drag_with_platform(source.window_id(), false));
+        });
+        drag_file_in(cx, target, "/tmp/a");
+        file_drop_event(cx, source, FileDropEvent::Exited);
+        drop_file(cx, target);
+        assert_eq!(*drops.borrow(), [PathBuf::from("/tmp/a")]);
+        file_drop_event(cx, source, FileDropEvent::Ended);
+        assert!(!cx.update(|cx| cx.has_active_drag()));
+    }
+
+    /// Replaces the active drag with `/tmp/2` and gives that one to the platform.
+    fn hand_over_new_drag(window: &mut Window, cx: &mut App) {
+        start_path_drag(cx, "/tmp/2");
+        assert!(window.start_keyboard_external_drag(cx));
+    }
+
+    fn assert_new_drag_is_with_platform(cx: &mut TestAppContext, source: AnyWindowHandle) {
+        assert!(!cx.update(|cx| cx.has_active_drag()), "drag 1 came back");
+        drag_file_in(cx, source, "/tmp/2");
+        assert_eq!(dragged_path(cx), Some(PathBuf::from("/tmp/2")));
+        file_drop_event(cx, source, FileDropEvent::Ended);
+        assert_eq!(dragged_path(cx), None);
+    }
+
+    #[gpui::test]
+    fn a_predicate_that_gives_the_platform_a_new_drag_ends_the_old_one(cx: &mut TestAppContext) {
+        let source = file_drop_window(cx, &Rc::default());
+        cx.test_window(source).set_start_external_drag_result(true);
+        cx.update(|cx| start_path_drag(cx, "/tmp/1"));
+        draw_with_predicate(cx, move |cx| {
+            source
+                .update(cx, |_, window, cx| hand_over_new_drag(window, cx))
+                .unwrap()
+        });
+        assert_new_drag_is_with_platform(cx, source);
+    }
+
+    #[gpui::test]
+    fn a_drag_view_that_gives_the_platform_a_new_drag_ends_the_old_one(cx: &mut TestAppContext) {
+        let source = file_drop_window(cx, &Rc::default());
+        cx.test_window(source).set_start_external_drag_result(true);
+        draw_drag_view(cx, source, "/tmp/1", hand_over_new_drag);
+        assert_new_drag_is_with_platform(cx, source);
+    }
+
+    #[gpui::test]
+    fn a_predicate_that_stops_the_drag_ends_it(cx: &mut TestAppContext) {
+        let window = file_drop_window(cx, &Rc::default());
+        cx.update(|cx| start_path_drag(cx, "/tmp/1"));
+        draw_with_predicate(cx, move |cx| stop_drag(cx, window));
+        assert_eq!(dragged_path(cx), None);
+    }
+
+    #[gpui::test]
+    fn a_predicate_that_stops_dragged_files_ends_them(cx: &mut TestAppContext) {
+        let window = file_drop_window(cx, &Rc::default());
+        drag_file_in(cx, window, "/tmp/files");
+        draw_with_predicate(cx, move |cx| stop_drag(cx, window));
+        assert!(!cx.update(|cx| cx.has_active_drag()));
+    }
+
+    #[gpui::test]
+    fn a_predicate_that_starts_and_stops_a_new_drag_ends_both(cx: &mut TestAppContext) {
+        let window = file_drop_window(cx, &Rc::default());
+        cx.update(|cx| start_path_drag(cx, "/tmp/1"));
+        draw_with_predicate(cx, move |cx| {
+            start_path_drag(cx, "/tmp/2");
+            stop_drag(cx, window);
+        });
+        assert_eq!(dragged_path(cx), None);
+    }
+
+    #[gpui::test]
+    fn a_drag_view_that_stops_the_drag_ends_it(cx: &mut TestAppContext) {
+        let window = file_drop_window(cx, &Rc::default());
+        draw_drag_view(cx, window, "/tmp/1", |window, cx| {
+            cx.stop_active_drag(window);
+        });
+        assert_eq!(dragged_path(cx), None);
+    }
+
+    /// Starts a drag of `/tmp/1` whose payload callback replaces it with a drag of `/tmp/2`.
+    fn start_drag_replaced_by_its_payload(cx: &mut App) {
+        let view = cx.new(|_| Empty);
+        let payload: crate::ExternalDragPayloadSource = Box::new(|_, cx| {
+            start_path_drag(cx, "/tmp/2");
+            Some(file_payload("/tmp/1"))
+        });
+        let path = PathBuf::from("/tmp/1");
+        cx.start_drag(path, view, Point::default(), Some(payload));
+    }
+
+    fn assert_offered_only_the_new_drag(payloads: &[ExternalDragPayload]) {
+        let [ExternalDragPayload::Files(files)] = payloads else {
+            panic!("expected one file payload, got {}", payloads.len());
+        };
+        assert_eq!(files.entries(), [(PathBuf::from("/tmp/2"), false)]);
+    }
+
+    #[gpui::test]
+    fn a_keyboard_payload_never_goes_out_with_a_newer_drag(cx: &mut TestAppContext) {
+        for accepted in [false, true] {
+            let window = file_drop_window(cx, &Rc::default());
+            cx.test_window(window)
+                .set_start_external_drag_result(accepted);
+            cx.update_window(window, |_, window, cx| {
+                start_drag_replaced_by_its_payload(cx);
+                assert!(!window.start_keyboard_external_drag(cx));
+                assert_eq!(window.start_keyboard_external_drag(cx), accepted);
+                assert!(window.cancel_drag(cx));
+            })
+            .unwrap();
+            assert_offered_only_the_new_drag(&cx.test_window(window).keyboard_drag_payloads());
+        }
+    }
+
+    #[gpui::test]
+    fn a_pointer_payload_never_goes_out_with_a_newer_drag(cx: &mut TestAppContext) {
+        for accepted in [false, true] {
+            let window = file_drop_window(cx, &Rc::default());
+            cx.test_window(window)
+                .set_start_external_drag_result(accepted);
+            cx.update(start_drag_replaced_by_its_payload);
+            for new_drag_is_here in [true, !accepted] {
+                let leave = MouseMoveEvent {
+                    position: point(px(-1.), px(10.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                };
+                input(cx, window, leave.to_platform_input());
+                let here = dragged_path(cx) == Some(PathBuf::from("/tmp/2"));
+                assert_eq!(here, new_drag_is_here);
+            }
+            assert_offered_only_the_new_drag(&cx.test_window(window).external_drag_payloads());
+            cx.update_window(window, |_, window, cx| assert!(window.cancel_drag(cx)))
+                .unwrap();
+        }
+    }
+
+    /// Its inner target refuses every drop. The refusal of a release also starts a drag of `/tmp/b`.
+    struct ReplacingDropView {
+        releasing: Rc<Cell<bool>>,
+        drops: Rc<RefCell<Vec<PathBuf>>>,
+    }
+
+    impl Render for ReplacingDropView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (releasing, drops) = (self.releasing.clone(), self.drops.clone());
+            let inner =
+                div()
+                    .size_full()
+                    .on_drop(|_: &PathBuf, _, _| {})
+                    .can_drop(move |_, _, cx| {
+                        if releasing.take() {
+                            start_path_drag(cx, "/tmp/b");
+                        }
+                        false
+                    });
+            div()
+                .size_full()
+                .on_drop(move |path: &PathBuf, _, _| drops.borrow_mut().push(path.clone()))
+                .child(inner)
+        }
+    }
+
+    #[gpui::test]
+    fn a_drop_neither_delivers_nor_ends_a_drag_that_starts_during_it(cx: &mut TestAppContext) {
+        let (releasing, drops) = (Rc::new(Cell::new(false)), Rc::default());
+        let view = ReplacingDropView {
+            releasing: releasing.clone(),
+            drops: Rc::clone(&drops),
+        };
+        let window: AnyWindowHandle = cx.add_window(move |_, _| view).into();
+        cx.update(|cx| {
+            start_path_drag(cx, "/tmp/a");
+            assert!(cx.keep_active_drag_with_platform(window.window_id(), false));
+        });
+        draw(cx, window);
+        releasing.set(true);
+        let position = point(px(30.), px(30.));
+        let submit = FileDropEvent::Submit { position };
+        input(cx, window, submit.to_platform_input());
+        assert!(!releasing.get(), "the predicate did not run");
+        assert!(drops.borrow().is_empty(), "the platform offered no b");
+        assert_eq!(dragged_path(cx), Some(PathBuf::from("/tmp/b")));
+        end_drag(cx, window);
     }
 
     struct FocusForwarder {

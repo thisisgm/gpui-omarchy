@@ -3018,10 +3018,11 @@ impl Interactivity {
                         let drag_state_type = drag.value.as_ref().type_id();
                         for (drop_state_type, listener) in &drop_listeners {
                             if *drop_state_type == drag_state_type {
-                                let drag = cx
-                                    .active_drag
-                                    .take()
-                                    .expect("checked for type drag state type above");
+                                // A listener may have replaced the drag that this release drops.
+                                let Some(drag) = cx.take_active_drag(window.released_drag_id)
+                                else {
+                                    break;
+                                };
 
                                 let mut can_drop = true;
                                 if let Some(predicate) = &can_drop_predicate {
@@ -3106,7 +3107,7 @@ impl Interactivity {
                                     })
                                         as ExternalDragPayloadSource
                                 });
-                            cx.active_drag = Some(AnyDrag {
+                            cx.begin_drag(AnyDrag {
                                 view: drag,
                                 value: listener.value,
                                 cursor_offset,
@@ -3114,7 +3115,6 @@ impl Interactivity {
                                 external_at_start: listener.external_at_start
                                     && external_payload_source.is_some(),
                                 external_payload_source,
-                                receiving_window: None,
                             });
                             pending_mouse_down.take();
                             window.refresh();
