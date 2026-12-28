@@ -2596,6 +2596,7 @@ pub struct PlatformInputHandler {
     handler: Box<dyn InputHandler>,
     focus_id: Option<crate::FocusId>,
     pub(crate) mirror_scope: Option<usize>,
+    pub(crate) present_map: Option<crate::window::PresentMap>,
 }
 
 #[expect(missing_docs)]
@@ -2613,6 +2614,7 @@ impl PlatformInputHandler {
             handler,
             focus_id: None,
             mirror_scope: None,
+            present_map: None,
         }
     }
 
@@ -2712,12 +2714,24 @@ impl PlatformInputHandler {
             .ok();
     }
 
+    fn painted_bounds(
+        bounds: Bounds<Pixels>,
+        window: &Window,
+        mirror_scope: Option<usize>,
+        present_map: Option<crate::window::PresentMap>,
+    ) -> Bounds<Pixels> {
+        let bounds = window.mirror_bounds_out_for_scope(bounds, mirror_scope);
+        present_map.map_or(bounds, |map| map.bounds(bounds))
+    }
+
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
             .update(|window, cx| {
                 self.handler
                     .bounds_for_range(range_utf16, window, cx)
-                    .map(|bounds| window.mirror_bounds_out_for_scope(bounds, self.mirror_scope))
+                    .map(|bounds| {
+                        Self::painted_bounds(bounds, window, self.mirror_scope, self.present_map)
+                    })
             })
             .ok()
             .flatten()
@@ -2788,7 +2802,9 @@ impl PlatformInputHandler {
         Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
             self.handler
                 .bounds_for_range(range, window, cx)
-                .map(|bounds| window.mirror_bounds_out_for_scope(bounds, self.mirror_scope))
+                .map(|bounds| {
+                    Self::painted_bounds(bounds, window, self.mirror_scope, self.present_map)
+                })
         })
     }
 
@@ -2804,7 +2820,7 @@ impl PlatformInputHandler {
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
             .update(|window, cx| {
-                let point = window.mirror_point_for_scope(point, self.mirror_scope);
+                let point = window.text_input_point(point, self.mirror_scope, self.present_map);
                 self.handler.character_index_for_point(point, window, cx)
             })
             .ok()

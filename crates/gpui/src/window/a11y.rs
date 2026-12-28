@@ -137,6 +137,11 @@ enum FocusRecord {
     Focusable(NodeId, FocusId),
     Focus(NodeId),
     ActiveDescendant(NodeId, NodeId),
+    ReadChildrenFirst {
+        before: NodeId,
+        first: NodeId,
+        count: usize,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -503,8 +508,52 @@ impl A11y {
                         .push(FocusRecord::ActiveDescendant(id, ancestor));
                     self.apply_active_descendant(id, ancestor);
                 }
+                FocusRecord::ReadChildrenFirst {
+                    before,
+                    first,
+                    count,
+                } => {
+                    self.read_children_first(before, first, count);
+                }
             }
         }
+    }
+
+    pub(crate) fn child_count(&self) -> usize {
+        self.nodes
+            .nodes_stack
+            .last()
+            .map_or(0, |node| node.children().len())
+    }
+
+    pub(crate) fn read_tail_children_first(&mut self, start: usize, tail: usize) {
+        let Some(parent) = self.nodes.nodes_stack.last() else {
+            return;
+        };
+        let children = parent.children();
+        if start < tail && tail < children.len() {
+            self.read_children_first(children[start], children[tail], children.len() - tail);
+        }
+    }
+
+    fn read_children_first(&mut self, before: NodeId, first: NodeId, count: usize) {
+        if let Some(parent) = self.nodes.nodes_stack.last_mut() {
+            let children = parent.children();
+            if let Some(start) = children.iter().position(|id| *id == before)
+                && let Some(tail) = children.iter().position(|id| *id == first)
+                && start < tail
+                && tail + count <= children.len()
+            {
+                let mut children = children.to_vec();
+                children[start..tail + count].rotate_left(tail - start);
+                parent.set_children(children);
+            }
+        }
+        self.focus_records.push(FocusRecord::ReadChildrenFirst {
+            before,
+            first,
+            count,
+        });
     }
 
     pub(crate) fn paint_index(&self) -> usize {

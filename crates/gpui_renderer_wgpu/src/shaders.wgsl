@@ -1512,7 +1512,6 @@ struct PolychromeSprite {
     bounds: Bounds,
     content_mask: Bounds,
     corner_radii: Corners,
-    edge_fade: vec4<f32>,
 }
 
 
@@ -1528,7 +1527,6 @@ struct PolySpriteVarying {
     @location(4) @interpolate(flat) bounds: vec4<f32>,
     @location(5) @interpolate(flat) corner_radii: vec4<f32>,
     @location(6) @interpolate(flat) grayscale: u32,
-    @location(7) @interpolate(flat) edge_fade: vec4<f32>,
 }
 
 // The texture coordinates of the centers of a tile's first and last texels. Sampling between
@@ -1556,7 +1554,6 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
     out.corner_radii = corners_to_vec4(sprite.corner_radii);
     out.grayscale = sprite.grayscale;
-    out.edge_fade = sprite.edge_fade;
     return out;
 }
 
@@ -1566,10 +1563,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     var color = textureSample(t_sprite, s_sprite, tile_position);
-    var opacity = input.opacity;
-    if (input.edge_fade.z > 0.0 || input.edge_fade.w > 0.0) {
-        opacity *= text_edge_coverage(input.position.x, input.edge_fade);
-    }
+    let opacity = input.opacity;
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, opacity);
     }

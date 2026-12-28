@@ -856,7 +856,6 @@ impl Primitive {
                 (&mut sprite.bounds, &mut sprite.content_mask)
             }
             Self::PolychromeSprite(sprite) => {
-                scale_text_fade(&mut sprite.edge_fade, scale, offset.x.0);
                 sprite.corner_radii = sprite.corner_radii.map(|radius| *radius * scale);
                 (&mut sprite.bounds, &mut sprite.content_mask)
             }
@@ -895,10 +894,7 @@ impl Primitive {
                 sprite.transformation = sprite.transformation.moved(delta);
                 (&mut sprite.bounds, &mut sprite.content_mask)
             }
-            Self::PolychromeSprite(sprite) => {
-                scale_text_fade(&mut sprite.edge_fade, 1., delta.x.0);
-                (&mut sprite.bounds, &mut sprite.content_mask)
-            }
+            Self::PolychromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
             Self::Surface(surface) => (&mut surface.bounds, &mut surface.content_mask),
             Self::NativeView(view) => (&mut view.bounds, &mut view.content_mask),
             Self::BackdropBlur(blur) => (&mut blur.bounds, &mut blur.content_mask),
@@ -1653,7 +1649,6 @@ pub struct PolychromeSprite {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
-    pub edge_fade: [f32; 4],
 }
 
 impl From<PolychromeSprite> for Primitive {

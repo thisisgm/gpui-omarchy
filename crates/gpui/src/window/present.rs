@@ -148,27 +148,11 @@ impl Window {
         })
     }
 
-    pub(super) fn presented_pointer_map(&self, position: Point<Pixels>) -> Option<PresentMap> {
+    pub(super) fn presented_pointer_map(&self) -> Option<PresentMap> {
         if let Some(dispatch) = self.mouse_dispatch_for_read() {
             return dispatch.present;
         }
-        self.present_scope.map(|scope| scope.map).or_else(|| {
-            let frame = self.pointer_for_read();
-            if frame.presented_hitboxes.is_empty() {
-                return None;
-            }
-            let hitbox = self
-                .pointer_capture_for_read()
-                .map(|capture| capture.hitbox)
-                .or_else(|| {
-                    if position == self.pointer_position_for_read() {
-                        self.pointer_hits_for_read().ids.first().copied()
-                    } else {
-                        frame.hit_test(position).ids.first().copied()
-                    }
-                })?;
-            frame.presented_hitboxes.get(&hitbox).map(|scope| scope.map)
-        })
+        self.present_scope.map(|scope| scope.map)
     }
 
     pub(super) fn present_scroll_delta(&self, delta: ScrollDelta) -> ScrollDelta {

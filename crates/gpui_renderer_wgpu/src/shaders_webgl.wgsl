@@ -283,6 +283,5 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
         read_bounds(&cursor),
         read_bounds(&cursor),
         read_corners(&cursor),
-        vec4<f32>(read_f32(&cursor), read_f32(&cursor), read_f32(&cursor), read_f32(&cursor)),
     );
 }

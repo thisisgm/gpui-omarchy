@@ -4744,7 +4744,6 @@ mod tests {
         for (tile, x) in [(red, 0.), (blue, 64.)] {
             let bounds = solid_quad(x, 0., 64., 64., gpui::black()).bounds;
             scene.insert_primitive(PolychromeSprite {
-                edge_fade: [0.; 4],
                 order: 0,
                 pad: 0,
                 tile,
@@ -5226,7 +5225,6 @@ mod tests {
         }
         let bounds = solid_quad(20.0, 2.0, 4.0, 4.0, gpui::red()).bounds;
         scene.insert_primitive(PolychromeSprite {
-            edge_fade: [0.; 4],
             order: 1,
             pad: 0,
             tile,
@@ -5305,7 +5303,6 @@ mod tests {
             let x = (index % 4) as f32 * size;
             let bounds = solid_quad(x, 32., size, size, gpui::red()).bounds;
             scene.insert_primitive(PolychromeSprite {
-                edge_fade: [0.; 4],
                 order: 1,
                 pad: 0,
                 tile: *tile,
@@ -5451,7 +5448,6 @@ mod tests {
         let bounds = solid_quad(0.0, 0.0, width as f32, height as f32, gpui::red()).bounds;
         let mut scene = Scene::default();
         scene.insert_primitive(PolychromeSprite {
-            edge_fade: [0.; 4],
             order: 0,
             pad: 0,
             tile,
@@ -5500,7 +5496,6 @@ mod tests {
         let bounds = solid_quad(2.0, 2.0, 4.0, 4.0, gpui::red()).bounds;
         let mut scene = Scene::default();
         scene.insert_primitive(PolychromeSprite {
-            edge_fade: [0.; 4],
             order: 0,
             pad: 0,
             tile,
@@ -5691,7 +5686,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 32 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 32 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
     }
 
     #[test]

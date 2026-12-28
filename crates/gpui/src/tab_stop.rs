@@ -24,6 +24,7 @@ pub enum TabStopOperation {
     Insert(FocusHandle),
     Group(TabIndex),
     GroupEnd,
+    ReadTailFirst { preceding: usize, tail: usize },
 }
 
 impl TabStopOperation {
@@ -48,6 +49,7 @@ struct TabStopNode {
     path: TabStopPath,
     /// index into the backing array of nodes. Corresponds to insertion order
     node_insertion_index: usize,
+    reading_order_index: usize,
 
     /// Whether this node is a tab stop
     tab_stop: bool,
@@ -57,7 +59,7 @@ impl Ord for TabStopNode {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.path
             .cmp(&other.path)
-            .then(self.node_insertion_index.cmp(&other.node_insertion_index))
+            .then(self.reading_order_index.cmp(&other.reading_order_index))
     }
 }
 
@@ -77,6 +79,7 @@ impl TabStopMap {
         self.sorted = false;
         self.nodes.push(TabStopNode {
             node_insertion_index: self.insertion_history.len() - 1,
+            reading_order_index: self.insertion_history.len() - 1,
             tab_stop: focus_handle.tab_stop,
             path,
         });
@@ -170,12 +173,41 @@ impl TabStopMap {
         self.sorted = true;
     }
 
+    /// Visit a trailing subtree first while keeping its recorded paint range intact.
+    pub(crate) fn read_tail_first(&mut self, start: usize, tail_start: usize) {
+        let end = self.insertion_history.len();
+        if start == tail_start || tail_start == end {
+            return;
+        }
+        let preceding = tail_start - start;
+        let tail = end - tail_start;
+        // Paint appends nodes in insertion order. Focus traversal sorts only the
+        // rendered frame, never the frame receiving these operations.
+        debug_assert!(!self.sorted);
+        for node in self.nodes.iter_mut().rev() {
+            if node.node_insertion_index < start {
+                break;
+            }
+            if node.reading_order_index < tail_start {
+                node.reading_order_index += tail;
+            } else {
+                node.reading_order_index -= preceding;
+            }
+        }
+        self.insertion_history
+            .push(TabStopOperation::ReadTailFirst { preceding, tail });
+    }
+
     pub fn replay(&mut self, nodes: &[TabStopOperation]) {
         for node in nodes {
             match node {
                 TabStopOperation::Insert(focus_handle) => self.insert(focus_handle),
                 TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
                 TabStopOperation::GroupEnd => self.end_group(),
+                TabStopOperation::ReadTailFirst { preceding, tail } => {
+                    let tail_start = self.insertion_history.len() - tail;
+                    self.read_tail_first(tail_start - preceding, tail_start);
+                }
             }
         }
     }

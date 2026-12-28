@@ -1,6 +1,11 @@
 use crate::{Bounds, Pixels};
 
-pub(super) fn text_edge_fade(clip: Bounds<Pixels>, row: Bounds<Pixels>, width: Pixels) -> [f32; 4] {
+pub(super) fn text_edge_fade(
+    clip: Bounds<Pixels>,
+    row: Bounds<Pixels>,
+    width: Pixels,
+    tolerance: Pixels,
+) -> [f32; 4] {
     if width.0.is_nan() {
         return [0.; 4];
     }
@@ -9,8 +14,8 @@ pub(super) fn text_edge_fade(clip: Bounds<Pixels>, row: Bounds<Pixels>, width: P
         return [0.; 4];
     }
 
-    let left = row.left() < clip.left();
-    let right = row.right() > clip.right();
+    let left = row.left() < clip.left() - tolerance;
+    let right = row.right() > clip.right() + tolerance;
     if !left && !right {
         return [0.; 4];
     }

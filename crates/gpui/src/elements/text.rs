@@ -1,8 +1,8 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
@@ -609,6 +609,7 @@ struct TextLayoutInner {
     fade_width_limit: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
+    fade_alignment: Cell<Option<(TextAlign, bool)>>,
 }
 
 /// What a text element's size depends on, and where its measurement is stored for
@@ -808,6 +809,7 @@ impl TextMeasure {
                 fade_width_limit,
                 size: Some(size),
                 bounds: None,
+                fade_alignment: Cell::new(None),
             });
         }
         size
@@ -833,7 +835,17 @@ impl TextLayoutInner {
             fade_width_limit: self.fade_width_limit,
             size: self.size,
             bounds: None,
+            fade_alignment: Cell::new(None),
         }
+    }
+
+    fn row_x_offset(&self, line: &WrappedLine, y: Pixels, bounds: Bounds<Pixels>) -> Pixels {
+        let Some((align, align_fade)) = self.fade_alignment.get() else {
+            return Pixels::ZERO;
+        };
+        let width = bounds.size.width;
+        let align = line.faded_alignment(align, Some(width), self.line_height, align_fade);
+        line.row_x_offset((y / self.line_height) as usize, align, width)
     }
 }
 
@@ -956,8 +968,14 @@ impl TextLayout {
             }
         };
         if let Some(TextOverflow::Fade(width)) = text_style.text_overflow {
-            window.with_text_fade(bounds, width, paint);
+            window.with_text_fade(bounds, width, |window| {
+                element_state
+                    .fade_alignment
+                    .set(Some((text_style.text_align, window.align_faded_text())));
+                paint(window);
+            });
         } else {
+            element_state.fade_alignment.set(None);
             paint(window);
         }
         Ok(())
@@ -986,7 +1004,9 @@ impl TextLayout {
                 line_origin.y = line_bottom;
                 line_start_ix += line.len() + 1;
             } else {
-                let position_within_line = position - line_origin;
+                let mut position_within_line = position - line_origin;
+                position_within_line.x -=
+                    element_state.row_x_offset(line, position_within_line.y, bounds);
                 match line.index_for_position(position_within_line, line_height) {
                     Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
                     Err(index_within_line) => return Err(line_start_ix + index_within_line),
@@ -1021,7 +1041,9 @@ impl TextLayout {
                 continue;
             } else {
                 let ix_within_line = index - line_start_ix;
-                return Some(line_origin + line.position_for_index(ix_within_line, line_height)?);
+                let mut position = line.position_for_index(ix_within_line, line_height)?;
+                position.x += element_state.row_x_offset(line, position.y, bounds);
+                return Some(line_origin + position);
             }
         }
 
@@ -1268,6 +1290,8 @@ impl Element for InteractiveText {
         window: &mut Window,
         cx: &mut App,
     ) {
+        self.text
+            .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
         let current_view = window.current_view();
         let text_layout = self.text.layout().clone();
         window.with_element_state::<InteractiveTextState, _>(
@@ -1349,12 +1373,13 @@ impl Element for InteractiveText {
 
                 if let Some(tooltip_builder) = self.tooltip_builder.clone() {
                     let active_tooltip = interactive_state.active_tooltip.clone();
+                    let source = hitbox.id;
                     let build_tooltip = Rc::new({
                         let tooltip_is_hoverable = false;
                         let text_layout = text_layout.clone();
                         move |window: &mut Window, cx: &mut App| {
                             text_layout
-                                .index_for_position(window.mouse_position())
+                                .index_for_position(window.mouse_position_for_hitbox(source))
                                 .ok()
                                 .and_then(|position| tooltip_builder(position, window, cx))
                                 .map(|view| (view, tooltip_is_hoverable))
@@ -1367,10 +1392,9 @@ impl Element for InteractiveText {
                         let text_layout = text_layout.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .is_ok()
-                                && source_bounds.contains(&window.mouse_position())
+                            let position = window.mouse_position_for_hitbox(source);
+                            text_layout.index_for_position(position).is_ok()
+                                && source_bounds.contains(&position)
                                 && pending_mouse_down.get().is_none()
                         }
                     });
@@ -1399,9 +1423,6 @@ impl Element for InteractiveText {
                         window,
                     );
                 }
-
-                self.text
-                    .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
 
                 ((), interactive_state)
             },

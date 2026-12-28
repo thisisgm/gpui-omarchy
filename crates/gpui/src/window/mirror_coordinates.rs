@@ -23,10 +23,28 @@ impl Window {
         owner: Option<usize>,
         scroll: bool,
     ) -> (Point<Pixels>, bool) {
+        self.mirror_coordinates_with_map(position, owner, scroll, self.presented_pointer_map())
+    }
+
+    pub(crate) fn text_input_point(
+        &self,
+        position: Point<Pixels>,
+        owner: Option<usize>,
+        present_map: Option<PresentMap>,
+    ) -> Point<Pixels> {
+        self.mirror_coordinates_with_map(position, owner, false, present_map)
+            .0
+    }
+
+    fn mirror_coordinates_with_map(
+        &self,
+        position: Point<Pixels>,
+        owner: Option<usize>,
+        scroll: bool,
+        present_map: Option<PresentMap>,
+    ) -> (Point<Pixels>, bool) {
         let frame = self.pointer_for_read();
-        let logical = self
-            .presented_pointer_map(position)
-            .map_or(position, |map| map.inverse(position));
+        let logical = present_map.map_or(position, |map| map.inverse(position));
         if !frame.mirror_input.enabled {
             return (logical, true);
         }
@@ -45,6 +63,21 @@ impl Window {
             hits,
         );
         (point, unmirrored)
+    }
+
+    pub(crate) fn mouse_position_for_hitbox(&self, hitbox: HitboxId) -> Point<Pixels> {
+        let frame = self.pointer_for_read();
+        let Some(scope) = frame.presented_hitboxes.get(&hitbox) else {
+            return self.mouse_position();
+        };
+        let owner = frame.mirror_input.hit_scope(&frame.hitboxes, hitbox);
+        self.mirror_coordinates_with_map(
+            self.pointer_position_for_read(),
+            owner,
+            false,
+            Some(scope.map),
+        )
+        .0
     }
 
     pub(crate) fn record_mirror_quad(&mut self, logical: Bounds<ScaledPixels>, quad: Quad) {

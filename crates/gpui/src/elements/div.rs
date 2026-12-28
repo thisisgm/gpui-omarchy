@@ -2584,7 +2584,7 @@ impl Interactivity {
                                 element_state
                                     .tooltip_source_bounds
                                     .get_or_insert_with(Default::default)
-                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                                    .set(window.tooltip_source_bounds(&hitbox));
                             }
 
                             let scroll_offset =
@@ -3094,7 +3094,8 @@ impl Interactivity {
                                 let origin = window
                                     .rendered_hitbox_bounds(hitbox_id)
                                     .map_or(mouse_down.position, |bounds| bounds.origin);
-                                let cursor_offset = event.position - origin;
+                                let cursor_offset =
+                                    window.presented_drag_offset(event.position - origin);
                                 let drag = (listener.render)(
                                     listener.value.as_ref(),
                                     cursor_offset,
@@ -3325,9 +3326,9 @@ impl Interactivity {
                     move |window: &Window| {
                         !window.last_input_was_keyboard()
                             && pending_mouse_down.borrow().is_none()
-                            && source_bounds.as_ref().is_some_and(|bounds| {
-                                bounds.get().contains(&window.mouse_position())
-                            })
+                            && source_bounds
+                                .as_ref()
+                                .is_some_and(|bounds| window.is_over_tooltip_source(bounds.get()))
                     }
                 });
                 let check_is_hovered = Rc::new({
@@ -3746,7 +3747,7 @@ pub struct InteractiveElementState {
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
     /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
     /// or visible tooltip is still hovered after the element has moved.
-    tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
+    tooltip_source_bounds: Option<Rc<Cell<crate::window::TooltipSourceBounds>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
 }
 
@@ -4061,7 +4062,7 @@ fn show_tooltip(
         ActiveTooltip::Visible {
             tooltip: AnyTooltip {
                 view,
-                mouse_position: window.mouse_position(),
+                mouse_position: window.tooltip_anchor(),
                 check_visible_and_update: Rc::new(move |tooltip_bounds, window, cx| {
                     if long_press_tooltip_active
                         .as_ref()

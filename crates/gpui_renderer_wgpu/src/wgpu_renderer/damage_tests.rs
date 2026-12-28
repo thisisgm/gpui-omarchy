@@ -203,7 +203,6 @@ impl Ui {
         }
         if let Some(tile) = self.image {
             scene.insert_primitive(PolychromeSprite {
-                edge_fade: [0.; 4],
                 order: 0,
                 pad: 0,
                 tile,
@@ -986,7 +985,6 @@ fn uploaded_images(atlas: &WgpuAtlas, count: usize) -> anyhow::Result<Scene> {
             .expect("the builder always returns a tile");
         let (column, row) = (index % 64, index / 64);
         scene.insert_primitive(PolychromeSprite {
-            edge_fade: [0.; 4],
             order: 0,
             pad: 0,
             tile,

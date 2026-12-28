@@ -603,7 +603,7 @@ impl<E: Element> Drawable<E> {
                 if let Some(a11y_node_id) = a11y_node_id {
                     window
                         .a11y
-                        .record_painted_bounds(a11y_node_id, window.mirror_frame_bounds(bounds));
+                        .record_painted_bounds(a11y_node_id, window.painted_bounds(bounds));
                     if let Some(a11y_index) = a11y_node_index {
                         window.update_a11y_bounds_for_mirror_unit(a11y_index, a11y_node_id, bounds);
                     }

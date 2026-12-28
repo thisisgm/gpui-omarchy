@@ -1,0 +1,965 @@
+#![cfg(feature = "test-support")]
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+use core::prelude::v1::test;
+use gpui::{prelude::*, *};
+use image::RgbaImage;
+
+const BLUE: u32 = 0x3080c0;
+const RED: u32 = 0xff0000;
+
+type Build = Box<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
+struct Root(Build);
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        (self.0)(window, cx)
+    }
+}
+
+struct Harness {
+    app: HeadlessAppContext,
+    handle: WindowHandle<Root>,
+}
+
+impl Harness {
+    fn new(
+        width: f32,
+        height: f32,
+        build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        let mut app = HeadlessAppContext::with_platform(
+            gpui_visual_tests::text_system().unwrap(),
+            Arc::new(()),
+            gpui_platform::current_headless_renderer,
+        );
+        let handle = app
+            .open_window(size(px(width), px(height)), |window, cx| {
+                window.set_a11y_inspected(true);
+                cx.new(|_| Root(Box::new(build)))
+            })
+            .unwrap();
+        app.simulate_window_scale_factor_change(handle.into(), 1.);
+        let mut harness = Self { app, handle };
+        harness.draw();
+        harness
+    }
+
+    fn window<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        self.app
+            .update_window(self.handle.into(), |_, window, cx| f(window, cx))
+            .unwrap()
+    }
+
+    fn draw(&mut self) {
+        self.window(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    fn redraw_root(&mut self) {
+        let handle = self.handle;
+        self.app
+            .update(|cx| handle.update(cx, |_, _, cx| cx.notify()).unwrap());
+        self.window(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn screenshot(&mut self) -> RgbaImage {
+        self.app.capture_screenshot(self.handle.into()).unwrap()
+    }
+
+    fn dispatch(&mut self, event: PlatformInput) {
+        self.window(|window, cx| window.dispatch_event(event, cx));
+        self.draw();
+    }
+
+    fn move_pointer(&mut self, x: f32, y: f32, pressed: bool) {
+        self.dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(x), px(y)),
+            pressed_button: pressed.then_some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        }));
+    }
+
+    fn down(&mut self, x: f32, y: f32) {
+        self.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+            position: point(px(x), px(y)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }));
+    }
+
+    fn up(&mut self, x: f32, y: f32) {
+        self.dispatch(PlatformInput::MouseUp(MouseUpEvent {
+            position: point(px(x), px(y)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }));
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.move_pointer(x, y, false);
+        self.down(x, y);
+        self.up(x, y);
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.window(|window, _| window.remove_window());
+        }
+    }
+}
+
+fn at(x: f32, y: f32, width: f32, height: f32) -> Div {
+    div()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(width))
+        .h(px(height))
+}
+
+fn scaled(scale: f32, element: impl IntoElement) -> impl IntoElement {
+    present_transform(
+        PresentTransform {
+            scale,
+            origin: Point::default(),
+        },
+        element,
+    )
+}
+
+fn white_root() -> Div {
+    div().size_full().bg(rgb(0xffffff))
+}
+
+fn color_rows(image: &RgbaImage, color: u32) -> Vec<u32> {
+    let target = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
+    image
+        .rows()
+        .enumerate()
+        .filter(|(_, row)| row.clone().any(|pixel| pixel.0[..3] == target))
+        .map(|(y, _)| y as u32)
+        .collect()
+}
+
+fn first_pixel(image: &RgbaImage, color: u32) -> Option<(u32, u32)> {
+    let target = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
+    image
+        .enumerate_pixels()
+        .find_map(|(x, y, pixel)| (pixel.0[..3] == target).then_some((x, y)))
+}
+
+fn font_with_fallback() -> Font {
+    let mut font = font("Lilex");
+    font.fallbacks = Some(gpui_visual_tests::fallback_fonts(&[]));
+    font
+}
+
+#[derive(Clone, Copy)]
+enum HeaderContent {
+    QuadOverText,
+    ChildShadow,
+    BadgeOverImage,
+}
+
+fn header_capture(content: HeaderContent, sticky: bool) -> RgbaImage {
+    let state = ListState::new(0, ListAlignment::Top, px(0.));
+    state.splice_with_headers(0..0, (0..8).map(|row| (None, sticky && row == 0)));
+    let mut harness = Harness::new(160., 120., move |_, _| {
+        white_root()
+            .child(
+                list(state.clone(), move |row, _, _| {
+                    let header = div()
+                        .relative()
+                        .w_full()
+                        .h(px(40.))
+                        .bg(rgb(0xe0e0e0))
+                        .font_family("IBM Plex Sans")
+                        .text_size(px(20.))
+                        .text_color(rgb(0));
+                    if row != 0 {
+                        return div().h(px(30.)).w_full().into_any_element();
+                    }
+                    match content {
+                        HeaderContent::QuadOverText => header
+                            .child("HHHHHHHHHHHH")
+                            .child(at(40., 4., 50., 32.).bg(rgb(RED))),
+                        HeaderContent::ChildShadow => {
+                            header.child(at(30., 10., 40., 16.).bg(rgb(0xffffff)).shadow(vec![
+                                BoxShadow::new(px(0.), px(3.), black()).blur_radius(px(3.)),
+                            ]))
+                        }
+                        HeaderContent::BadgeOverImage => {
+                            let pixels =
+                                RgbaImage::from_pixel(24, 24, image::Rgba([0, 160, 0, 255]));
+                            let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+                            header
+                                .child(
+                                    img(ImageSource::Render(image))
+                                        .absolute()
+                                        .left(px(8.))
+                                        .top(px(8.))
+                                        .w(px(24.))
+                                        .h(px(24.)),
+                                )
+                                .child(at(20., 20., 10., 10.).bg(rgb(RED)))
+                        }
+                    }
+                    .into_any_element()
+                })
+                .size_full(),
+            )
+            .into_any_element()
+    });
+    harness.screenshot()
+}
+
+fn assert_header_pixels(content: HeaderContent) {
+    let baseline = header_capture(content, false);
+    let sticky = header_capture(content, true);
+    let differences = baseline
+        .pixels()
+        .zip(sticky.pixels())
+        .filter(|(left, right)| left != right)
+        .count();
+    assert_eq!(differences, 0, "pinned header changed element paint order");
+}
+
+#[test]
+fn sticky_quad_over_text() {
+    assert_header_pixels(HeaderContent::QuadOverText);
+}
+
+#[test]
+fn sticky_child_shadow() {
+    assert_header_pixels(HeaderContent::ChildShadow);
+}
+
+#[test]
+fn sticky_badge_over_image() {
+    assert_header_pixels(HeaderContent::BadgeOverImage);
+}
+
+fn show(state: &ListState, row: usize, offset: f32, harness: &mut Harness) {
+    state.scroll_to(ListOffset {
+        item_ix: row,
+        offset_in_item: px(offset),
+    });
+    harness.draw();
+}
+
+fn check_sticky_order(scroll: f32) {
+    let state = ListState::new(0, ListAlignment::Top, px(0.));
+    state.splice_with_headers(0..0, (0..5).map(|row| (None, row == 0)));
+    let focus = Rc::new(RefCell::new(Vec::<FocusHandle>::new()));
+    let handles = focus.clone();
+    let scroll_state = state.clone();
+    let mut harness = Harness::new(100., 100., move |_, cx| {
+        if handles.borrow().is_empty() {
+            *handles.borrow_mut() = (0..5)
+                .map(|_| cx.focus_handle().tab_index(0).tab_stop(true))
+                .collect();
+        }
+        let handles = handles.clone();
+        white_root()
+            .child(
+                list(scroll_state.clone(), move |row, _, _| {
+                    div()
+                        .id(row)
+                        .role(if row == 0 {
+                            Role::Heading
+                        } else {
+                            Role::Button
+                        })
+                        .aria_label(format!("Row {row}"))
+                        .track_focus(&handles.borrow()[row])
+                        .h(px(20.))
+                        .w_full()
+                        .into_any_element()
+                })
+                .size_full(),
+            )
+            .into_any_element()
+    });
+    show(&state, 0, scroll, &mut harness);
+    let labels = harness.window(|window, _| {
+        let update = window.last_a11y_update().unwrap();
+        let nodes: std::collections::HashMap<_, _> = update
+            .tree
+            .nodes
+            .iter()
+            .map(|(id, node)| (*id, node))
+            .collect();
+        let root = update.tree.tree.as_ref().unwrap().root;
+        nodes[&root]
+            .children()
+            .iter()
+            .map(|id| nodes[id].label().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    });
+    let tab_order = (0..5)
+        .map(|_| {
+            let index = harness.window(|window, cx| {
+                window.focus_next(cx);
+                focus
+                    .borrow()
+                    .iter()
+                    .position(|handle| handle.is_focused(window))
+                    .unwrap()
+            });
+            harness.draw();
+            index
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        ["Row 0", "Row 1", "Row 2", "Row 3", "Row 4"],
+        "sticky tree order"
+    );
+    assert_eq!(tab_order, [0, 1, 2, 3, 4], "sticky Tab order");
+}
+
+#[test]
+fn sticky_reading_order_at_rest() {
+    check_sticky_order(0.);
+}
+
+#[test]
+fn sticky_reading_order_when_scrolled() {
+    check_sticky_order(5.);
+}
+
+fn check_reveal(from: usize, to: usize, single_header: bool) {
+    let height = if single_header { 60. } else { 100. };
+    let state = ListState::new(0, ListAlignment::Top, px(0.));
+    state.splice_with_headers(
+        0..0,
+        (0..500).map(|row| {
+            (
+                None,
+                if single_header {
+                    row == 50
+                } else {
+                    row % 10 == 0
+                },
+            )
+        }),
+    );
+    let clicks = Rc::new(Cell::new(None));
+    let seen = clicks.clone();
+    let scroll_state = state.clone();
+    let mut harness = Harness::new(100., height, move |_, _| {
+        let seen = seen.clone();
+        white_root()
+            .child(
+                list(scroll_state.clone(), move |row, _, _| {
+                    let seen = seen.clone();
+                    let color = if row == to {
+                        BLUE
+                    } else if row % 10 == 0 {
+                        RED
+                    } else {
+                        0xffffff
+                    };
+                    div()
+                        .id(row)
+                        .h(px(20.))
+                        .w_full()
+                        .bg(rgb(color))
+                        .on_click(move |_, _, _| seen.set(Some(row)))
+                        .into_any_element()
+                })
+                .size_full(),
+            )
+            .into_any_element()
+    });
+    show(&state, from, 0., &mut harness);
+    state.scroll_to_reveal_item(to);
+    harness.draw();
+    let visible = color_rows(&harness.screenshot(), BLUE);
+    assert_eq!(
+        visible.len(),
+        20,
+        "revealed row {to} from {from} on first draw"
+    );
+    harness.click(40., visible[0] as f32 + 2.);
+    assert_eq!(clicks.get(), Some(to), "revealed row receives clicks");
+}
+
+#[test]
+fn sticky_reveal_unmeasured_row() {
+    check_reveal(0, 51, true);
+}
+
+#[test]
+fn sticky_reveal_section_boundary() {
+    check_reveal(400, 399, false);
+}
+
+#[test]
+fn sticky_reveal_far_jumps() {
+    check_reveal(450, 9, false);
+    check_reveal(0, 305, false);
+}
+
+#[test]
+fn sticky_autoscroll_uses_header_bottom() {
+    let state = ListState::new(0, ListAlignment::Top, px(0.));
+    state.splice_with_headers(0..0, (0..40).map(|row| (None, row == 0)));
+    let request = Rc::new(Cell::new(false));
+    let active = request.clone();
+    let scroll_state = state.clone();
+    let mut harness = Harness::new(100., 100., move |_, _| {
+        let active = active.clone();
+        white_root()
+            .child(
+                list(scroll_state.clone(), move |row, _, _| {
+                    let active = active.clone();
+                    canvas(
+                        move |bounds, window, _| {
+                            if row == 10 && active.get() {
+                                window.request_autoscroll(bounds);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .h(px(20.))
+                    .w_full()
+                    .into_any_element()
+                })
+                .size_full(),
+            )
+            .into_any_element()
+    });
+    show(&state, 10, 5., &mut harness);
+    request.set(true);
+    harness.draw();
+    assert_eq!(
+        state.bounds_for_item(10).unwrap().top(),
+        px(20.),
+        "autoscrolled caret is below header"
+    );
+}
+
+#[test]
+fn sticky_geometry_pin_push_swap_splice_reset() {
+    let state = ListState::new(0, ListAlignment::Top, px(0.));
+    state.splice_with_headers(0..0, (0..10).map(|row| (None, row == 1 || row == 4)));
+    let scroll_state = state.clone();
+    let mut harness = Harness::new(100., 60., move |_, _| {
+        white_root()
+            .child(
+                list(scroll_state.clone(), |row, _, _| {
+                    div()
+                        .h(px(20.))
+                        .w_full()
+                        .bg(rgb(if row == 1 { BLUE } else { RED }))
+                        .into_any_element()
+                })
+                .size_full(),
+            )
+            .into_any_element()
+    });
+    let check = |index, top| {
+        let bounds = state
+            .bounds_for_item(index)
+            .expect("pinned header geometry");
+        assert_eq!(
+            bounds,
+            Bounds::new(point(px(0.), px(top)), size(px(100.), px(20.)))
+        );
+        assert_eq!(state.item_is_above_viewport(index), Some(false));
+    };
+    show(&state, 2, 2., &mut harness);
+    check(1, 0.);
+    show(&state, 3, 8., &mut harness);
+    check(1, -8.);
+    show(&state, 4, 0., &mut harness);
+    check(4, 0.);
+    state.splice(4..5, 0);
+    show(&state, 4, 0., &mut harness);
+    check(1, 0.);
+    state.reset(10);
+    harness.draw();
+    assert_eq!(state.sticky_header_for_scroll(), None);
+    assert_eq!(state.bounds_for_item(1).unwrap().top(), px(20.));
+}
+
+#[test]
+fn present_accesskit_click_uses_painted_center() {
+    for mirrored in [false, true] {
+        let activations = Rc::new(RefCell::new(Vec::new()));
+        let seen = activations.clone();
+        let mut harness = Harness::new(200., 100., move |window, _| {
+            window.set_layout_mirrored(mirrored);
+            let scaled_click = seen.clone();
+            let sibling_click = seen.clone();
+            white_root()
+                .child(scaled(
+                    0.5,
+                    at(80., 40., 40., 40.)
+                        .id("scaled")
+                        .role(Role::Button)
+                        .aria_label("Scaled button")
+                        .bg(rgb(BLUE))
+                        .on_click(move |_, _, _| scaled_click.borrow_mut().push("scaled")),
+                ))
+                .child(
+                    at(80., 40., 40., 40.)
+                        .id("sibling")
+                        .role(Role::Button)
+                        .aria_label("Sibling")
+                        .bg(rgb(RED))
+                        .on_click(move |_, _, _| sibling_click.borrow_mut().push("sibling")),
+                )
+                .into_any_element()
+        });
+        harness.window(|window, cx| {
+            let update = window.last_a11y_update().unwrap();
+            let (target_node, node) = update
+                .tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("Scaled button"))
+                .unwrap();
+            assert!(node.supports_action(accesskit::Action::Click));
+            window.perform_a11y_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: *target_node,
+                    data: None,
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            *activations.borrow(),
+            ["scaled"],
+            "AccessKit clicked wrong control, mirrored={mirrored}"
+        );
+    }
+}
+
+#[test]
+fn present_window_mouse_position_is_physical() {
+    let actual = Rc::new(Cell::new(Point::default()));
+    let seen = actual.clone();
+    let mut harness = Harness::new(200., 200., move |window, _| {
+        seen.set(window.mouse_position());
+        white_root()
+            .child(scaled(
+                0.5,
+                at(100., 100., 60., 60.)
+                    .id("scaled")
+                    .on_mouse_move(|_, _, _| {}),
+            ))
+            .into_any_element()
+    });
+    harness.move_pointer(60., 60., false);
+    assert_eq!(
+        actual.get(),
+        point(px(60.), px(60.)),
+        "root pointer coordinates"
+    );
+}
+
+struct Solid(f32);
+
+impl Render for Solid {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(self.0)).bg(rgb(RED))
+    }
+}
+
+#[test]
+fn present_tooltip_follows_pointer() {
+    for (scale, pointer) in [(1., 110.), (0.5, 55.)] {
+        let mut harness = Harness::new(200., 200., move |_, _| {
+            white_root()
+                .child(scaled(
+                    scale,
+                    at(100., 100., 60., 60.)
+                        .id("target")
+                        .bg(rgb(BLUE))
+                        .tooltip(|_, cx| cx.new(|_| Solid(10.)).into()),
+                ))
+                .into_any_element()
+        });
+        harness.move_pointer(pointer, pointer, false);
+        harness.app.advance_clock(Duration::from_millis(700));
+        harness.app.run_until_parked();
+        harness.draw();
+        let corner = pointer as u32 + 1;
+        assert_eq!(
+            first_pixel(&harness.screenshot(), RED),
+            Some((corner, corner)),
+            "tooltip anchor"
+        );
+    }
+}
+
+#[test]
+fn present_drag_ghost_follows_pointer() {
+    for (scale, pointer) in [(1., 110.), (0.5, 55.)] {
+        let mut harness = Harness::new(200., 200., move |_, _| {
+            white_root()
+                .child(scaled(
+                    scale,
+                    at(100., 100., 60., 60.)
+                        .id("target")
+                        .bg(rgb(BLUE))
+                        .on_drag((), |_, _, _, cx| cx.new(|_| Solid(20.))),
+                ))
+                .into_any_element()
+        });
+        harness.move_pointer(pointer, pointer, false);
+        harness.down(pointer, pointer);
+        harness.move_pointer(pointer + 4., pointer + 4., true);
+        let grab_offset = pointer + 4. - 100. * scale;
+        for position in [pointer + 6., pointer + 10., pointer + 20., 170.] {
+            harness.move_pointer(position, position, true);
+            let corner = (position - grab_offset) as u32;
+            assert_eq!(
+                first_pixel(&harness.screenshot(), RED),
+                Some((corner, corner)),
+                "drag ghost anchor"
+            );
+        }
+        harness.up(170., 170.);
+    }
+}
+
+#[test]
+fn present_is_hovered_at_uses_hitbox_coordinates() {
+    for mirrored in [false, true] {
+        let hovered = Rc::new(Cell::new(None));
+        let result = hovered.clone();
+        let mut harness = Harness::new(200., 200., move |window, _| {
+            window.set_layout_mirrored(mirrored);
+            let result = result.clone();
+            let target = canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |_, hitbox, window, _| {
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                        if phase.bubble() {
+                            result.set(Some((
+                                hitbox.is_hovered(window),
+                                hitbox.is_hovered_at(event.position, window),
+                            )));
+                        }
+                    });
+                },
+            )
+            .size_full();
+            white_root()
+                .child(scaled(0.5, at(100., 100., 60., 60.).child(target)))
+                .into_any_element()
+        });
+        let x = if mirrored { 30. } else { 60. };
+        harness.move_pointer(x, 60., false);
+        harness.down(x, 60.);
+        assert_eq!(
+            hovered.get(),
+            Some((true, true)),
+            "explicit hover, mirrored={mirrored}"
+        );
+    }
+}
+
+#[test]
+fn present_deferred_popup_escapes_clip() {
+    for scale in [1., 0.5] {
+        let clicks = Rc::new(Cell::new(0));
+        let seen = clicks.clone();
+        let mut harness = Harness::new(100., 100., move |_, _| {
+            let seen = seen.clone();
+            let popup = at(0., 30., 50., 60.)
+                .id("popup")
+                .bg(rgb(RED))
+                .on_click(move |_, _, _| seen.set(seen.get() + 1));
+            white_root()
+                .child(scaled(
+                    scale,
+                    at(0., 0., 60., 40.)
+                        .overflow_hidden()
+                        .bg(rgb(BLUE))
+                        .child(deferred(popup)),
+                ))
+                .into_any_element()
+        });
+        let (x, y) = (10. * scale, 80. * scale);
+        assert_eq!(
+            harness.screenshot().get_pixel(x as u32, y as u32).0,
+            [255, 0, 0, 255],
+            "popup pixels beyond clip"
+        );
+        harness.click(x, y);
+        assert_eq!(
+            clicks.get(),
+            1,
+            "popup accepts clicks outside ancestor clip"
+        );
+    }
+}
+
+struct DeferredPanel {
+    activations: Rc<Cell<usize>>,
+}
+
+impl Render for DeferredPanel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let activations = self.activations.clone();
+        div().size_full().child(deferred(
+            div().size_full().child(deferred(scaled(
+                0.5,
+                at(80., 40., 40., 40.)
+                    .id("deferred-button")
+                    .bg(rgb(BLUE))
+                    .on_click(move |_, _, _| activations.set(activations.get() + 1)),
+            ))),
+        ))
+    }
+}
+
+#[test]
+fn present_deferred_cached_panel_keeps_input() {
+    let activations = Rc::new(Cell::new(0));
+    let hits = activations.clone();
+    let panel = RefCell::new(None::<Entity<DeferredPanel>>);
+    let mut harness = Harness::new(200., 120., move |_, cx| {
+        let mut panel = panel.borrow_mut();
+        let entity = panel.get_or_insert_with(|| {
+            cx.new(|_| DeferredPanel {
+                activations: hits.clone(),
+            })
+        });
+        white_root()
+            .child(entity.clone().cached(div().size_full().style().clone()))
+            .into_any_element()
+    });
+    for pass in 0..=2 {
+        if pass > 0 {
+            harness.redraw_root();
+        }
+        assert_eq!(
+            harness.screenshot().get_pixel(50, 30).0,
+            [0x30, 0x80, 0xc0, 255]
+        );
+        // Dispatch without refreshing between mouse down and up so the cached
+        // listener is the one handling the click.
+        harness.window(|window, cx| {
+            for (x, y) in [(50., 30.), (100., 60.)] {
+                let position = point(px(x), px(y));
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+                assert_eq!(
+                    activations.get(),
+                    pass + 1,
+                    "deferred click at ({x}, {y}) on frame {pass}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn fade_fitting_mirrored_fractional_labels() {
+    for text_right in [false, true] {
+        for (scale, dpi) in [(1., 1.5), (1.3, 1.), (1.3, 1.5)] {
+            let capture = |width| {
+                let mut harness = Harness::new(240., 440., move |window, _| {
+                    window.set_layout_mirrored(true);
+                    let rows = [
+                        "M", "Mi", "File", "Open", "Rename", "Copy to", "a", "Trash", "Delete",
+                        "Paste",
+                    ];
+                    let transform = PresentTransform {
+                        scale,
+                        origin: point(px(240.), px(0.)),
+                    };
+                    white_root()
+                        .child(present_transform(
+                            transform,
+                            div().size_full().children(rows.into_iter().enumerate().map(
+                                |(index, label)| {
+                                    let line =
+                                        at(20. + index as f32, index as f32 * 30., 120., 30.)
+                                            .overflow_hidden()
+                                            .font(font_with_fallback())
+                                            .text_size(px(15.))
+                                            .line_height(px(30.))
+                                            .whitespace_nowrap()
+                                            .text_color(rgb(0))
+                                            .text_overflow_fade(px(width))
+                                            .child(label);
+                                    if text_right {
+                                        line.text_right()
+                                    } else {
+                                        line.text_left()
+                                    }
+                                },
+                            )),
+                        ))
+                        .into_any_element()
+                });
+                harness
+                    .app
+                    .simulate_window_scale_factor_change(harness.handle.into(), dpi);
+                harness.draw();
+                harness.screenshot()
+            };
+            let plain = capture(0.);
+            let fade = capture(24.);
+            let different = plain
+                .pixels()
+                .zip(fade.pixels())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                different, 0,
+                "fitting text faded, right={text_right}, scale={scale}, dpi={dpi}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fade_preserves_transformed_vertical_clip() {
+    let capture = |fade: Option<f32>| {
+        let mut harness = Harness::new(100., 100., move |_, _| {
+            let label = at(20., 120., 100., 20.)
+                .font(font_with_fallback())
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .whitespace_nowrap()
+                .text_color(rgb(0))
+                .child("Test");
+            let label = match fade {
+                Some(width) => label.text_overflow_fade(px(width)),
+                None => label,
+            };
+            white_root().child(scaled(0.5, label)).into_any_element()
+        });
+        harness.screenshot()
+    };
+    let baseline = capture(None);
+    assert!((60..70).any(|y| (10..60).any(|x| baseline.get_pixel(x, y).0[0] < 100)));
+    for width in [0., 24.] {
+        let fade = capture(Some(width));
+        let differences = baseline
+            .pixels()
+            .zip(fade.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            differences, 0,
+            "fade width {width} changed visible ink below y=50"
+        );
+    }
+}
+
+fn check_link(centred: bool) {
+    let text = "\u{05d0}\u{05d1}\u{05d2}\u{05d3}\u{05d4}\u{05d5}\u{05d6}\u{05d7}\u{05d8}\u{05d9}\u{05da}\u{05db}\u{05dc}\u{05dd}\u{05de}\u{05df}";
+    let interactive_layout = Rc::new(RefCell::new(None::<TextLayout>));
+    let captured_layout = interactive_layout.clone();
+    let hovered = Rc::new(Cell::new(None));
+    let hover = hovered.clone();
+    let clicked = Rc::new(Cell::new(None));
+    let click = clicked.clone();
+    let ranges = (0..text.len())
+        .step_by(2)
+        .map(|start| start..start + 2)
+        .collect::<Vec<_>>();
+    let mut harness = Harness::new(200., 60., move |_, _| {
+        let styled = StyledText::new(text);
+        *captured_layout.borrow_mut() = Some(styled.layout().clone());
+        let (hover, click) = (hover.clone(), click.clone());
+        let label = at(20., 10., 96., 40.)
+            .font(font_with_fallback())
+            .text_size(px(24.))
+            .line_height(px(40.))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_overflow_fade(px(24.))
+            .text_color(rgb(0))
+            .child(
+                InteractiveText::new("links", styled)
+                    .on_hover(move |index, _, _, _| hover.set(index))
+                    .on_click(ranges.clone(), move |index, _, _| click.set(Some(index))),
+            );
+        white_root()
+            .child(if centred { label.text_center() } else { label })
+            .into_any_element()
+    });
+    let layout = interactive_layout.borrow().clone().unwrap();
+    let line = layout.line_layout_for_index(0).unwrap();
+    let excess = line.size(px(40.)).width - px(96.);
+    assert!(excess > px(50.));
+    let shift = if centred { excess / 2. } else { excess };
+    let point_in_label = point(px(72.), px(20.));
+    let expected = line
+        .index_for_position(point_in_label + point(shift, px(0.)), px(40.))
+        .unwrap();
+    let point_in_window = point(px(20.), px(10.)) + point_in_label;
+    harness.click(f32::from(point_in_window.x), f32::from(point_in_window.y));
+    assert_eq!(
+        hovered.get(),
+        Some(expected),
+        "hover sees the visible RTL glyph"
+    );
+    assert_eq!(
+        clicked.get(),
+        Some(expected / 2),
+        "click opens the visible RTL link"
+    );
+    let caret = layout.position_for_index(expected).unwrap();
+    let shaped_caret = line.position_for_index(expected, px(40.)).unwrap();
+    assert_eq!(
+        caret.x,
+        px(20.) + shaped_caret.x - shift,
+        "caret shares the paint origin"
+    );
+    assert_eq!(layout.index_for_position(point_in_window), Ok(expected));
+}
+
+#[test]
+fn fade_rtl_link_matches_painted_origin() {
+    check_link(false);
+}
+
+#[test]
+fn fade_centred_link_matches_painted_origin() {
+    check_link(true);
+}

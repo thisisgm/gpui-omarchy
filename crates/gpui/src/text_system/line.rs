@@ -491,7 +491,8 @@ impl WrappedLine {
             None => self.layout.wrap_width,
         };
 
-        let align = self.faded_alignment(align, align_width, line_height, window);
+        let align =
+            self.faded_alignment(align, align_width, line_height, window.align_faded_text());
         let record = window.record_text(&self.text, self.layout.font_size());
         self.paint_rows(
             origin,
@@ -536,7 +537,8 @@ impl WrappedLine {
         if !has_background(&self.decoration_runs) {
             return Ok(());
         }
-        let align = self.faded_alignment(align, align_width, line_height, window);
+        let align =
+            self.faded_alignment(align, align_width, line_height, window.align_faded_text());
         self.paint_rows(
             origin,
             line_height,
@@ -558,15 +560,15 @@ impl WrappedLine {
         )
     }
 
-    fn faded_alignment(
+    pub(crate) fn faded_alignment(
         &self,
         align: TextAlign,
         width: Option<Pixels>,
         line_height: Pixels,
-        window: &Window,
+        align_fade: bool,
     ) -> TextAlign {
         if align == TextAlign::Left
-            && window.align_faded_text()
+            && align_fade
             && width.is_some_and(|width| self.size(line_height).width > width)
             && unicode_bidi::BidiInfo::new(&self.text, None)
                 .paragraphs
@@ -577,6 +579,39 @@ impl WrappedLine {
         } else {
             align
         }
+    }
+
+    pub(crate) fn row_x_offset(
+        &self,
+        row_index: usize,
+        align: TextAlign,
+        align_width: Pixels,
+    ) -> Pixels {
+        if let Some(row) = self.bidi_rows.get(row_index) {
+            let text = &self.text[row.start..row.start + row.layout.len];
+            return aligned_bidi_row_x(Pixels::ZERO, &row.layout, text, align, Some(align_width));
+        }
+
+        let layout = &self.unwrapped_layout;
+        let hangs = !self.wrap_boundaries.is_empty()
+            || self.wrap_width.is_some_and(|width| layout.width > width);
+        let start = row_index
+            .checked_sub(1)
+            .and_then(|index| self.wrap_boundaries.get(index))
+            .map_or(Pixels::ZERO, |boundary| {
+                layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+                    .position
+                    .x
+            });
+        aligned_origin_x(
+            Point::default(),
+            align_width,
+            start,
+            &align,
+            layout,
+            if hangs { &self.text } else { "" },
+            self.wrap_boundaries.get(row_index).as_ref(),
+        )
     }
 
     fn paint_rows(
