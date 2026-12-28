@@ -1487,7 +1487,7 @@ pub(crate) struct PointerFrame {
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     pub(crate) hitboxes: Vec<Hitbox>,
     inert_hitboxes: FxHashSet<HitboxId>,
-    capture: Option<MirrorCapture>,
+    capture: Cell<Option<MirrorCapture>>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     cursor_styles: Vec<CursorStyleRequest>,
     pub(crate) mirror_units: Vec<MirrorUnit>,
@@ -1495,23 +1495,30 @@ pub(crate) struct PointerFrame {
 }
 
 impl PointerFrame {
-    fn release_unavailable_capture(&mut self) {
-        if let Some(capture) = self.capture
-            && (self.inert_hitboxes.contains(&capture.hitbox)
-                || !self
-                    .hitboxes
-                    .iter()
-                    .any(|hitbox| hitbox.id == capture.hitbox))
-        {
-            self.capture = None;
-        }
+    fn can_capture(&self, hitbox: HitboxId) -> bool {
+        !self.inert_hitboxes.contains(&hitbox) && self.hitboxes.iter().any(|hit| hit.id == hitbox)
+    }
+
+    fn resolve_capture(
+        &self,
+        request: Option<PointerCaptureRequest>,
+        carried: Option<MirrorCapture>,
+    ) {
+        let capture = match request {
+            Some(PointerCaptureRequest::Capture { hitbox, position }) => self
+                .can_capture(hitbox)
+                .then(|| self.capture_at(hitbox, position)),
+            Some(PointerCaptureRequest::Release) => None,
+            None => carried.filter(|capture| self.can_capture(capture.hitbox)),
+        };
+        self.capture.set(capture);
     }
 
     fn clear(&mut self) {
         self.mouse_listeners.clear();
         self.hitboxes.clear();
         self.inert_hitboxes.clear();
-        self.capture = None;
+        self.capture.set(None);
         self.window_control_hitboxes.clear();
         self.cursor_styles.clear();
         self.mirror_units.clear();
@@ -1554,6 +1561,7 @@ impl MouseDispatch {
 struct PresentedPointer {
     frame_id: u64,
     failed: bool,
+    redraw_for_capture: bool,
     previous: PointerFrame,
 }
 
@@ -5368,9 +5376,28 @@ impl Window {
             });
         } else {
             let position = self.mouse_position;
+            let retained = self.presented_pointer.uses_previous(&self.rendered_frame);
             let frame = self.pointer_frame_mut();
-            let capture = frame.capture_at(hitbox_id, position);
-            frame.capture = Some(capture);
+            frame
+                .capture
+                .set(Some(frame.capture_at(hitbox_id, position)));
+
+            // Replayed hitbox IDs belong to both frames. A retained-frame press
+            // with a new ID needs a fresh draw so the control can recapture.
+            let request = Some(PointerCaptureRequest::Capture {
+                hitbox: hitbox_id,
+                position,
+            });
+            if retained {
+                let drawn = &self.rendered_frame.pointer;
+                drawn.resolve_capture(request, None);
+                self.presented_pointer.redraw_for_capture = drawn.capture.get().is_none();
+                self.needs_present.set(true);
+            } else if self.presented_pointer.previous.can_capture(hitbox_id) {
+                self.presented_pointer
+                    .previous
+                    .resolve_capture(request, None);
+            }
         }
     }
 
@@ -5379,9 +5406,14 @@ impl Window {
         if self.invalidator.painting_frame() {
             self.next_frame.pointer_capture_request = Some(PointerCaptureRequest::Release);
         } else {
-            self.rendered_frame.pointer.capture = None;
-            self.rendered_frame.pointer_capture_request = None;
-            self.presented_pointer.previous.capture = None;
+            self.rendered_frame.pointer.capture.set(None);
+            self.presented_pointer.previous.capture.set(None);
+            self.presented_pointer.redraw_for_capture = false;
+            for dispatch in &self.mouse_dispatches {
+                if let Some(retired) = &dispatch.retired {
+                    retired.capture.set(None);
+                }
+            }
         }
     }
 
@@ -5627,6 +5659,20 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
+        // Resolve capture with the hitboxes that receive input as soon as this
+        // draw takes over. The last presented frame keeps its capture for rollback.
+        let carried = self.rendered_frame.pointer.capture.get();
+        let carried = if self.presented_pointer.uses_previous(&self.rendered_frame) {
+            carried
+                .filter(|capture| self.next_frame.pointer.can_capture(capture.hitbox))
+                .or(self.presented_pointer.previous.capture.get())
+        } else {
+            carried
+        };
+        self.next_frame
+            .pointer
+            .resolve_capture(self.next_frame.pointer_capture_request.take(), carried);
+        self.presented_pointer.redraw_for_capture = false;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
@@ -5742,6 +5788,9 @@ impl Window {
 
     #[profiling::function]
     fn present(&mut self, cx: &mut App) {
+        if self.presented_pointer.redraw_for_capture {
+            self.draw(cx).clear(cx);
+        }
         self.memory_used(cx.background_executor().now(), cx);
         #[cfg(feature = "profiler")]
         let high_rate_input = self
@@ -5774,19 +5823,6 @@ impl Window {
             let frame = &mut self.rendered_frame;
             let previous = &mut self.presented_pointer.previous;
             let old_id = self.presented_pointer.frame_id;
-            let pointer = &mut frame.pointer;
-            // A paint-time request refers to the new hitboxes and commits with them.
-            match frame.pointer_capture_request.take() {
-                Some(PointerCaptureRequest::Capture { hitbox, position }) => {
-                    pointer.capture = Some(pointer.capture_at(hitbox, position));
-                }
-                Some(PointerCaptureRequest::Release) => pointer.capture = None,
-                None if frame.frame_id != old_id => {
-                    pointer.capture = pointer.capture.or(previous.capture);
-                }
-                None => {}
-            }
-            pointer.release_unavailable_capture();
             if frame.frame_id != old_id {
                 MouseDispatch::retain_retired(&mut self.mouse_dispatches, old_id, previous);
             }
@@ -5821,14 +5857,9 @@ impl Window {
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
     #[cfg(all(test, feature = "profiler"))]
-    pub fn present_if_needed(&mut self) {
+    pub(crate) fn present_if_needed(&mut self, cx: &mut App) {
         if self.needs_present.get() {
-            // This legacy profiler-only helper has no App argument for event delivery. Feedback-aware tests must use the actual native request path.
-            assert!(
-                !self.frame_feedback_hooked,
-                "feedback requires the native frame request path"
-            );
-            let _ = self.submit_scene(false);
+            self.present(cx);
         }
     }
 
@@ -9338,9 +9369,9 @@ impl Window {
 
     fn active_pointer_capture(&self) -> Option<MirrorCapture> {
         if self.mirror.scope.is_some() {
-            self.pointer_frame().capture
+            self.pointer_frame().capture.get()
         } else {
-            self.pointer_for_read().capture
+            self.pointer_for_read().capture.get()
         }
     }
 

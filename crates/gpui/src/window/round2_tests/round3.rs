@@ -11,19 +11,19 @@ use std::{
 };
 
 #[derive(Default)]
-struct Slider {
-    dragging: Cell<bool>,
-    positions: RefCell<Vec<Point<Pixels>>>,
+pub(super) struct Slider {
+    pub(super) dragging: Cell<bool>,
+    pub(super) positions: RefCell<Vec<Point<Pixels>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Recapture {
+pub(super) enum Recapture {
     Never,
     Prepaint,
     Paint,
 }
 
-fn slider(state: Rc<Slider>, recapture: Recapture) -> impl IntoElement {
+pub(super) fn slider(state: Rc<Slider>, recapture: Recapture) -> impl IntoElement {
     let prepaint = state.clone();
     canvas(
         move |bounds, window, _| {
