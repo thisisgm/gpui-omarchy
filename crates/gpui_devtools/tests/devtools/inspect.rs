@@ -14,6 +14,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -491,6 +495,43 @@ fn a_client_cannot_exhaust_the_app_or_disturb_others() -> Result<()> {
     broken.writer.write_all(b"{\"jsonrpc\"")?;
     drop(broken);
     steady.call("quit", json!({}))?;
+    assert!(gallery.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn an_endless_stream_of_notifications_keeps_nobody_waiting() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut gallery = Gallery::start("noop", &directory.path().join("inspect.sock"))?;
+    let mut endless = gallery.connect()?;
+    let mut other = gallery.connect()?;
+    // Long enough for a busy machine, and shorter than the stream.
+    other
+        .writer
+        .set_read_timeout(Some(Duration::from_secs(20)))?;
+
+    let is_done = AtomicBool::new(false);
+    let (started, has_started) = mpsc::channel();
+    let answered = thread::scope(|scope| {
+        let is_done = &is_done;
+        scope.spawn(move || {
+            let notifications = "{\"jsonrpc\":\"2.0\",\"method\":\"hello\"}\n".repeat(5000);
+            while !is_done.load(Ordering::Relaxed)
+                && endless.writer.write_all(notifications.as_bytes()).is_ok()
+            {
+                let _ = started.send(());
+            }
+        });
+        // More was sent than the socket holds, so the app is reading and always finds more.
+        let answered = has_started
+            .recv()
+            .context("the stream never started")
+            .and_then(|()| (0..20).try_for_each(|_| other.call("hello", json!({})).map(drop)));
+        is_done.store(true, Ordering::Relaxed);
+        answered
+    });
+    answered?;
+    other.call("quit", json!({}))?;
     assert!(gallery.wait()?.success());
     Ok(())
 }

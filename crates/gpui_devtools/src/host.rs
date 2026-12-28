@@ -169,6 +169,7 @@ impl Host {
         let Some(inspected) = &mut self.inspected else {
             return Ok(());
         };
+        inspected.retain(|id| windows.iter().any(|window| window.window_id() == *id));
         let new: Vec<AnyWindowHandle> = windows
             .into_iter()
             .filter(|window| inspected.insert(window.window_id()))
@@ -209,11 +210,13 @@ impl Host {
         self.settle()
     }
 
-    /// The accessibility tree of the frame that `window` drew last.
+    /// The accessibility tree of the frame that `window` drew last. Fails if that frame has none.
     pub fn tree(&mut self, window: AnyWindowHandle) -> Result<TreeSnapshot> {
         self.read_window(window, |window, _| {
             let update = window
                 .last_a11y_update()
+                // An older frame's tree is kept after windows stop building them.
+                .filter(|_| window.is_a11y_active())
                 .context("the window drew no accessibility tree")?;
             Ok(TreeSnapshot::new(
                 update.tree,
@@ -386,7 +389,10 @@ impl Host {
         tape: &mut FrameTape,
         step: impl FnOnce(&mut Window, &mut App),
     ) -> Result<()> {
-        let before = self.read_window(window, |window, _| window.rendered_frame_id())?;
+        let before = self.read_window(window, |window, _| {
+            window.reserve_frame_statistics();
+            window.rendered_frame_id()
+        })?;
         let (outcome, allocated) = count_allocs(|| {
             self.read_window(window, step)?;
             self.cx.run_until_parked();
@@ -452,5 +458,84 @@ impl Host {
     ) -> Result<R> {
         self.cx
             .update_window(window, |_, window, cx| read(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        AppContext as _, Context, InteractiveElement as _, IntoElement, Role, SharedString,
+        StatefulInteractiveElement as _, div, size,
+    };
+
+    use super::*;
+    use crate::{FractionalTextSystem, inspect::Session};
+
+    struct Label(SharedString);
+
+    impl Render for Label {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("label")
+                .role(Role::Label)
+                .aria_label(self.0.clone())
+        }
+    }
+
+    fn host() -> Host {
+        Host::new(HostOptions {
+            text_system: Arc::new(FractionalTextSystem::new(8., 20.)),
+            assets: Arc::new(()),
+            backend: HeadlessBackend::Noop,
+        })
+    }
+
+    #[test]
+    fn only_open_windows_count_as_inspected() -> Result<()> {
+        let mut host = host();
+        let size = size(px(100.), px(100.));
+        let main = host.open(size, |_, cx| cx.new(|_| Label("Main".into())))?;
+        for _ in 0..5 {
+            let dialog = host.open(size, |_, cx| cx.new(|_| Label("Dialog".into())))?;
+            assert_eq!(host.inspected.as_ref().map(HashSet::len), Some(2));
+            // The app closes the dialog itself.
+            host.update(|cx| dialog.update(cx, |_, window, _| window.remove_window()))??;
+            assert_eq!(host.inspected, Some(HashSet::from([main.window_id()])));
+        }
+        host.tree(main)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_tree_from_before_the_last_frame_is_never_returned() -> Result<()> {
+        let mut host = host();
+        let mut label = None;
+        let window = host.open(size(px(100.), px(100.)), |_, cx| {
+            let entity = cx.new(|_| Label("Old".into()));
+            label = Some(entity.clone());
+            entity
+        })?;
+        let label = label.context("the window was built")?;
+        let named = |name: &str| Selector {
+            name: Some(name.into()),
+            ..Selector::default()
+        };
+        host.locate(window, &named("Old"))?;
+
+        host.set_inspected(false)?;
+        host.update(|cx| {
+            label.update(cx, |label, cx| {
+                label.0 = "New".into();
+                cx.notify();
+            })
+        })?;
+        assert!(host.tree(window).is_err());
+        assert!(host.locate(window, &named("Old")).is_err());
+        assert!(Session::new(&mut host).call("tree", None).is_err());
+
+        host.set_inspected(true)?;
+        host.locate(window, &named("New"))?;
+        assert!(host.tree(window)?.find(&named("Old")).is_empty());
+        Ok(())
     }
 }

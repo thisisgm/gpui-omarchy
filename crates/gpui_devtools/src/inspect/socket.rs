@@ -1,7 +1,8 @@
 //! A Unix domain socket that only its owner can use.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
+    hash::{BuildHasher as _, RandomState},
     io::{self, Read as _, Write as _},
     os::{
         fd::{AsRawFd as _, OwnedFd},
@@ -14,7 +15,7 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, Stat},
+    fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat},
     io::Errno,
     net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt::socket_peercred},
     process::getuid,
@@ -33,8 +34,9 @@ const MAX_UNREAD: usize = 1 << 20;
 const LINGER: Duration = Duration::from_secs(1);
 
 pub(super) struct InspectSocket {
-    listener: UnixListener,
+    // Dropped before the listener, which keeps the file's inode from being used again.
     file: SocketFile,
+    listener: UnixListener,
 }
 
 /// The file of a bound socket. Dropping it removes the file.
@@ -47,12 +49,42 @@ struct SocketFile {
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        if stat(&self.directory, &self.name)
-            .is_ok_and(|stat| stat.is_some_and(|stat| identity(&stat) == self.identity))
-        {
-            let _ = rustix::fs::unlinkat(&self.directory, &self.name, AtFlags::empty());
-        }
+        let _ = remove(&self.directory, &self.name, self.identity);
     }
+}
+
+/// Removes a file unless another one has its name now. Returns whether it did.
+fn remove(directory: &OwnedFd, name: &OsStr, file: (u64, u64)) -> Result<bool> {
+    match stat(directory, name)? {
+        Some(found) if identity(&found) == file => move_and_remove(directory, name, file),
+        _ => Ok(false),
+    }
+}
+
+/// Nothing removes a file only if it is a certain one, and a name can change hands between a check
+/// and the removal. So whatever has the name is first moved to one that nobody else uses, and
+/// moved back if it is another file.
+fn move_and_remove(directory: &OwnedFd, name: &OsStr, file: (u64, u64)) -> Result<bool> {
+    let private = private_name();
+    rename(directory, name, &private)?;
+    if stat(directory, &private)?.is_some_and(|found| identity(&found) == file) {
+        rustix::fs::unlinkat(directory, &private, AtFlags::empty())?;
+        return Ok(true);
+    }
+    rename(directory, &private, name)
+        .with_context(|| format!("a file was left as {}", private.display()))?;
+    Ok(false)
+}
+
+/// Renames a file unless the new name is taken.
+fn rename(directory: &OwnedFd, from: &OsStr, to: &OsStr) -> Result<()> {
+    rustix::fs::renameat_with(directory, from, directory, to, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+/// A random file name.
+fn private_name() -> OsString {
+    format!(".gpui-inspect-{:016x}", RandomState::new().hash_one(())).into()
 }
 
 fn identity(stat: &Stat) -> (u64, u64) {
@@ -63,8 +95,12 @@ fn identity(stat: &Stat) -> (u64, u64) {
     (stat.st_dev as u64, stat.st_ino as u64)
 }
 
+fn is_own_socket(stat: &Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::Socket && stat.st_uid == getuid().as_raw()
+}
+
 /// Looks at a file without following it if it is a symbolic link.
-fn stat(directory: &OwnedFd, name: &OsString) -> Result<Option<Stat>> {
+fn stat(directory: &OwnedFd, name: &OsStr) -> Result<Option<Stat>> {
     match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => Ok(Some(stat)),
         Err(Errno::NOENT) => Ok(None),
@@ -74,10 +110,12 @@ fn stat(directory: &OwnedFd, name: &OsString) -> Result<Option<Stat>> {
 
 impl InspectSocket {
     pub fn bind(path: &Path) -> Result<Self> {
-        Self::try_bind(path).with_context(|| format!("opening the socket {}", path.display()))
+        Self::try_bind(path, || ())
+            .with_context(|| format!("opening the socket {}", path.display()))
     }
 
-    fn try_bind(path: &Path) -> Result<Self> {
+    /// Calls `bound` as soon as the socket has a file, for tests that interfere then.
+    fn try_bind(path: &Path, bound: impl FnOnce()) -> Result<Self> {
         let name = path.file_name().context("the path names no file")?;
         let parent = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -95,11 +133,9 @@ impl InspectSocket {
             error => error.into(),
         })?;
         // The directory can't be exchanged under this path, and long paths fit an address.
-        let address = SocketAddrUnix::new(
-            PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name),
-        )?;
+        let folder = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
 
-        remove_stale(&directory, name.to_owned(), &address)?;
+        remove_stale(&directory, name, &SocketAddrUnix::new(folder.join(name))?)?;
         let socket = rustix::net::socket_with(
             AddressFamily::UNIX,
             SocketType::STREAM,
@@ -108,23 +144,29 @@ impl InspectSocket {
         )?;
         // The file takes its mode from the socket, so no other user can open it even for a moment.
         rustix::fs::fchmod(&socket, Mode::RUSR | Mode::WUSR)?;
-        rustix::net::bind(&socket, &address)?;
-        let created = stat(&directory, &name.to_owned())?.context("the socket is gone")?;
-        let file = SocketFile {
+        // The socket gets its name only once it listens. Until then nobody else knows its file, so
+        // the file found here is the one that was bound, and not one that took its place.
+        let private = private_name();
+        rustix::net::bind(&socket, &SocketAddrUnix::new(folder.join(&private))?)?;
+        bound();
+        let created = stat(&directory, &private)?.context("the socket is gone")?;
+        // Nothing is removed on failure before this shows that the file is the socket's.
+        ensure!(
+            is_own_socket(&created)
+                && Mode::from_raw_mode(created.st_mode) == Mode::RUSR | Mode::WUSR,
+            "the file isn't a socket that only this user can open"
+        );
+        let mut file = SocketFile {
             directory,
-            name: name.to_owned(),
+            name: private,
             identity: identity(&created),
         };
-        ensure!(
-            FileType::from_raw_mode(created.st_mode) == FileType::Socket
-                && created.st_uid == getuid().as_raw()
-                && !Mode::from_raw_mode(created.st_mode).intersects(Mode::RWXG | Mode::RWXO),
-            "other users could open the socket"
-        );
         rustix::net::listen(&socket, MAX_CLIENTS as i32)?;
+        rename(&file.directory, &file.name, name)?;
+        file.name = name.to_owned();
         Ok(Self {
-            listener: UnixListener::from(socket),
             file,
+            listener: UnixListener::from(socket),
         })
     }
 
@@ -133,7 +175,13 @@ impl InspectSocket {
         let Self { listener, file } = self;
         let mut clients: Vec<Client> = Vec::new();
         while !session.has_quit() {
-            wait(Some(&listener), &clients, None)?;
+            // No event announces a line that already arrived.
+            let is_ready = clients.iter().any(Client::has_work);
+            wait(
+                Some(&listener),
+                &clients,
+                is_ready.then_some(Duration::ZERO),
+            )?;
             while clients.len() < MAX_CLIENTS
                 && let Some(client) = accept(&listener)?
             {
@@ -156,13 +204,16 @@ impl InspectSocket {
 }
 
 /// Removes a socket that this user's earlier process left behind, and refuses anything else.
-fn remove_stale(directory: &OwnedFd, name: OsString, address: &SocketAddrUnix) -> Result<()> {
-    let Some(existing) = stat(directory, &name)? else {
-        return Ok(());
+fn remove_stale(directory: &OwnedFd, name: &OsStr, address: &SocketAddrUnix) -> Result<()> {
+    // Kept open, so that no other file gets the same inode meanwhile.
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let existing = match rustix::fs::openat(directory, name, flags, Mode::empty()) {
+        Err(Errno::NOENT) => return Ok(()),
+        existing => existing?,
     };
+    let found = rustix::fs::fstat(&existing)?;
     ensure!(
-        FileType::from_raw_mode(existing.st_mode) == FileType::Socket
-            && existing.st_uid == getuid().as_raw(),
+        is_own_socket(&found),
         "the file exists and isn't a socket of this user"
     );
     let probe = rustix::net::socket_with(
@@ -173,7 +224,10 @@ fn remove_stale(directory: &OwnedFd, name: OsString, address: &SocketAddrUnix) -
     )?;
     match rustix::net::connect(&probe, address) {
         Err(Errno::CONNREFUSED) => {
-            rustix::fs::unlinkat(directory, &name, AtFlags::empty())?;
+            ensure!(
+                remove(directory, name, identity(&found))?,
+                "another process replaced the file"
+            );
             Ok(())
         }
         // A full queue of connections also shows that a process listens.
@@ -251,64 +305,62 @@ impl Client {
         interest
     }
 
-    /// Reads, answers and writes as much as is possible now. Returns whether to go on.
+    /// Whether a line may wait for an answer, and the client reads the answers.
+    fn has_work(&self) -> bool {
+        self.input.has_unread() && self.output.len() < MAX_UNREAD
+    }
+
+    /// Takes a turn: reads at most once and answers at most one line, so that a client which never
+    /// stops sending doesn't keep the others waiting. Returns whether to go on.
     fn serve(&mut self, session: &mut Session) -> io::Result<bool> {
-        loop {
+        self.flush()?;
+        if !session.has_quit() && self.output.len() < MAX_UNREAD {
+            if !self.input.has_unread() {
+                self.receive()?;
+            }
             self.answer(session);
             self.flush()?;
-            if session.has_quit() || self.output.len() >= MAX_UNREAD {
-                break;
-            }
-            // Lines are left if the client read too little for a while. No event announces them.
-            if !self.input.has_unread() && !self.receive()? {
-                break;
-            }
         }
         Ok(!self.is_ending || !self.output.is_empty() || self.input.has_unread())
     }
 
-    /// Answers the lines that arrived, while the client reads the answers.
+    /// Answers the next line, if all of it has arrived.
     fn answer(&mut self, session: &mut Session) {
-        while !session.has_quit() && self.output.len() < MAX_UNREAD {
-            match self.input.next_line() {
-                Ok(Some(line)) => {
-                    if !line.trim_ascii().is_empty()
-                        && let Some(response) = protocol::answer(session, &line)
-                    {
-                        self.output.extend(response);
-                    }
+        match self.input.next_line() {
+            Ok(Some(line)) => {
+                if !line.trim_ascii().is_empty()
+                    && let Some(response) = protocol::answer(session, &line)
+                {
+                    self.output.extend(response);
                 }
-                Ok(None) => return,
-                Err(LineTooLong) => {
-                    self.output
-                        .extend(protocol::error_line(RpcError::too_long()));
-                    self.input = LineBuffer::default();
-                    self.is_ending = true;
-                    return;
-                }
+            }
+            Ok(None) => {}
+            Err(LineTooLong) => {
+                self.output
+                    .extend(protocol::error_line(RpcError::too_long()));
+                self.input = LineBuffer::default();
+                self.is_ending = true;
             }
         }
     }
 
-    /// Reads once. Returns whether anything arrived.
-    fn receive(&mut self) -> io::Result<bool> {
+    /// Reads once, if anything arrived.
+    fn receive(&mut self) -> io::Result<()> {
         if self.is_ending {
-            return Ok(false);
+            return Ok(());
         }
         let mut bytes = [0; 16 * 1024];
         match self.stream.read(&mut bytes) {
-            Ok(0) => {
-                self.is_ending = true;
-                Ok(false)
-            }
-            Ok(count) => {
-                self.input.push(&bytes[..count]);
-                Ok(true)
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(true),
-            Err(error) => Err(error),
+            Ok(0) => self.is_ending = true,
+            Ok(count) => self.input.push(&bytes[..count]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
         }
+        Ok(())
     }
 
     /// Writes as much as the client takes now.
@@ -324,6 +376,82 @@ impl Client {
                 Err(error) => return Err(error),
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::MetadataExt as _};
+
+    use super::*;
+
+    /// The names and contents of the files in a directory.
+    fn files(directory: &Path) -> Vec<(OsString, String)> {
+        fs::read_dir(directory)
+            .expect("the directory can be read")
+            .map(|entry| {
+                let entry = entry.expect("the directory can be read");
+                let content = fs::read_to_string(entry.path()).expect("it is a regular file");
+                (entry.file_name(), content)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_that_replaces_the_socket_before_it_is_checked_survives() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let replace_socket = || {
+            for entry in fs::read_dir(directory.path()).expect("the directory can be read") {
+                let path = entry.expect("the directory can be read").path();
+                fs::remove_file(&path).expect("the socket was bound");
+                fs::write(&path, "keep").expect("the file can be written");
+            }
+        };
+        let path = directory.path().join("inspect.sock");
+        assert!(InspectSocket::try_bind(&path, replace_socket).is_err());
+        let files = files(directory.path());
+        assert!(matches!(files.as_slice(), [(_, content)] if content == "keep"));
+    }
+
+    #[test]
+    fn a_file_that_takes_the_name_of_the_socket_survives() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("inspect.sock");
+        let expected = [(OsString::from("inspect.sock"), "keep".to_owned())];
+
+        let take_name = || fs::write(&path, "keep").expect("the file can be written");
+        assert!(InspectSocket::try_bind(&path, take_name).is_err());
+        assert_eq!(files(directory.path()), expected);
+
+        fs::remove_file(&path).expect("the file exists");
+        let socket = InspectSocket::bind(&path).expect("the name is free");
+        fs::remove_file(&path).expect("the socket exists");
+        fs::write(&path, "keep").expect("the file can be written");
+        drop(socket);
+        assert_eq!(files(directory.path()), expected);
+    }
+
+    #[test]
+    fn a_file_that_takes_the_name_after_the_check_is_moved_back() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("inspect.sock");
+        let name = OsStr::new("inspect.sock");
+        fs::write(&path, "keep")?;
+        let file = fs::metadata(&path)?;
+        let opened = OwnedFd::from(fs::File::open(directory.path())?);
+
+        assert!(!move_and_remove(
+            &opened,
+            name,
+            (file.dev(), file.ino() + 1)
+        )?);
+        assert_eq!(
+            files(directory.path()),
+            [(name.to_owned(), "keep".to_owned())]
+        );
+        assert!(move_and_remove(&opened, name, (file.dev(), file.ino()))?);
+        assert!(files(directory.path()).is_empty());
         Ok(())
     }
 }

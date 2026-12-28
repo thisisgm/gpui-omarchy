@@ -406,6 +406,38 @@ fn suppressions_accept_findings_and_report_when_they_are_stale() -> Result<()> {
 }
 
 #[test]
+fn a_suppression_needs_a_reason() -> Result<()> {
+    let mut host = host(even_text(), HeadlessBackend::Noop);
+    for reason in ["", " \t\n"] {
+        let config = LintConfig::default().suppress(Rule::UnnamedControl, "close", reason);
+        let report = lint_with(
+            &mut host,
+            Fixture::new(|| page().child(control("close", 32., 32.))),
+            1.,
+            &config,
+        )?;
+        assert!(!report.passed && report.suppressed.is_empty(), "{reason:?}");
+        assert_eq!(report.unused_suppressions, config.suppressions);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_suppression_in_json_needs_a_reason() -> Result<()> {
+    let read = |reason: &str| {
+        serde_json::from_value::<LintConfig>(serde_json::json!({
+            "suppressions": [{ "rule": "UnnamedControl", "reason": reason }],
+        }))
+    };
+    assert_eq!(read("not ready")?.suppressions[0].reason, "not ready");
+    for reason in ["", " \t\n"] {
+        let error = read(reason).expect_err("the reason is blank");
+        assert!(error.to_string().contains("needs a reason"), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_config_can_be_read_from_json() -> Result<()> {
     let config: LintConfig = serde_json::from_str(
         r#"{ "disabled": ["RedundantOverdraw"], "severity": { "UnnamedControl": "warning" },

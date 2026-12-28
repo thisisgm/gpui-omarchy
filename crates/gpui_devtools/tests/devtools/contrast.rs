@@ -97,6 +97,7 @@ fn text_is_measured_against_what_is_behind_it() -> Result<()> {
                 panic!("{name}: {findings:?}");
             };
             assert_eq!(finding.severity, Severity::Error);
+            assert_eq!(finding.wcag, Some("1.4.3"));
             assert_eq!(finding.text.as_deref(), Some("Thin strokes, il."));
             assert_eq!(finding.details["foreground"], format!("#{color:06x}"));
             assert_eq!(finding.details["background"], format!("#{background:06x}"));
@@ -163,6 +164,7 @@ fn large_text_and_icons_need_less() -> Result<()> {
     let findings = low_contrast(&mut host, icon(0xaaaaaa), 2.)?;
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].wcag, Some("1.4.11"));
     assert_eq!(findings[0].text, None);
     Ok(())
 }

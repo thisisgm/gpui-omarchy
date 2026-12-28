@@ -72,7 +72,8 @@ impl Rule {
         Self::LowContrast,
     ];
 
-    /// The WCAG 2.2 success criterion, of level A or AA, that a violation usually fails.
+    /// The WCAG 2.2 success criterion, of level A or AA, that a violation usually fails. For
+    /// [`Self::LowContrast`] it is the one about text, and a finding about an icon has 1.4.11.
     pub fn wcag(self) -> Option<&'static str> {
         Some(match self {
             Self::UnnamedControl | Self::FocusRoleMismatch => "4.1.2",
@@ -169,7 +170,8 @@ pub struct LintReport {
     pub findings: Vec<Finding>,
     /// What is wrong but accepted.
     pub suppressed: Vec<SuppressedFinding>,
-    /// Suppressions of rules that ran and that matched nothing, which can be deleted.
+    /// Suppressions of rules that ran and that accepted nothing. They can be deleted, unless they
+    /// only lack a reason.
     pub unused_suppressions: Vec<Suppression>,
 }
 

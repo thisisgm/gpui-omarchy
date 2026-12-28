@@ -4032,11 +4032,20 @@ impl Window {
         &self.rendered_frame.painted_texts
     }
 
-    /// Starts the record of a line of text, whose rows [`Self::record_text_row`] adds.
+    /// Makes room in the frame statistics for frames of any length, so that a slow frame allocates
+    /// no more than a fast one. Without the `profiler` feature there are no such statistics.
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-    pub(crate) fn record_text(&mut self, text: &SharedString, font_size: Pixels) {
+    pub fn reserve_frame_statistics(&mut self) {
+        #[cfg(feature = "profiler")]
+        self.window_profiler.reserve_durations();
+    }
+
+    /// Starts the record of a line of text and returns its index, with which
+    /// [`Self::record_text_row`] adds rows. `None` while no text is recorded.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub(crate) fn record_text(&mut self, text: &SharedString, font_size: Pixels) -> Option<usize> {
         if !self.a11y.is_inspected() {
-            return;
+            return None;
         }
         let clip = if self.mirror.enabled {
             self.mirror.physical_mask()
@@ -4049,18 +4058,25 @@ impl Window {
             rows: SmallVec::new(),
             clip,
         });
+        Some(self.next_frame.painted_texts.len() - 1)
     }
 
     /// Adds the painted bounds of a visual row to the text that [`Self::record_text`] started.
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-    pub(crate) fn record_text_row(&mut self, row: Bounds<Pixels>) {
-        if self.a11y.is_inspected() {
-            let row = self.mirror.bounds(row);
-            if let Some(text) = self.next_frame.painted_texts.last_mut() {
-                text.rows.push(row);
-            }
+    pub(crate) fn record_text_row(&mut self, record: Option<usize>, row: Bounds<Pixels>) {
+        let row = self.mirror.bounds(row);
+        if let Some(text) = record.and_then(|index| self.next_frame.painted_texts.get_mut(index)) {
+            text.rows.push(row);
         }
     }
+
+    #[cfg(not(any(test, feature = "test-support", feature = "devtools")))]
+    pub(crate) fn record_text(&mut self, _: &SharedString, _: Pixels) -> Option<usize> {
+        None
+    }
+
+    #[cfg(not(any(test, feature = "test-support", feature = "devtools")))]
+    pub(crate) fn record_text_row(&mut self, _: Option<usize>, _: Bounds<Pixels>) {}
 
     /// Acts on an accessibility node of the most recently rendered frame, as assistive technology
     /// would. Unknown nodes and actions without a listener are ignored.

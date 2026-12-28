@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use super::{Finding, Rule, Severity};
 
@@ -74,7 +74,8 @@ impl LintConfig {
         self
     }
 
-    /// Accepts findings of `rule` on elements whose id contains `element_id`.
+    /// Accepts findings of `rule` on elements whose id contains `element_id`. A blank `reason`
+    /// accepts nothing.
     pub fn suppress(mut self, rule: Rule, element_id: &str, reason: &str) -> Self {
         self.suppressions.push(Suppression {
             rule,
@@ -107,14 +108,25 @@ pub struct Suppression {
     /// The painted text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Why the finding is accepted.
+    /// Why the finding is accepted. A suppression with a blank reason accepts nothing, and can't be
+    /// read from JSON.
+    #[serde(deserialize_with = "read_reason")]
     pub reason: String,
+}
+
+fn read_reason<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let reason = String::deserialize(deserializer)?;
+    if reason.trim().is_empty() {
+        return Err(D::Error::custom("a suppression needs a reason"));
+    }
+    Ok(reason)
 }
 
 impl Suppression {
     pub(super) fn matches(&self, finding: &Finding) -> bool {
         let node = finding.node.as_ref();
-        self.rule == finding.rule
+        !self.reason.trim().is_empty()
+            && self.rule == finding.rule
             && self.element_id.as_deref().is_none_or(|part| {
                 node.and_then(|node| node.element_id.as_deref())
                     .is_some_and(|id| id.contains(part))

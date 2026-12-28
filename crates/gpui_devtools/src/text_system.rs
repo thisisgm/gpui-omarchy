@@ -15,7 +15,7 @@ const ASCENT: f32 = 0.8;
 /// The height and width of the box drawn for a character, as a part of the ascent and advance.
 const BOX: f32 = 0.75;
 
-/// Gives every character the same fractional advance, so that layouts which only work when text
+/// Gives every column of text the same fractional advance, so that layouts which only work when text
 /// has a whole number of pixels fail the same way on every machine.
 ///
 /// The measurements hold at a font size of 16 and scale with it. Characters are drawn as solid

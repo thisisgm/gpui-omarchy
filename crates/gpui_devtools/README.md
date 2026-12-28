@@ -80,7 +80,7 @@ without changing anything. `LintScope` picks the rules: `accessibility`, `frame`
 | `LabelInNameMismatch` | The text on a control isn't part of its name. | 2.5.3 | yes |
 | `DuplicateSiblingName` | Two controls beside each other have the same role, name, and description. | 2.4.6 | yes |
 | `DanglingControls` | A node refers to a node that isn't in the tree. | 1.3.1 | yes |
-| `LowContrast` | Text has less contrast than 4.5, or large text or an icon less than 3. | 1.4.3 | yes |
+| `LowContrast` | Text has less contrast than 4.5, or large text or an icon less than 3. | 1.4.3 for text, 1.4.11 for icons | yes |
 | `NonFiniteDraw` | Something is painted or placed at a position that isn't a finite number. | | |
 | `ZeroSizeInteractive` | Something reacts to input but has no area. | | |
 | `ClipSlice` | A line of text is cut through its glyphs from above or below. | | |
@@ -90,15 +90,16 @@ without changing anything. `LintScope` picks the rules: `accessibility`, `frame`
 | `HoverLayoutShift` | Something moves when the pointer hovers a control. | | |
 
 `LowContrast` measures the rendered pixels, so it sees gradients, opacity, and whatever covers the
-text. Disabled controls are exempt, as in WCAG.
+text. Disabled controls are exempt, as in WCAG. Low contrast of an icon is only a warning, because
+WCAG 1.4.11 asks it of icons that carry meaning, and nothing in a frame tells which ones do.
 
 A finding has its rule, severity, WCAG criterion, a message, the node with its element id, view, and
 source line, the bounds in logical pixels, and what was measured. A report fails if it has an error.
 Rules that couldn't run are listed as skipped, so that a pass never hides them.
 
 `LintConfig` sets every threshold, turns rules off, and changes severities. It can be read from
-JSON. A suppression accepts findings on an element and needs a reason, and a report lists the ones
-that match nothing anymore:
+JSON. A suppression accepts findings on an element and needs a reason: with a blank one it accepts
+nothing, and JSON with one is refused. A report lists the suppressions that accept nothing:
 
 ```rust
 let config = LintConfig::default().suppress(Rule::SmallTarget, "resize-handle", "drag only");
@@ -127,13 +128,16 @@ tape.assert_steady(5, StepBudget { allocs: 1, alloc_bytes: 24 });
 
 `assert_zero_alloc` allows no allocation at all. Both fail if `CountingAlloc` isn't installed or no
 step is left after the warmup. GPUI itself makes one allocation of 24 bytes for each update of an
-app, when it clears the element arena, so an idle window can't reach zero yet.
+app, when it clears the element arena, so an idle window can't reach zero yet. How long a step takes
+doesn't change its count: `Host::record` first makes room in GPUI's frame statistics, whose tables
+otherwise grow with the slowest frame so far.
 
 ## Fractional text
 
-`FractionalTextSystem::new(7.375, 16.25)` gives every character the same width, 7.375 px at a font
-size of 16. Layouts that only work when text has a whole number of pixels then fail the same way on
-every machine. It needs no font, and draws characters as solid boxes.
+`FractionalTextSystem::new(7.375, 16.25)` advances by 7.375 px for each column at a font size of 16.
+Most characters take one column, wide ones such as CJK and emoji two, and combining marks none.
+Layouts that only work when text has a whole number of pixels then fail the same way on every
+machine. It needs no font, and draws characters as solid boxes.
 
 ## Stories
 
@@ -169,7 +173,7 @@ A selector has any of `role`, `name`, `name_contains`, `value_contains`, `elemen
 `focused`. Events are `{"key": "ctrl-c"}`, `{"text": "abc"}`, `{"click": {"x": 10, "y": 20}}`,
 `mouse_move`, `mouse_down`, `mouse_up`, and `scroll`.
 
-A tree's revision grows when the tree changes, and the last 16 trees of each window are kept. An
+A tree's revision grows when the tree changes, and the last 16 trees of each open window are kept. An
 `action` names the revision it was chosen from, and is refused if the tree changed since.
 
 | Code | Meaning |
@@ -187,9 +191,13 @@ A tree's revision grows when the tree changes, and the last 16 trees of each win
 | -32006 | The node doesn't support the action. `data` has those it does. |
 
 The socket has mode 0600 from the moment it exists, and connections from other users are closed. Its
-path may not go through a symbolic link. A socket that an earlier process left behind is replaced;
-any other file is refused. The file is removed when the app ends, but not if the process is killed.
-A request may have 1 MiB, a batch 64 requests, and 8 clients can be connected at once. A client can
+path may not go through a symbolic link. It appears there once it takes connections, and never takes
+the place of a file. A socket that an earlier process left behind is replaced; any other file is
+refused. The file is removed when the app ends, but not if the process is killed, and a file that
+took its place meanwhile is left alone.
+
+A request may have 1 MiB, a batch 64 requests, and 8 clients can be connected at once. Clients take
+turns, one line each, so that none keeps the others waiting with many requests. A client can
 read the app's text and make it write PNG files wherever its user can, so treat the socket like a
 terminal of that user.
 
@@ -197,7 +205,8 @@ terminal of that user.
 
 - Windows are the test platform's. The tools don't attach to a window on a real display.
 - The linter reads what GPUI painted. Text that an app draws glyph by glyph with
-  `Window::paint_glyph_run` has no string, so its contrast is checked like an icon's.
+  `Window::paint_glyph_run`, or as a bare `LineLayout`, has no string, so its contrast is checked
+  like an icon's.
 - Content that scrolls may be cut off. The linter takes a hitbox in the place of the clip for a
   scroll container, which is a guess.
 - A width or height that isn't a number becomes zero before it is painted. `NonFiniteDraw` finds

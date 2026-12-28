@@ -1,6 +1,6 @@
 //! A steady frame allocates nothing, and one that allocates is found.
 
-use std::{hint::black_box, thread};
+use std::{hint::black_box, thread, time::Duration};
 
 use crate::common::{Fixture, even_text, host};
 use anyhow::Result;
@@ -25,10 +25,13 @@ impl Render for Row {
 
 struct List {
     rows: [Entity<Row>; 3],
+    /// Runs whenever the list renders.
+    work: fn(),
 }
 
 impl Render for List {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        (self.work)();
         let style = StyleRefinement::default().w(px(90.)).h(px(20.));
         div()
             .size_full()
@@ -40,7 +43,7 @@ fn open(host: &mut Host) -> Result<(gpui::AnyWindowHandle, Entity<List>)> {
     let mut list = None;
     let window = host.open(size(px(100.), px(100.)), |_, cx| {
         let rows = [0, 1, 2].map(|index| cx.new(|_| Row(index)));
-        let entity = cx.new(|_| List { rows });
+        let entity = cx.new(|_| List { rows, work: || () });
         list = Some(entity.clone());
         entity
     })?;
@@ -199,6 +202,63 @@ fn redrawing_cached_views_stays_within_its_budget() -> Result<()> {
             alloc_bytes: 4096,
         },
     );
+    Ok(())
+}
+
+/// How long a draw takes must not count, although GPUI's profiler keeps tables that would grow
+/// with the slowest one.
+#[test]
+fn a_slow_draw_costs_no_more_than_a_fast_one() -> Result<()> {
+    const WARMUP: usize = 30;
+    const SLOW: usize = 35;
+    fn pause() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    fn pause_and_allocate() {
+        pause();
+        drop(black_box(Box::new([0_u8; 48])));
+    }
+
+    // Each tape has its own window, whose profiler saw no slow draw yet.
+    let record = |work: fn()| -> Result<(FrameTape, FrameStep)> {
+        let mut host = host(even_text(), HeadlessBackend::Noop);
+        let (window, list) = open(&mut host)?;
+        let mut tape = FrameTape::with_capacity(40);
+        while !tape.is_full() {
+            let is_slow = tape.steps().len() == SLOW;
+            host.record(window, &mut tape, |_, cx| {
+                list.update(cx, |list, cx| {
+                    list.work = if is_slow { work } else { || () };
+                    cx.notify();
+                })
+            })?;
+        }
+        let fast = tape.steps()[SLOW - 1];
+        Ok((tape, fast))
+    };
+    let budget = |fast: FrameStep| StepBudget {
+        allocs: fast.allocs,
+        alloc_bytes: fast.alloc_bytes,
+    };
+
+    let (tape, fast) = record(pause)?;
+    tape.assert_steady(WARMUP, budget(fast));
+    println!("GREEN {:?}", tape.steps()[SLOW]);
+
+    let (tape, fast) = record(pause_and_allocate)?;
+    let message = tape
+        .check_steady(WARMUP, budget(fast))
+        .expect_err("a step allocated");
+    let expected = format!(
+        "step {SLOW} made {} allocations of {} bytes",
+        fast.allocs + 1,
+        fast.alloc_bytes + 48
+    );
+    assert!(
+        message.starts_with("1 of 10 ") && message.contains(&expected),
+        "{message}"
+    );
+    println!("RED   {message}");
     Ok(())
 }
 

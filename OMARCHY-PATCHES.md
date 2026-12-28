@@ -686,10 +686,14 @@ without either has neither the methods nor the state behind them.
 
 - `Window::rendered_texts` returns the text of the last frame: each shaped line
   with its font size, the painted bounds of its rows, and its clip. It is
-  recorded only while `Window::set_a11y_inspected` is on.
+  recorded only while `Window::set_a11y_inspected` is on. A bare `LineLayout` has
+  no string, so it is left out.
 - `Scene::non_finite_bounds` lists primitives painted at a position or size that
   is not finite. Most of them are culled, so the scene does not show them.
 - `Window::rendered_frame_id` identifies the last frame.
+- `Window::reserve_frame_statistics` makes room in the profiler's histograms for
+  frames of any length. They otherwise grow with the slowest frame so far, which
+  would make allocation counts depend on time.
 - `Window::perform_a11y_action` acts on a node as assistive technology would.
 - `HeadlessAppContext::test_window`, with `test-support` only, returns the test
   window behind a handle, to resize it or change its appearance.
@@ -705,8 +709,10 @@ without either has neither the methods nor the state behind them.
   a virtual clock, never changes the environment, and closes its windows on
   success and on failure.
 - The inspector's socket gets mode 0600 before it is bound, so its file never
-  has another mode. Its path is opened with `RESOLVE_NO_SYMLINKS`, and only the
-  file that was bound is removed on exit.
+  has another mode. Its path is opened with `RESOLVE_NO_SYMLINKS`. The socket is
+  bound under a random name and renamed once it listens, so no other file can be
+  taken for it. On exit the file is first moved to a random name, and only
+  removed if it is the one that was bound.
 
 ### Known limits
 

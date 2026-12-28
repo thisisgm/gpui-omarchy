@@ -244,7 +244,11 @@ impl<'a> Pass<'a> {
         self.findings.push(Finding {
             rule,
             severity,
-            wcag: rule.wcag(),
+            wcag: match (rule, text) {
+                // An icon falls under non-text contrast.
+                (Rule::LowContrast, None) => Some("1.4.11"),
+                _ => rule.wcag(),
+            },
             message,
             node,
             text: text.map(str::to_owned),

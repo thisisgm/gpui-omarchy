@@ -219,6 +219,18 @@ impl<'a> Session<'a> {
 
     /// Runs a method.
     pub fn call(&mut self, method: &str, params: Option<Value>) -> Answer {
+        let answer = self.run(method, params);
+        // The app may have closed windows, whose trees nobody can ask for anymore.
+        let windows = self.host.windows();
+        self.trees.retain(|id, _| {
+            windows
+                .iter()
+                .any(|window| window.window_id().as_u64() == *id)
+        });
+        answer
+    }
+
+    fn run(&mut self, method: &str, params: Option<Value>) -> Answer {
         match method {
             "hello" => self.hello(parse_params(params)?),
             "windows" => self.windows(parse_params(params)?),
@@ -546,4 +558,54 @@ fn check_advance(milliseconds: u64) -> Result<(), RpcError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::{AppContext as _, Context, IntoElement, Render, Window, div, px, size};
+
+    use super::*;
+    use crate::{FractionalTextSystem, HeadlessBackend, HostOptions};
+
+    struct Empty;
+
+    impl Render for Empty {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[test]
+    fn only_open_windows_keep_their_trees() -> Result<()> {
+        let mut host = Host::new(HostOptions {
+            text_system: Arc::new(FractionalTextSystem::new(8., 20.)),
+            assets: Arc::new(()),
+            backend: HeadlessBackend::Noop,
+        });
+        let main = host.open(size(px(100.), px(100.)), |_, cx| cx.new(|_| Empty))?;
+        let mut session = Session::new(&mut host);
+        for cycle in 1..=5 {
+            let dialog = session
+                .host
+                .open(size(px(50.), px(50.)), |_, cx| cx.new(|_| Empty))?;
+            session.call("windows", None)?;
+            assert_eq!(session.trees.len(), 2);
+
+            // The app closes the dialog itself, and the main window changes.
+            session
+                .host
+                .update(|cx| dialog.update(cx, |_, window, _| window.remove_window()))??;
+            session
+                .host
+                .resize(main, size(px(100. + cycle as f32), px(100.)))?;
+            session.call("windows", None)?;
+            let windows: Vec<u64> = session.trees.keys().copied().collect();
+            assert_eq!(windows, [main.window_id().as_u64()], "cycle {cycle}");
+        }
+        let diff = session.call("tree.diff", Some(json!({ "since": 1 })))?;
+        assert_eq!(diff["revision"], 6);
+        Ok(())
+    }
 }

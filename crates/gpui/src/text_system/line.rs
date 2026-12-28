@@ -141,8 +141,7 @@ impl ShapedLine {
             &mut Window,
         ),
     ) -> Result<()> {
-        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-        window.record_text(&self.text, self.layout.font_size);
+        let record = window.record_text(&self.text, self.layout.font_size);
         paint_line(
             origin,
             &self.layout,
@@ -152,6 +151,7 @@ impl ShapedLine {
             align_width,
             &self.decoration_runs,
             &[],
+            record,
             window,
             &mut paint_underline,
         )
@@ -408,6 +408,7 @@ impl LineLayout {
             align_width,
             decoration_runs,
             &[],
+            None, // Its string isn't known.
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
         )
@@ -477,8 +478,7 @@ impl WrappedLine {
             None => self.layout.wrap_width,
         };
 
-        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-        window.record_text(&self.text, self.layout.font_size());
+        let record = window.record_text(&self.text, self.layout.font_size());
         self.paint_rows(
             origin,
             line_height,
@@ -494,6 +494,7 @@ impl WrappedLine {
                     align_width,
                     decorations,
                     boundaries,
+                    record,
                     window,
                     &mut |_, origin, width, style, window| {
                         window.paint_underline(origin, width, style)
@@ -635,6 +636,8 @@ impl<'a> DecorationCursor<'a> {
     }
 }
 
+/// `record` is what [`Window::record_text`] returned for the line, or `None` if its string isn't
+/// known.
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -644,6 +647,7 @@ fn paint_line(
     align_width: Option<Pixels>,
     decoration_runs: &[DecorationRun],
     wrap_boundaries: &[WrapBoundary],
+    record: Option<usize>,
     window: &mut Window,
     paint_underline: &mut dyn FnMut(
         Range<usize>,
@@ -687,8 +691,7 @@ fn paint_line(
         let line = |origin, width| Bounds::new(origin, size(width, line_height));
         let row = line(glyph_origin, line_width(layout, text, px(0.), wraps.peek()));
         let mut unit = window.enter_text_unit(row, true);
-        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-        window.record_text_row(row);
+        window.record_text_row(record, row);
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
 
@@ -757,8 +760,7 @@ fn paint_line(
                         line_width(layout, text, glyph.position.x, wraps.peek()),
                     );
                     unit = window.enter_text_unit(row, true);
-                    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-                    window.record_text_row(row);
+                    window.record_text_row(record, row);
                 }
 
                 let mut finished_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> =
@@ -1702,6 +1704,7 @@ mod tests {
                     Some(px(16.)),
                     &wrapped.decoration_runs,
                     &wrapped.wrap_boundaries,
+                    None,
                     window,
                     &mut |range, origin, width, style, window| {
                         strokes.push((range, origin, width, *style));
