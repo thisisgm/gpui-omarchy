@@ -209,7 +209,18 @@ fn redrawing_cached_views_stays_within_its_budget() -> Result<()> {
 /// with the slowest one.
 #[test]
 fn a_slow_draw_costs_no_more_than_a_fast_one() -> Result<()> {
-    const WARMUP: usize = 30;
+    check_a_slow_draw(1)
+}
+
+/// A step counts what every window allocates, and each has a profiler of its own.
+#[test]
+fn a_slow_draw_of_another_window_costs_no_more_than_a_fast_one() -> Result<()> {
+    check_a_slow_draw(2)
+}
+
+fn check_a_slow_draw(windows: usize) -> Result<()> {
+    // GPUI keeps the last draw times of each window in a list that grows with its 33rd draw.
+    const WARMUP: usize = 32;
     const SLOW: usize = 35;
     fn pause() {
         thread::sleep(Duration::from_millis(20));
@@ -219,18 +230,26 @@ fn a_slow_draw_costs_no_more_than_a_fast_one() -> Result<()> {
         drop(black_box(Box::new([0_u8; 48])));
     }
 
-    // Each tape has its own window, whose profiler saw no slow draw yet.
+    // Each tape has its own windows, whose profilers saw no slow draw yet. Every step draws all of
+    // them, and the last one opened is slow once.
     let record = |work: fn()| -> Result<(FrameTape, FrameStep)> {
         let mut host = host(even_text(), HeadlessBackend::Noop);
         let (window, list) = open(&mut host)?;
+        let mut lists = vec![list];
+        while lists.len() < windows {
+            lists.push(open(&mut host)?.1);
+        }
         let mut tape = FrameTape::with_capacity(40);
         while !tape.is_full() {
             let is_slow = tape.steps().len() == SLOW;
             host.record(window, &mut tape, |_, cx| {
-                list.update(cx, |list, cx| {
-                    list.work = if is_slow { work } else { || () };
-                    cx.notify();
-                })
+                for (index, list) in lists.iter().enumerate() {
+                    list.update(cx, |list, cx| {
+                        let is_slow = is_slow && index + 1 == windows;
+                        list.work = if is_slow { work } else { || () };
+                        cx.notify();
+                    });
+                }
             })?;
         }
         let fast = tape.steps()[SLOW - 1];
@@ -255,7 +274,7 @@ fn a_slow_draw_costs_no_more_than_a_fast_one() -> Result<()> {
         fast.alloc_bytes + 48
     );
     assert!(
-        message.starts_with("1 of 10 ") && message.contains(&expected),
+        message.starts_with("1 of 8 ") && message.contains(&expected),
         "{message}"
     );
     println!("RED   {message}");

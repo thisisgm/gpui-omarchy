@@ -4032,8 +4032,9 @@ impl Window {
         &self.rendered_frame.painted_texts
     }
 
-    /// Makes room in the frame statistics for frames of any length, so that a slow frame allocates
-    /// no more than a fast one. Without the `profiler` feature there are no such statistics.
+    /// Makes room in this window's frame statistics for frames of up to an hour, so that a slow
+    /// frame allocates no more than a fast one. Without the `profiler` feature there are no such
+    /// statistics.
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub fn reserve_frame_statistics(&mut self) {
         #[cfg(feature = "profiler")]

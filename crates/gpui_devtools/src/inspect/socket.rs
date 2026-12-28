@@ -6,6 +6,7 @@ use std::{
     io::{self, Read as _, Write as _},
     os::{
         fd::{AsRawFd as _, OwnedFd},
+        linux::net::SocketAddrExt as _,
         unix::net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -18,6 +19,7 @@ use rustix::{
     fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat},
     io::Errno,
     net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt::socket_peercred},
+    path::Arg,
     process::getuid,
 };
 
@@ -62,29 +64,79 @@ fn remove(directory: &OwnedFd, name: &OsStr, file: (u64, u64)) -> Result<bool> {
 }
 
 /// Nothing removes a file only if it is a certain one, and a name can change hands between a check
-/// and the removal. So whatever has the name is first moved to one that nobody else uses, and
-/// moved back if it is another file.
+/// and the removal. So whatever has the name is first moved to where nobody else looks, and moved
+/// back if it is another file.
 fn move_and_remove(directory: &OwnedFd, name: &OsStr, file: (u64, u64)) -> Result<bool> {
-    let private = private_name();
-    rename(directory, name, &private)?;
-    if stat(directory, &private)?.is_some_and(|found| identity(&found) == file) {
-        rustix::fs::unlinkat(directory, &private, AtFlags::empty())?;
+    let private = PrivateDirectory::new(directory)?;
+    rename((directory, name), (&private.directory, PRIVATE_FILE))?;
+    if private.remove(file)? {
         return Ok(true);
     }
-    rename(directory, &private, name)
-        .with_context(|| format!("a file was left as {}", private.display()))?;
+    rename((&private.directory, PRIVATE_FILE), (directory, name))
+        .with_context(|| format!("a file was left in {}", private.name))?;
     Ok(false)
 }
 
-/// Renames a file unless the new name is taken.
-fn rename(directory: &OwnedFd, from: &OsStr, to: &OsStr) -> Result<()> {
-    rustix::fs::renameat_with(directory, from, directory, to, RenameFlags::NOREPLACE)?;
+/// The name of the only file in a [`PrivateDirectory`].
+const PRIVATE_FILE: &str = "socket";
+
+/// A new directory that only this user can enter, for a file whose name must not change hands. It
+/// has a random name. Dropping it removes the directory if it is empty.
+struct PrivateDirectory<'a> {
+    parent: &'a OwnedFd,
+    name: String,
+    directory: OwnedFd,
+}
+
+impl<'a> PrivateDirectory<'a> {
+    fn new(parent: &'a OwnedFd) -> Result<Self> {
+        let name = format!(".{}", random_name());
+        rustix::fs::mkdirat(parent, &name, Mode::RWXU)?;
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let directory = rustix::fs::openat(parent, &name, flags, Mode::empty())?;
+        // The umask may have taken some of the owner's rights.
+        rustix::fs::fchmod(&directory, Mode::RWXU)?;
+        Ok(Self {
+            parent,
+            name,
+            directory,
+        })
+    }
+
+    /// Removes the file in here if it is this one. Returns whether it did.
+    fn remove(&self, file: (u64, u64)) -> Result<bool> {
+        let is_file =
+            stat(&self.directory, PRIVATE_FILE)?.is_some_and(|found| identity(&found) == file);
+        if is_file {
+            rustix::fs::unlinkat(&self.directory, PRIVATE_FILE, AtFlags::empty())?;
+        }
+        Ok(is_file)
+    }
+}
+
+impl Drop for PrivateDirectory<'_> {
+    fn drop(&mut self) {
+        let _ = rustix::fs::unlinkat(self.parent, &self.name, AtFlags::REMOVEDIR);
+    }
+}
+
+/// Renames a file, given as a directory and a name in it, unless the new name is taken.
+fn rename(
+    (from_directory, from): (&OwnedFd, impl Arg),
+    (to_directory, to): (&OwnedFd, impl Arg),
+) -> Result<()> {
+    let flags = RenameFlags::NOREPLACE;
+    rustix::fs::renameat_with(from_directory, from, to_directory, to, flags)?;
     Ok(())
 }
 
-/// A random file name.
-fn private_name() -> OsString {
-    format!(".gpui-inspect-{:016x}", RandomState::new().hash_one(())).into()
+fn random_name() -> String {
+    format!("gpui-inspect-{:016x}", RandomState::new().hash_one(()))
+}
+
+/// A path to an open file that stays right when the file is renamed, and fits a socket's address.
+fn fd_path(file: &OwnedFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 fn identity(stat: &Stat) -> (u64, u64) {
@@ -100,7 +152,7 @@ fn is_own_socket(stat: &Stat) -> bool {
 }
 
 /// Looks at a file without following it if it is a symbolic link.
-fn stat(directory: &OwnedFd, name: &OsStr) -> Result<Option<Stat>> {
+fn stat(directory: &OwnedFd, name: impl Arg) -> Result<Option<Stat>> {
     match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => Ok(Some(stat)),
         Err(Errno::NOENT) => Ok(None),
@@ -132,42 +184,35 @@ impl InspectSocket {
             Errno::LOOP => anyhow::anyhow!("{} goes through a symbolic link", parent.display()),
             error => error.into(),
         })?;
-        // The directory can't be exchanged under this path, and long paths fit an address.
-        let folder = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
 
-        remove_stale(&directory, name, &SocketAddrUnix::new(folder.join(name))?)?;
-        let socket = rustix::net::socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-            None,
-        )?;
+        let address = SocketAddrUnix::new(fd_path(&directory).join(name))?;
+        remove_stale(&directory, name, &address)?;
+        let socket = unix_socket()?;
         // The file takes its mode from the socket, so no other user can open it even for a moment.
         rustix::fs::fchmod(&socket, Mode::RUSR | Mode::WUSR)?;
-        // The socket gets its name only once it listens. Until then nobody else knows its file, so
-        // the file found here is the one that was bound, and not one that took its place.
-        let private = private_name();
-        rustix::net::bind(&socket, &SocketAddrUnix::new(folder.join(&private))?)?;
+        // The socket gets its name only once it listens and its file was found to be its own.
+        let private = PrivateDirectory::new(&directory)?;
+        let address = fd_path(&private.directory).join(PRIVATE_FILE);
+        rustix::net::bind(&socket, &SocketAddrUnix::new(address)?)?;
         bound();
-        let created = stat(&directory, &private)?.context("the socket is gone")?;
-        // Nothing is removed on failure before this shows that the file is the socket's.
-        ensure!(
-            is_own_socket(&created)
-                && Mode::from_raw_mode(created.st_mode) == Mode::RUSR | Mode::WUSR,
-            "the file isn't a socket that only this user can open"
-        );
-        let mut file = SocketFile {
-            directory,
-            name: private,
-            identity: identity(&created),
-        };
         rustix::net::listen(&socket, MAX_CLIENTS as i32)?;
-        rename(&file.directory, &file.name, name)?;
-        file.name = name.to_owned();
-        Ok(Self {
-            file,
-            listener: UnixListener::from(socket),
-        })
+        let listener = UnixListener::from(socket);
+        let own = identity_of_bound(&private.directory, PRIVATE_FILE, &listener)?;
+        if let Err(error) = rename((&private.directory, PRIVATE_FILE), (&directory, name)) {
+            let _ = private.remove(own);
+            return Err(error);
+        }
+        drop(private);
+        let file = SocketFile {
+            directory,
+            name: name.to_owned(),
+            identity: own,
+        };
+        ensure!(
+            stat(&file.directory, name)?.is_some_and(|found| identity(&found) == own),
+            "another file took the socket's place"
+        );
+        Ok(Self { file, listener })
     }
 
     /// Answers every client until one quits.
@@ -203,6 +248,45 @@ impl InspectSocket {
     }
 }
 
+fn unix_socket() -> Result<OwnedFd> {
+    Ok(rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?)
+}
+
+/// Returns the identity of a file after showing that `listener` is bound to it. Two sockets of one
+/// user look the same, so this connects to the file and expects the connection at the listener.
+/// The file keeps its inode as long as the listener is open.
+fn identity_of_bound(
+    directory: &OwnedFd,
+    name: &str,
+    listener: &UnixListener,
+) -> Result<(u64, u64)> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = rustix::fs::openat(directory, name, flags, Mode::empty())?;
+    let found = rustix::fs::fstat(&file)?;
+    ensure!(
+        is_own_socket(&found) && Mode::from_raw_mode(found.st_mode) == Mode::RUSR | Mode::WUSR,
+        "the file isn't a socket that only this user can open"
+    );
+    // Its address tells the probe from any other client. No two open sockets have the same one.
+    let probe = unix_socket()?;
+    let probe_name = random_name();
+    let probe_address = SocketAddrUnix::new_abstract_name(probe_name.as_bytes())?;
+    rustix::net::bind(&probe, &probe_address)?;
+    // This path leads to the open file, whatever has its name by now.
+    rustix::net::connect(&probe, &SocketAddrUnix::new(fd_path(&file))?)?;
+    while let Ok((_, client)) = listener.accept() {
+        if client.as_abstract_name() == Some(probe_name.as_bytes()) {
+            return Ok(identity(&found));
+        }
+    }
+    bail!("another socket took the place of the file")
+}
+
 /// Removes a socket that this user's earlier process left behind, and refuses anything else.
 fn remove_stale(directory: &OwnedFd, name: &OsStr, address: &SocketAddrUnix) -> Result<()> {
     // Kept open, so that no other file gets the same inode meanwhile.
@@ -216,12 +300,7 @@ fn remove_stale(directory: &OwnedFd, name: &OsStr, address: &SocketAddrUnix) -> 
         is_own_socket(&found),
         "the file exists and isn't a socket of this user"
     );
-    let probe = rustix::net::socket_with(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-        None,
-    )?;
+    let probe = unix_socket()?;
     match rustix::net::connect(&probe, address) {
         Err(Errno::CONNREFUSED) => {
             ensure!(
@@ -382,7 +461,10 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::MetadataExt as _};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    };
 
     use super::*;
 
@@ -398,20 +480,69 @@ mod tests {
             .collect()
     }
 
+    /// The path of the only file below a directory.
+    fn only_file(directory: &Path) -> PathBuf {
+        let mut path = directory.to_owned();
+        while path.is_dir() {
+            let entries: Vec<_> = fs::read_dir(&path)
+                .expect("the directory can be read")
+                .map(|entry| entry.expect("the directory can be read").path())
+                .collect();
+            let [entry] = entries.as_slice() else {
+                panic!("{} has {} entries", path.display(), entries.len());
+            };
+            path = entry.clone();
+        }
+        path
+    }
+
     #[test]
     fn a_file_that_replaces_the_socket_before_it_is_checked_survives() {
         let directory = tempfile::tempdir().expect("a directory");
         let replace_socket = || {
-            for entry in fs::read_dir(directory.path()).expect("the directory can be read") {
-                let path = entry.expect("the directory can be read").path();
-                fs::remove_file(&path).expect("the socket was bound");
-                fs::write(&path, "keep").expect("the file can be written");
-            }
+            let path = only_file(directory.path());
+            fs::remove_file(&path).expect("the socket was bound");
+            fs::write(&path, "keep").expect("the file can be written");
         };
         let path = directory.path().join("inspect.sock");
         assert!(InspectSocket::try_bind(&path, replace_socket).is_err());
-        let files = files(directory.path());
-        assert!(matches!(files.as_slice(), [(_, content)] if content == "keep"));
+        let content = fs::read_to_string(only_file(directory.path()));
+        assert_eq!(content.expect("it is a regular file"), "keep");
+    }
+
+    /// Nothing in the attributes of the other socket's file tells the two apart.
+    #[test]
+    fn another_socket_that_replaces_the_socket_before_it_is_checked_survives() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let mut other = None;
+        let replace_socket = || {
+            let path = only_file(directory.path());
+            fs::remove_file(&path).expect("the socket was bound");
+            let listener = UnixListener::bind(&path).expect("the name is free");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("it is our file");
+            let inode = fs::metadata(&path).expect("the file exists").ino();
+            other = Some((listener, path, inode));
+        };
+        let path = directory.path().join("inspect.sock");
+        let bound = InspectSocket::try_bind(&path, replace_socket);
+        assert!(bound.is_err(), "the other socket was taken for this one");
+        drop(bound);
+
+        let (_listener, other_path, inode) = other.expect("the socket was replaced");
+        assert_eq!(only_file(directory.path()), other_path);
+        let found = fs::metadata(&other_path).expect("the other socket survives");
+        assert_eq!((found.ino(), found.mode() & 0o777), (inode, 0o600));
+        UnixStream::connect(&other_path).expect("the other socket still listens");
+    }
+
+    #[test]
+    fn a_socket_leaves_nothing_behind() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("inspect.sock");
+        let socket = InspectSocket::bind(&path).expect("the name is free");
+        assert_eq!(only_file(directory.path()), path);
+        drop(socket);
+        assert!(files(directory.path()).is_empty());
     }
 
     #[test]

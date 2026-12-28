@@ -128,9 +128,9 @@ tape.assert_steady(5, StepBudget { allocs: 1, alloc_bytes: 24 });
 
 `assert_zero_alloc` allows no allocation at all. Both fail if `CountingAlloc` isn't installed or no
 step is left after the warmup. GPUI itself makes one allocation of 24 bytes for each update of an
-app, when it clears the element arena, so an idle window can't reach zero yet. How long a step takes
-doesn't change its count: `Host::record` first makes room in GPUI's frame statistics, whose tables
-otherwise grow with the slowest frame so far.
+app, when it clears the element arena, so an idle window can't reach zero yet. How long a draw
+takes doesn't change the count, up to 1 hour per draw: `Host::record` first makes room in the frame
+statistics of every open window, whose tables otherwise grow with the slowest frame so far.
 
 ## Fractional text
 
@@ -195,6 +195,14 @@ path may not go through a symbolic link. It appears there once it takes connecti
 the place of a file. A socket that an earlier process left behind is replaced; any other file is
 refused. The file is removed when the app ends, but not if the process is killed, and a file that
 took its place meanwhile is left alone.
+
+Two limits come with that:
+
+- The file system that holds the socket must support `RENAME_NOREPLACE`, as ext4, XFS, Btrfs, and
+  tmpfs do. Elsewhere the socket doesn't open.
+- The socket is bound in a new directory named `.gpui-inspect-*` beside its path, and then renamed.
+  A process killed in between, or while it removes the file, may leave that directory behind. The
+  next start doesn't remove it, but you can.
 
 A request may have 1 MiB, a batch 64 requests, and 8 clients can be connected at once. Clients take
 turns, one line each, so that none keeps the others waiting with many requests. A client can

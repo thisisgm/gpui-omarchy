@@ -389,10 +389,11 @@ impl Host {
         tape: &mut FrameTape,
         step: impl FnOnce(&mut Window, &mut App),
     ) -> Result<()> {
-        let before = self.read_window(window, |window, _| {
-            window.reserve_frame_statistics();
-            window.rendered_frame_id()
-        })?;
+        // A step may draw every window, and each has statistics of its own.
+        for window in self.windows() {
+            self.read_window(window, |window, _| window.reserve_frame_statistics())?;
+        }
+        let before = self.read_window(window, |window, _| window.rendered_frame_id())?;
         let (outcome, allocated) = count_allocs(|| {
             self.read_window(window, step)?;
             self.cx.run_until_parked();

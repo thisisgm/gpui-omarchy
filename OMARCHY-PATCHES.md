@@ -691,9 +691,9 @@ without either has neither the methods nor the state behind them.
 - `Scene::non_finite_bounds` lists primitives painted at a position or size that
   is not finite. Most of them are culled, so the scene does not show them.
 - `Window::rendered_frame_id` identifies the last frame.
-- `Window::reserve_frame_statistics` makes room in the profiler's histograms for
-  frames of any length. They otherwise grow with the slowest frame so far, which
-  would make allocation counts depend on time.
+- `Window::reserve_frame_statistics` makes room in the profiler's histograms of
+  one window for frames of up to an hour. They otherwise grow with the slowest
+  frame so far, which would make allocation counts depend on time.
 - `Window::perform_a11y_action` acts on a node as assistive technology would.
 - `HeadlessAppContext::test_window`, with `test-support` only, returns the test
   window behind a handle, to resize it or change its appearance.
@@ -710,9 +710,10 @@ without either has neither the methods nor the state behind them.
   success and on failure.
 - The inspector's socket gets mode 0600 before it is bound, so its file never
   has another mode. Its path is opened with `RESOLVE_NO_SYMLINKS`. The socket is
-  bound under a random name and renamed once it listens, so no other file can be
-  taken for it. On exit the file is first moved to a random name, and only
-  removed if it is the one that was bound.
+  bound in a new directory with mode 0700. It moves to its path once a connection
+  to the file has arrived at the listener, so no other socket is taken for it. On
+  exit the file is first moved to such a directory, and only removed if it is the
+  one that was bound. Both moves need `RENAME_NOREPLACE`.
 
 ### Known limits
 
