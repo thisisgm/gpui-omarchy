@@ -562,6 +562,22 @@ pub(crate) struct KeyRepeat {
     current_keycode: Option<xkb::Keycode>,
 }
 
+impl KeyRepeat {
+    /// Makes a pressed key the repeating one and returns the id its timer must match.
+    ///
+    /// A key the keymap doesn't repeat returns `None` and leaves the repeat of another held key
+    /// alone, as the X server does.
+    fn press(&mut self, keycode: xkb::Keycode, repeats: bool) -> Option<u64> {
+        if !repeats {
+            return None;
+        }
+        self.current_id += 1;
+        self.current_keycode = Some(keycode);
+        // The compositor sends a rate of zero to disable repeat.
+        (self.characters_per_second > 0).then_some(self.current_id)
+    }
+}
+
 pub(crate) enum PendingActivation {
     /// URI to open in the web browser.
     Uri(String),
@@ -2787,6 +2803,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
                         let mut prefer_character_input = prefers_character_input(keymap_state);
+                        let repeats = keymap_state.get_keymap().key_repeats(keycode);
                         state.load_pending_compose_table();
                         if composes(state.modifiers)
                             && let Some(mut compose) = state.compose_state.take()
@@ -2860,12 +2877,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             prefer_character_input,
                         });
 
-                        state.repeat.current_id += 1;
-                        state.repeat.current_keycode = Some(keycode);
-
+                        let Some(id) = state.repeat.press(keycode, repeats) else {
+                            drop(state);
+                            focused_window.handle_input(input);
+                            return;
+                        };
                         let rate = state.repeat.characters_per_second;
-                        let repeat_interval = Duration::from_secs(1) / rate.max(1);
-                        let id = state.repeat.current_id;
+                        let repeat_interval = Duration::from_secs(1) / rate;
                         state
                             .loop_handle
                             .insert_source(Timer::from_duration(state.repeat.delay), {
@@ -2885,7 +2903,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                         && state.repeat.current_keycode.is_some()
                                         && state.keyboard_focused_window.is_some();
 
-                                    if !is_repeating || rate == 0 {
+                                    if !is_repeating {
                                         return TimeoutAction::Drop;
                                     }
 
@@ -4011,6 +4029,40 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn only_keys_the_keymap_repeats_start_a_repeat() {
+        let keymap = us_keymap();
+        let key = |name| keymap.key_by_name(name).expect("key in the us keymap");
+        let (letter, caps_lock) = (key("AC01"), key("CAPS"));
+        let mut repeat = KeyRepeat {
+            characters_per_second: 25,
+            delay: Duration::from_millis(500),
+            current_id: 0,
+            current_keycode: None,
+        };
+        assert_eq!(repeat.press(caps_lock, keymap.key_repeats(caps_lock)), None);
+        assert_eq!(repeat.current_keycode, None);
+
+        let first = repeat.press(letter, keymap.key_repeats(letter));
+        assert!(first.is_some());
+        assert_eq!(repeat.current_keycode, Some(letter));
+        // The letter is still held, so its timer goes on.
+        assert_eq!(repeat.press(caps_lock, keymap.key_repeats(caps_lock)), None);
+        assert_eq!(Some(repeat.current_id), first);
+        assert_eq!(repeat.current_keycode, Some(letter));
+    }
+
+    #[test]
+    fn a_repeat_rate_of_zero_starts_no_repeat() {
+        let mut repeat = KeyRepeat {
+            characters_per_second: 0,
+            delay: Duration::from_millis(500),
+            current_id: 0,
+            current_keycode: None,
+        };
+        assert_eq!(repeat.press(xkb::Keycode::new(38), true), None);
     }
 
     // A compositor sends a compiled keymap, so compile one and reload its text as the client does.
