@@ -110,9 +110,9 @@ assert!(report.passed, "{:#?}", report.findings);
 ## Tapes and allocations
 
 `CountingAlloc` is a global allocator that counts what each thread allocates, and `count_allocs`
-measures one closure. `FrameTape` has room for a fixed number of steps, so that recording allocates
-nothing. Each step holds whether the window drew, view cache hits and misses, allocations and their
-bytes, accessibility nodes, quads, and sprites.
+measures one closure. `FrameTape` has room for a fixed number of steps, so that `FrameTape::record`
+allocates nothing. Each step holds whether the window drew, view cache hits and misses, allocations
+and their bytes, accessibility nodes, quads, and sprites.
 
 ```rust
 #[global_allocator]
@@ -130,7 +130,8 @@ tape.assert_steady(5, StepBudget { allocs: 1, alloc_bytes: 24 });
 step is left after the warmup. GPUI itself makes one allocation of 24 bytes for each update of an
 app, when it clears the element arena, so an idle window can't reach zero yet. How long a draw
 takes doesn't change the count, up to 1 hour per draw: `Host::record` first makes room in the frame
-statistics of every open window, whose tables otherwise grow with the slowest frame so far.
+statistics of every window that is open when the step begins, whose tables otherwise grow with the
+slowest frame so far. A window that opens during the step gets that room only before the next one.
 
 ## Fractional text
 
@@ -196,13 +197,18 @@ the place of a file. A socket that an earlier process left behind is replaced; a
 refused. The file is removed when the app ends, but not if the process is killed, and a file that
 took its place meanwhile is left alone.
 
-Two limits come with that:
+Three limits come with that:
 
 - The file system that holds the socket must support `RENAME_NOREPLACE`, as ext4, XFS, Btrfs, and
   tmpfs do. Elsewhere the socket doesn't open.
 - The socket is bound in a new directory named `.gpui-inspect-*` beside its path, and then renamed.
-  A process killed in between, or while it removes the file, may leave that directory behind. The
-  next start doesn't remove it, but you can.
+  A process killed in between, or while it removes the file, may leave that directory behind, and
+  so may a start that fails after the socket was bound. The next start doesn't remove it, but you
+  can.
+- Mode 0700 keeps other users out of that directory, but not other processes of the same user.
+  Linux can't rename or unlink a file only if it is a certain one. What is said above about whose
+  file is published or removed therefore holds only if no such process changes the directory between
+  the check and the rename or unlink.
 
 A request may have 1 MiB, a batch 64 requests, and 8 clients can be connected at once. Clients take
 turns, one line each, so that none keeps the others waiting with many requests. A client can

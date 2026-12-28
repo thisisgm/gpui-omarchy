@@ -694,6 +694,8 @@ without either has neither the methods nor the state behind them.
 - `Window::reserve_frame_statistics` makes room in the profiler's histograms of
   one window for frames of up to an hour. They otherwise grow with the slowest
   frame so far, which would make allocation counts depend on time.
+  `App::reserve_all_window_frame_statistics` does so for all open windows in one
+  pass that runs no effects. Without the `profiler` feature both do nothing.
 - `Window::perform_a11y_action` acts on a node as assistive technology would.
 - `HeadlessAppContext::test_window`, with `test-support` only, returns the test
   window behind a handle, to resize it or change its appearance.
@@ -704,6 +706,8 @@ without either has neither the methods nor the state behind them.
   text, and pixels of a frame. `LowContrast` measures rendered pixels, not
   declared colors. A rule that could not run is reported as skipped.
 - `FrameTape` and `CountingAlloc` hold frames to an allocation budget.
+  `Host::record` reserves the frame statistics of the windows that are open when
+  a step begins, not those of a window that the step opens.
 - `FractionalTextSystem` measures text without fonts, in exact fractions.
 - `Harness` adds the `--gpui-*` flags to an app. It runs on `TestPlatform` with
   a virtual clock, never changes the environment, and closes its windows on
@@ -713,7 +717,10 @@ without either has neither the methods nor the state behind them.
   bound in a new directory with mode 0700. It moves to its path once a connection
   to the file has arrived at the listener, so no other socket is taken for it. On
   exit the file is first moved to such a directory, and only removed if it is the
-  one that was bound. Both moves need `RENAME_NOREPLACE`.
+  one that was bound. Both moves need `RENAME_NOREPLACE`. This assumes that no
+  other process of the same user changes the private directory between the check
+  and the rename or unlink. A kill, or an ordinary error after the bind, can
+  leave a `.gpui-inspect-*` directory behind.
 
 ### Known limits
 

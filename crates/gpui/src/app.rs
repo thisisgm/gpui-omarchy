@@ -1734,6 +1734,17 @@ impl App {
             .collect()
     }
 
+    /// Calls [`Window::reserve_frame_statistics`] on every open window, except one that is being
+    /// updated. This is a single pass that runs no effects, and nothing at all without the
+    /// `profiler` feature.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub fn reserve_all_window_frame_statistics(&mut self) {
+        #[cfg(feature = "profiler")]
+        for window in self.windows.values_mut().flatten() {
+            window.reserve_frame_statistics();
+        }
+    }
+
     /// Returns the window handles ordered by their appearance on screen, front to back.
     ///
     /// The first window in the returned list is the active/topmost window of the application.

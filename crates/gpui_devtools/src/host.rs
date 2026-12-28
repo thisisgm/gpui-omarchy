@@ -383,16 +383,19 @@ impl Host {
 
     /// Runs `step` on a window with all work it causes, and records on `tape` what that drew and
     /// allocated on this thread. Rasterizing isn't part of a step.
+    ///
+    /// How long a draw takes doesn't change what it allocates, up to an hour, in the windows that
+    /// are open when the step begins. A window that the step opens has no such guarantee.
     pub fn record(
         &mut self,
         window: AnyWindowHandle,
         tape: &mut FrameTape,
         step: impl FnOnce(&mut Window, &mut App),
     ) -> Result<()> {
-        // A step may draw every window, and each has statistics of its own.
-        for window in self.windows() {
-            self.read_window(window, |window, _| window.reserve_frame_statistics())?;
-        }
+        // A step may draw every window, and each has statistics of its own. This ends no update,
+        // because the end of each one visits all windows again.
+        self.cx
+            .update(|cx| cx.reserve_all_window_frame_statistics());
         let before = self.read_window(window, |window, _| window.rendered_frame_id())?;
         let (outcome, allocated) = count_allocs(|| {
             self.read_window(window, step)?;

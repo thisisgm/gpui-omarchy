@@ -142,6 +142,35 @@ fn an_idle_window_stays_within_its_budget() -> Result<()> {
     Ok(())
 }
 
+/// The end of an app update visits every window, so a step that ended one update for each window
+/// would take quadratic time.
+#[test]
+fn an_idle_step_ends_as_many_updates_with_many_windows_as_with_one() -> Result<()> {
+    let mut counts = Vec::new();
+    for windows in [1, 8, 32] {
+        let mut host = host(even_text(), HeadlessBackend::Noop);
+        let (window, _list) = open(&mut host)?;
+        for _ in 1..windows {
+            open(&mut host)?;
+        }
+        // The end of an update allocates once, which makes it countable from here.
+        let update = host.update(|cx| count_allocs(|| window.update(cx, |_, _, _| ())).1)?;
+        assert_eq!((update.allocs, update.bytes), (1, 24));
+
+        let mut tape = FrameTape::with_capacity(2);
+        // The first step makes room in the statistics of each window.
+        host.record(window, &mut tape, |_, _| {})?;
+        let (recorded, all) = count_allocs(|| host.record(window, &mut tape, |_, _| {}));
+        recorded?;
+        assert!(!tape.steps()[1].drew);
+        counts.push((windows, all.allocs, all.bytes));
+    }
+    println!("updates of an idle step as (windows, allocations, bytes): {counts:?}");
+    // One reads the frame before the step, one is the step, and one reads the frame after it.
+    assert_eq!(counts, [(1, 3, 72), (8, 3, 72), (32, 3, 72)]);
+    Ok(())
+}
+
 #[test]
 fn a_tape_tells_what_each_frame_drew() -> Result<()> {
     let mut host = host(even_text(), HeadlessBackend::Noop);
