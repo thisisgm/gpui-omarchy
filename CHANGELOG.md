@@ -15,9 +15,9 @@
 - With the `xdg-portal` feature, text in `TextRenderingMode::PlatformDefault` follows the desktop's `font-antialiasing` and `font-rgba-order` settings.
 - The error of a window that finds no usable GPU says why each adapter and each backend was rejected.
 - On X11 servers that enable detectable auto-repeat, GPUI marks repeat key presses as held so apps can distinguish them from fresh presses. The mark survives focus changes and slow input methods. `OMARCHY-PATCHES.md` names the cases in which it can be wrong.
-- Headless apps on Linux open working windows: they lay out, run frames at up to 60 Hz, answer resizes and window mode requests, and take input through `Window::dispatch_event`. With the new `headless-renderer` feature, `GPUI_HEADLESS_BACKEND` picks what draws them: `software`, `auto`, `hardware`, or `noop`, which loads no graphics driver.
+- Headless apps on Linux open working windows: they lay out, run frames, answer resizes and window mode requests, and take input through `Window::dispatch_event`. Their frame timer runs at 60 Hz, but a headless window is never active, so it draws at about 30 fps unless `WindowOptions::inactive_frame_interval` says otherwise. With the new `headless-renderer` feature, `GPUI_HEADLESS_BACKEND` picks what draws them: `software`, `auto`, `hardware`, or `noop`, which loads no graphics driver.
 - The new `text-system` feature shapes text in headless apps without `wayland` or `x11`, which already include it. `headless-renderer` is off by default.
-- `VisualTestAppContext` works on Linux, and `Window::render_to_image` draws Wayland, X11, and headless windows.
+- `VisualTestAppContext` works on Linux, and `Window::render_to_image` draws Wayland, X11, and headless windows. `visual_test_platform` leaves `XDG_ACTIVATION_TOKEN` and `WAYLAND_SOCKET` in the environment, because tests start with other threads running.
 - With the new `devtools` feature, or `test-support`, `Window::rendered_scene`, `rendered_hitboxes`, `rendered_debug_bounds`, `frame_cache_stats`, and `last_a11y_update` show what the last frame drew.
 - The new crate `gpui_visual_tests` renders a catalog of scenes to images without a display, and compares two sets of images. No other crate depends on it.
 - The page fault test of `bench_metrics` no longer fails when transparent huge pages back its memory.

@@ -56,7 +56,8 @@ that `GPUI_HEADLESS_BACKEND` names or the best adapter:
   mirrored window reflects its shapes; only subpixel text has colored edges. On a failure, the
   images and a difference image are written under `target/tmp/visual_invariants`.
 - `tests/inspection.rs`: every scene reports the same primitives, hitboxes, accessibility nodes
-  and cache statistics in a process without a graphics driver.
+  and cache statistics in a process without a graphics driver, and a failed capture closes its
+  window.
 - `tests/fonts.rs`: the bundled fonts cover every script sample.
 - `tests/compare.rs`: `compare_scenes`'s comparison, on small generated images.
 

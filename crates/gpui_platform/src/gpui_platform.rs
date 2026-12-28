@@ -130,7 +130,8 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
 /// platform's event loop.
 ///
 /// On Linux and FreeBSD, windows belong to the Wayland or X11 display the environment names.
-/// Without one, or with `GPUI_HEADLESS_BACKEND` set, they are drawn offscreen.
+/// Without one, or with `GPUI_HEADLESS_BACKEND` set, they are drawn offscreen. Unlike
+/// [`current_platform`], this takes no variables out of the environment, so other threads may run.
 ///
 /// # Panics
 ///

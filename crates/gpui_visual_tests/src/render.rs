@@ -5,7 +5,7 @@ use gpui::{
     AnyView, AnyWindowHandle, AppContext as _, AssetSource, Context, Entity, FontFallbacks,
     FrameCacheStats, HeadlessAppContext, IntoElement, ParentElement as _, Pixels,
     PlatformTextSystem, Point, Render, SharedString, StyleRefinement, Styled as _,
-    TextRenderingMode, Window, div, px, size,
+    TextRenderingMode, Window, WindowHandle, div, px, size,
 };
 use gpui_renderer_wgpu::CosmicTextSystem;
 use image::RgbaImage;
@@ -250,29 +250,30 @@ impl SceneRenderer {
                 caching: ViewCaching::Uncached,
             })
         })?;
-        let host = window
-            .entity(&self.cx)
-            .context("the scene's window has no root view")?;
-        let window: AnyWindowHandle = window.into();
-        self.cx
-            .simulate_window_scale_factor_change(window, variant.scale.0);
+        self.draw_and_close(window, |cx, window, host| {
+            cx.simulate_window_scale_factor_change(window, variant.scale.0);
 
-        let mut images = Vec::with_capacity(scenes.len());
-        for (index, scene) in scenes.iter().enumerate() {
-            if index > 0 {
-                self.cx.update_window(window, |_, window, cx| {
-                    let view = scene.build(&palette, window, cx);
-                    host.update(cx, |host, cx| {
-                        host.view = view;
-                        cx.notify();
-                    });
-                })?;
+            let mut images = Vec::with_capacity(scenes.len());
+            for (index, scene) in scenes.iter().enumerate() {
+                if index > 0 {
+                    cx.update_window(window, |_, window, cx| {
+                        let view = scene.build(&palette, window, cx);
+                        host.update(cx, |host, cx| {
+                            host.view = view;
+                            cx.notify();
+                        });
+                    })?;
+                }
+                settle(cx, window)?;
+                images.push(cx.capture_screenshot(window)?);
             }
-            settle(&mut self.cx, window)?;
-            images.push(self.cx.capture_screenshot(window)?);
-        }
-        self.close(window)?;
-        Ok(images)
+            Ok(images)
+        })
+    }
+
+    /// How many windows are open. Every method closes the window it opens, even if it fails.
+    pub fn open_windows(&mut self) -> usize {
+        self.cx.update(|cx| cx.windows().len())
     }
 
     /// Opens a window on `scene` and calls `capture` with each frame drawn.
@@ -298,14 +299,8 @@ impl SceneRenderer {
                 caching,
             })
         })?;
-        let host: Entity<Host> = window
-            .entity(&self.cx)
-            .context("the scene's window has no root view")?;
-        let window: AnyWindowHandle = window.into();
-        let view = self.cx.read_entity(&host, |host, _| host.view.clone());
-
-        let mut draw_frames = || {
-            let cx = &mut self.cx;
+        self.draw_and_close(window, |cx, window, host| {
+            let view = cx.read_entity(&host, |host, _| host.view.clone());
             cx.simulate_window_scale_factor_change(window, variant.scale.0);
             settle(cx, window)?;
 
@@ -322,10 +317,23 @@ impl SceneRenderer {
                 captures.push(capture(cx, window, frame)?);
             }
             Ok(captures)
-        };
-        let captures = draw_frames();
-        self.close(window)?;
-        captures
+        })
+    }
+
+    /// Calls `draw` with `window` and its root view, and closes the window even if that fails.
+    fn draw_and_close<T>(
+        &mut self,
+        window: WindowHandle<Host>,
+        draw: impl FnOnce(&mut HeadlessAppContext, AnyWindowHandle, Entity<Host>) -> Result<T>,
+    ) -> Result<T> {
+        let drawn = window
+            .entity(&self.cx)
+            .context("the scene's window has no root view")
+            .and_then(|host| draw(&mut self.cx, window.into(), host));
+        let closed = self.close(window.into());
+        let drawn = drawn?;
+        closed?;
+        Ok(drawn)
     }
 
     fn close(&mut self, window: AnyWindowHandle) -> Result<()> {

@@ -4503,6 +4503,66 @@ mod tests {
         Ok(())
     }
 
+    /// Runs in a child process that finds no Vulkan driver, so that every backend draws with OpenGL.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test thread has nothing else to do while the child runs"
+    )]
+    fn headless_backends_draw_with_opengl_at_the_same_time() -> anyhow::Result<()> {
+        const CHILD: &str = "GPUI_OPENGL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "wgpu_renderer::tests::headless_backends_draw_with_opengl_at_the_same_time",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("VK_DRIVER_FILES", "/nonexistent")
+                .env("VK_ICD_FILENAMES", "/nonexistent")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success() && stdout.contains("1 passed"),
+                "the child failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let draw = |backend| -> anyhow::Result<()> {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0.0, 0.0, 8.0, 8.0, gpui::red()));
+            scene.finish();
+            for _ in 0..4 {
+                let mut renderer = WgpuHeadlessRenderer::with_backend(backend)?;
+                assert_eq!(renderer.adapter_info().backend, wgpu::Backend::Gl);
+                for _ in 0..8 {
+                    let image = renderer.render_scene_to_image(&scene, device_size(8, 8))?;
+                    assert_pixel(&image, 4, 4, RED);
+                }
+                // The next renderer gets a new device while the other thread draws.
+                renderer.context.errors().mark_lost();
+            }
+            Ok(())
+        };
+        // `auto` draws on the one OpenGL adapter, and so does the backend that names its type.
+        let auto = WgpuHeadlessRenderer::with_backend(HeadlessBackend::Auto)?;
+        let named = match auto.adapter_info().device_type {
+            wgpu::DeviceType::Cpu => HeadlessBackend::Software,
+            _ => HeadlessBackend::Hardware,
+        };
+        std::thread::scope(|scope| {
+            let threads =
+                [HeadlessBackend::Auto, named].map(|backend| scope.spawn(move || draw(backend)));
+            threads
+                .into_iter()
+                .try_for_each(|thread| thread.join().expect("the thread draws"))
+        })
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn headless_renderer_draws_quads_with_distinct_colors() -> anyhow::Result<()> {

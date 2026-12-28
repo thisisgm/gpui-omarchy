@@ -92,6 +92,16 @@ fn run() -> Result<()> {
     if scenes.is_empty() {
         bail!("no scene is named {}", options.scenes.join(" or "));
     }
+    let variants: Vec<Variant> = scenes
+        .iter()
+        .flat_map(|scene| scene.variants.iter())
+        .filter(|variant| options.includes_variant(variant))
+        .collect();
+    for scale in &options.scales {
+        if variants.iter().all(|variant| variant.scale != *scale) {
+            bail!("nothing to render at {scale}");
+        }
+    }
     let mut renderer = SceneRenderer::new()?;
     if !renderer.draws_pixels() {
         return summarize(&mut renderer, &scenes, &options);

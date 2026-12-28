@@ -166,3 +166,62 @@ fn the_accessibility_tree_is_built_for_inspection_only_on_request(cx: &mut TestA
     draw(cx, |window, _| window.set_a11y_inspected(false));
     cx.update(|window, _| assert!(!window.is_a11y_active()));
 }
+
+struct Parent {
+    child: Entity<Leaf>,
+}
+
+impl Render for Parent {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.child.clone())
+    }
+}
+
+#[crate::test]
+fn view_names_are_kept_only_for_the_tree_drawn_last(cx: &mut TestAppContext) {
+    let (parent, cx) = cx.add_window_view(|_, cx| Parent {
+        child: cx.new(|_| Leaf("child")),
+    });
+    let names_after_replacing_the_child = |cx: &mut VisualTestContext| {
+        for _ in 0..8 {
+            draw(cx, |_, cx| {
+                parent.update(cx, |parent, cx| {
+                    parent.child = cx.new(|_| Leaf("child"));
+                    cx.notify();
+                })
+            });
+        }
+        cx.update(|window, _| window.a11y.view_type_names.len())
+    };
+    assert_eq!(
+        names_after_replacing_the_child(cx),
+        0,
+        "no tree needs the names"
+    );
+    for _ in 0..2 {
+        draw(cx, |window, _| window.set_a11y_inspected(true));
+        assert_eq!(
+            names_after_replacing_the_child(cx),
+            2,
+            "the parent and its child"
+        );
+        cx.update(|window, _| {
+            let update = window.last_a11y_update().expect("the tree was built");
+            let (button, _) = update
+                .tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Button)
+                .expect("the child has a node");
+            let view = update.node_info(*button).and_then(|info| info.view);
+            assert!(view.is_some_and(|view| view.ends_with("Leaf")), "{view:?}");
+        });
+
+        draw(cx, |window, _| window.set_a11y_inspected(false));
+        assert_eq!(
+            names_after_replacing_the_child(cx),
+            2,
+            "nothing is added without a tree"
+        );
+    }
+}

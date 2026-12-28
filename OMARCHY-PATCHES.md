@@ -588,7 +588,8 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - [#960](https://github.com/zed-industries/gpui/pull/960) by Lukas Wirth gives headless Linux apps `HeadlessWindows`: windows
   that tick frames on a coalesced 60 Hz timer, report resizes, keep their
   window mode, and use the platform's appearance. They replace the fork's inert
-  headless window. Their scale factor is always 1.
+  headless window. Their scale factor is always 1. They are never active, so by
+  default `WindowOptions::inactive_frame_interval` limits them to about 30 fps.
 - [#998](https://github.com/zed-industries/gpui/pull/998) by Lukas Wirth adds two features.
   `headless-renderer` gates offscreen drawing without `test-support` and is off
   by default. `text-system` shapes text in headless apps without `wayland` or
@@ -597,16 +598,24 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - [#962](https://github.com/zed-industries/gpui/pull/962) by Lukas Wirth lets `VisualTestAppContext` and
   `Window::render_to_image` work on Linux. Wayland and X11 windows and the
   headless renderer share one offscreen readback path. The fork's
-  `visual_test_platform` draws offscreen when no display is named.
-- `GPUI_HEADLESS_BACKEND` is the fork's own. `software` accepts CPU adapters
-  only, `hardware` rejects them, and `auto` prefers hardware and falls back to
-  software. `noop` creates no wgpu instance, so no graphics driver is loaded,
-  while layout, scenes, hitboxes, and accessibility trees are still produced.
-  Another name is an error. Unset, headless apps draw nothing and
-  `current_headless_renderer` uses `auto`. Windows on a display ignore it.
-- Every headless backend uses one wgpu instance that is never dropped. The Vulkan
-  loader can crash a thread that creates a device while another one destroys an
-  instance.
+  `visual_test_platform` draws offscreen when no display is named. It never
+  takes `XDG_ACTIVATION_TOKEN` or `WAYLAND_SOCKET` out of the environment, since
+  tests start with other threads running. For the same reason the probe for the
+  compositor's GPU connects to `WAYLAND_DISPLAY` itself instead of through
+  `Connection::connect_to_env`, which takes `WAYLAND_SOCKET`.
+- `GPUI_HEADLESS_BACKEND` is the fork's own. `software` accepts adapters of
+  `DeviceType::Cpu` only, such as Lavapipe and llvmpipe, `hardware` rejects
+  them, and `auto` prefers hardware and falls back to software. `noop` creates
+  no wgpu instance, so no graphics driver is loaded, while layout, scenes,
+  hitboxes, and accessibility trees are still produced. Another name is an
+  error. Unset, headless apps draw nothing and `current_headless_renderer` uses
+  `auto`. Windows on a display ignore it.
+- Every headless backend uses one wgpu instance and one list of adapters, which
+  are never dropped. The Vulkan loader can crash a thread that creates a device
+  while another one destroys an instance. With OpenGL, each enumeration wraps the
+  instance's one EGL context in a lock of its own, so devices from separate
+  enumerations fail with `BadAccess` when two threads draw. A device that replaces
+  a lost one comes from the same list.
 
 ### Visual tests
 
@@ -619,6 +628,11 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   windows report subpixel support only after
   `simulate_window_subpixel_rendering_support`, so other captures stay
   grayscale.
+- `tests/invariants.rs` lets a channel of a translated scene differ by 4, where
+  upstream allows 2: `TRANSLATION_TOLERANCE`. Dithering depends on a pixel's
+  position in the window and adds up where shadows overlap.
+- The mixed runs of `text_shaping` name their font families. The upstream scene
+  used the family only to choose a color, so every run was IBM Plex Sans.
 - The scenes use only fonts in the repository. The one new font is Noto Sans
   Hebrew, 27 KB.
 
@@ -633,7 +647,8 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   platform receives no tree that it did not request.
 - `NodeDebugInfo` names the element, the view, and the source location behind
   each accessibility node. The view name of an `Entity<T>` root is now the name
-  of `T`.
+  of `T`. View names are recorded only while a tree is built, and each tree
+  starts without the names of the last one.
 
 ### Tests
 

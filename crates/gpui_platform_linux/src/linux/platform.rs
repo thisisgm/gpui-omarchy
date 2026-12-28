@@ -423,6 +423,14 @@ impl LinuxPlatform {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
             .unwrap_or_default();
+        Self::with_startup_environment(allowed_modes, startup)
+    }
+
+    /// Like [`Self::new`], but leaves the environment of the process as it is.
+    fn with_startup_environment(
+        allowed_modes: WindowingModes,
+        startup: StartupEnvironment,
+    ) -> Self {
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
         let common = Rc::new(RefCell::new(common));
@@ -451,7 +459,9 @@ impl LinuxPlatform {
     /// Panics if the display server can't be reached.
     #[cfg(feature = "test-support")]
     pub(crate) fn for_visual_test() -> Self {
-        let platform = Self::new(WindowingModes::all());
+        // Tests start with other threads running, so the environment must not be edited.
+        let platform =
+            Self::with_startup_environment(WindowingModes::all(), StartupEnvironment::default());
         if std::env::var_os(HeadlessBackend::ENV).is_none_or(|name| name.is_empty()) {
             platform.connect_initially();
         }
@@ -4483,7 +4493,7 @@ mod startup_environment_tests {
 
         run_child(
             "prewarm_takes_the_startup_environment_out_of_the_process",
-            None,
+            &[],
         );
     }
 
@@ -4512,7 +4522,7 @@ mod startup_environment_tests {
 
         run_child(
             "taking_the_startup_environment_before_prewarm_is_idempotent",
-            None,
+            &[],
         );
     }
 
@@ -4545,12 +4555,33 @@ mod startup_environment_tests {
         for variable in ["GPUI_HEADLESS", "ZED_HEADLESS"] {
             run_child(
                 "headless_aliases_skip_prewarm_and_disable_windowing",
-                Some(variable),
+                &[(variable, "1")],
             );
         }
     }
 
-    fn run_child(name: &str, headless: Option<&str>) {
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn visual_tests_leave_the_startup_environment_alone() {
+        const BACKEND: &str = "GPUI_HEADLESS_BACKEND";
+        const SOCKET: (&str, &str) = ("WAYLAND_SOCKET", "0");
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // Without a headless backend it connects to `WAYLAND_DISPLAY`, where nothing listens.
+            let platform = std::panic::catch_unwind(crate::visual_test_platform);
+            assert_eq!(platform.is_ok(), std::env::var_os(BACKEND).is_some());
+            // A platform that connects looks for the compositor's GPU next.
+            assert!(crate::linux::detect_compositor_gpu().is_none());
+            assert_eq!(std::env::var("XDG_ACTIVATION_TOKEN").as_deref(), Ok(TOKEN));
+            assert_eq!(std::env::var(SOCKET.0).as_deref(), Ok(SOCKET.1));
+            return;
+        }
+
+        for backend in [&[(BACKEND, "noop"), SOCKET][..], &[SOCKET]] {
+            run_child("visual_tests_leave_the_startup_environment_alone", backend);
+        }
+    }
+
+    fn run_child(name: &str, variables: &[(&str, &str)]) {
         // Test names don't include the crate's name.
         let module = module_path!()
             .split_once("::")
@@ -4565,10 +4596,9 @@ mod startup_environment_tests {
             .env("WAYLAND_DISPLAY", "gpui-headless-test")
             .env_remove("DISPLAY")
             .env_remove("ZED_HEADLESS")
-            .env_remove("GPUI_HEADLESS");
-        if let Some(variable) = headless {
-            command.env(variable, "1");
-        }
+            .env_remove("GPUI_HEADLESS")
+            .env_remove("GPUI_HEADLESS_BACKEND")
+            .envs(variables.iter().copied());
         #[allow(
             clippy::disallowed_methods,
             reason = "the test thread has nothing else to do while the child runs"
@@ -4577,7 +4607,7 @@ mod startup_environment_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed"),
-            "child with {headless:?} failed\nstdout:\n{stdout}\nstderr:\n{}",
+            "child with {variables:?} failed\nstdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr),
         );
     }

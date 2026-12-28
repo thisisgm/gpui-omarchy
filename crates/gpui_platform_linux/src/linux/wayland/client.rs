@@ -2094,8 +2094,10 @@ fn take_or_detect_compositor_gpu() -> Option<CompositorGpuHint> {
     }
 }
 
-fn detect_compositor_gpu() -> Option<CompositorGpuHint> {
-    let connection = Connection::connect_to_env().ok()?;
+pub(crate) fn detect_compositor_gpu() -> Option<CompositorGpuHint> {
+    // Not `Connection::connect_to_env`, which takes `WAYLAND_SOCKET` out of the environment.
+    let socket_path = wayland_socket_path(&GraphicalEnvironment::detect()).ok()?;
+    let connection = Connection::from_socket(UnixStream::connect(socket_path).ok()?).ok()?;
     let (globals, mut event_queue) = registry_queue_init::<DmabufProbeState>(&connection).ok()?;
     let queue_handle = event_queue.handle();
 

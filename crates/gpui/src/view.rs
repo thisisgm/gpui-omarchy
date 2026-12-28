@@ -188,8 +188,7 @@ mod any_view {
         #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         window
             .a11y
-            .view_type_names
-            .insert(view.entity_id(), std::any::type_name::<V>());
+            .record_view_type_name(view.entity_id(), std::any::type_name::<V>());
         view.update(cx, |view, cx| view.render(window, cx).into_any_element())
     }
 }
@@ -243,8 +242,7 @@ impl<T: Render> View for Entity<T> {
         #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         window
             .a11y
-            .view_type_names
-            .insert(Entity::entity_id(&self), type_name::<T>());
+            .record_view_type_name(Entity::entity_id(&self), type_name::<T>());
         self.update(cx, |this, cx| {
             Render::render(this, window, cx).into_any_element()
         })

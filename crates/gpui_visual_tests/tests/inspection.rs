@@ -1,5 +1,5 @@
-//! What a window reports about the frame it drew last, over the whole scene catalog, and that it
-//! reports the same without a graphics driver.
+//! What a window reports about the frame it drew last, over the whole scene catalog, that it
+//! reports the same without a graphics driver, and that a failed capture leaves no window open.
 
 use std::process::Command;
 
@@ -39,11 +39,32 @@ fn describe(summaries: &[(String, FrameSummary)]) -> Vec<String> {
         .collect()
 }
 
-#[test]
+/// Runs `test` in a child process on the `noop` backend and returns its output.
 #[allow(
     clippy::disallowed_methods,
     reason = "the test thread has nothing else to do while the child runs"
 )]
+fn run_without_a_graphics_driver(test: &str) -> Result<String> {
+    let output = Command::new(std::env::current_exe().context("current test executable")?)
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, "1")
+        .env("GPUI_HEADLESS_BACKEND", "noop")
+        // Neither Vulkan nor EGL finds a driver here, so loading one would fail.
+        .env("VK_DRIVER_FILES", "/nonexistent")
+        .env("__EGL_VENDOR_LIBRARY_FILENAMES", "/nonexistent")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    ensure!(
+        output.status.success() && stdout.contains("1 passed"),
+        "the child failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(stdout)
+}
+
+#[test]
 fn frames_are_the_same_without_a_graphics_driver() -> Result<()> {
     if std::env::var_os(CHILD).is_some() {
         ensure!(
@@ -56,26 +77,7 @@ fn frames_are_the_same_without_a_graphics_driver() -> Result<()> {
         return Ok(());
     }
 
-    let output = Command::new(std::env::current_exe().context("current test executable")?)
-        .args([
-            "--exact",
-            "frames_are_the_same_without_a_graphics_driver",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("GPUI_HEADLESS_BACKEND", "noop")
-        // Neither Vulkan nor EGL finds a driver here, so loading one would fail.
-        .env("VK_DRIVER_FILES", "/nonexistent")
-        .env("__EGL_VENDOR_LIBRARY_FILENAMES", "/nonexistent")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("DISPLAY")
-        .output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    ensure!(
-        output.status.success(),
-        "the child failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stdout = run_without_a_graphics_driver("frames_are_the_same_without_a_graphics_driver")?;
     let without_driver: Vec<&str> = stdout
         .lines()
         .filter(|line| line.starts_with(MARK))
@@ -83,6 +85,27 @@ fn frames_are_the_same_without_a_graphics_driver() -> Result<()> {
     let expected = describe(&summaries()?);
     ensure!(!expected.is_empty(), "the catalog has no scenes");
     assert_eq!(without_driver, expected);
+    Ok(())
+}
+
+#[test]
+fn a_failed_capture_closes_its_window() -> Result<()> {
+    if std::env::var_os(CHILD).is_none() {
+        return run_without_a_graphics_driver("a_failed_capture_closes_its_window").map(drop);
+    }
+
+    let mut renderer = SceneRenderer::new()?;
+    let catalog = catalog();
+    let scene = catalog.first().context("the catalog has no scenes")?;
+    for _ in 0..2 {
+        ensure!(renderer.render_in_sequence(&[scene], VARIANT).is_err());
+        assert_eq!(renderer.open_windows(), 0);
+        ensure!(renderer.render(scene, VARIANT).is_err());
+        assert_eq!(renderer.open_windows(), 0);
+    }
+    let frames = renderer.summarize(scene, VARIANT, RenderOptions::default())?;
+    assert_eq!(frames.len(), scene.frames.len());
+    assert_eq!(renderer.open_windows(), 0);
     Ok(())
 }
 

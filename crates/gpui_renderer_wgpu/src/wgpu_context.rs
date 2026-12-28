@@ -298,13 +298,22 @@ impl WgpuContext {
             "the noop headless backend has no renderer"
         );
         // Shared by every backend and never dropped: the Vulkan loader can crash a thread that
-        // creates a device while another one destroys an instance.
-        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
-        let instance = INSTANCE.get_or_init(|| Self::instance(None)).clone();
+        // creates a device while another one destroys an instance. The adapters are shared too,
+        // even with the device that replaces a lost one: each enumeration gives the instance's one
+        // EGL context a lock of its own, and threads that hold different locks fail with
+        // `BadAccess`.
+        static INSTANCE: std::sync::OnceLock<(wgpu::Instance, Vec<wgpu::Adapter>)> =
+            std::sync::OnceLock::new();
+        let (instance, mut adapters) = INSTANCE
+            .get_or_init(|| {
+                let instance = Self::instance(None);
+                let adapters = gpui::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+                (instance, adapters)
+            })
+            .clone();
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
-                let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
                 Self::sort_adapters(&mut adapters, device_id_filter, None);
 
                 let mut skipped = Vec::new();

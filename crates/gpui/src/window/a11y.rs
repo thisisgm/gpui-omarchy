@@ -164,7 +164,7 @@ pub(crate) struct A11y {
     /// Retains the last tree update (and, in debug builds, per-node provenance)
     /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
     debug: debug::A11yDebug,
-    /// Maps a view's [`EntityId`] to its `Render` type name
+    /// Maps the [`EntityId`] of each view in the tree being built to its `Render` type name.
     #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
 }
@@ -218,10 +218,15 @@ impl A11y {
     /// See the docs for [`Self::active_flag`] and [`Self::active_this_frame`]
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
-        let requested = self.is_requested_by_platform();
+        self.active_this_frame = self.is_enabled() && self.is_requested();
+    }
+
+    fn is_requested(&self) -> bool {
         #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-        let requested = requested || self.inspected;
-        self.active_this_frame = self.is_enabled() && requested;
+        if self.inspected {
+            return true;
+        }
+        self.is_requested_by_platform()
     }
 
     pub(crate) fn is_requested_by_platform(&self) -> bool {
@@ -249,6 +254,14 @@ impl A11y {
 
     pub(crate) fn is_active(&self) -> bool {
         self.active_this_frame
+    }
+
+    /// Records the `Render` type name of a view, to name the view behind each node of the tree.
+    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
+    pub(crate) fn record_view_type_name(&mut self, view: EntityId, type_name: &'static str) {
+        if self.is_active() {
+            self.view_type_names.insert(view, type_name);
+        }
     }
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
@@ -310,6 +323,8 @@ impl A11y {
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.action_listeners.clear();
+        #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
+        self.view_type_names.clear();
         self.nodes
             .begin_frame(self.window_title.as_ref(), root_bounds);
     }

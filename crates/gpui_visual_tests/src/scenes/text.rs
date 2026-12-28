@@ -4,8 +4,8 @@ use std::ops::Range;
 
 use gpui::{
     AnyElement, Font, FontFeatures, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement,
-    ParentElement as _, SharedString, Styled as _, StyledText, UnderlineStyle, div, font, px, rgb,
-    size,
+    ParentElement as _, SharedString, Styled as _, StyledText, TextRun, UnderlineStyle, div, font,
+    px, rgb, size,
 };
 
 use crate::{
@@ -434,7 +434,7 @@ pub(crate) fn text_shaping() -> SceneSpec {
     )
 }
 
-/// One line of text in runs of different fonts, weights, slants and sizes.
+/// One line of text in runs of different fonts, weights and slants.
 fn mixed_runs(palette: &Palette) -> impl IntoElement {
     let runs: [(&str, &'static str, FontWeight, FontStyle); 4] = [
         ("Plex ", UI_FONT, FontWeight::NORMAL, FontStyle::Normal),
@@ -443,24 +443,22 @@ fn mixed_runs(palette: &Palette) -> impl IntoElement {
         ("italic", MONO_FONT, FontWeight::NORMAL, FontStyle::Italic),
     ];
     let text: String = runs.iter().map(|(text, ..)| *text).collect();
-    let mut start = 0;
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = runs
-        .iter()
-        .map(|(text, family, weight, style)| {
-            let range = start..start + text.len();
-            start = range.end;
-            let highlight = HighlightStyle {
-                font_weight: Some(*weight),
-                font_style: Some(*style),
-                color: (*family == MONO_FONT).then_some(palette.accent),
-                ..HighlightStyle::default()
-            };
-            (range, highlight)
+    let runs = runs
+        .into_iter()
+        .map(|(text, family, weight, style)| TextRun {
+            len: text.len(),
+            font: face(family, weight, style),
+            color: if family == MONO_FONT {
+                palette.accent
+            } else {
+                palette.text
+            },
+            ..TextRun::default()
         })
         .collect();
     div()
         .text_size(px(20.))
-        .child(StyledText::new(SharedString::from(text)).with_highlights(highlights))
+        .child(StyledText::new(SharedString::from(text)).with_runs(runs))
 }
 
 pub(crate) fn text_wrap() -> SceneSpec {
