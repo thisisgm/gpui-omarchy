@@ -239,11 +239,13 @@ impl Window {
             let delta = self.mirror.region_delta();
             let scope = self
                 .next_frame
+                .pointer
                 .mirror_input
                 .push_scope(self.mirror.scope, delta);
             self.mirror.scope = Some(scope);
             if let Some(node) = self.next_frame.dispatch_tree.active_node_id() {
-                self.next_frame.mirror_input.bind_node_scope(node, scope);
+                let input = &mut self.next_frame.pointer.mirror_input;
+                input.bind_node_scope(node, scope);
             }
             self.stamp_mirror_hits(range, None);
         }
@@ -266,7 +268,7 @@ impl Window {
         };
         let mut changed = false;
         for index in range {
-            let hitbox = &self.next_frame.hitboxes[index];
+            let hitbox = &self.next_frame.pointer.hitboxes[index];
             if inside.is_some_and(|bounds| {
                 hitbox.bounds.left() < bounds.left()
                     || hitbox.bounds.top() < bounds.top()
@@ -279,8 +281,9 @@ impl Window {
                 .mirror
                 .bounds(hitbox.bounds.intersect(&hitbox.content_mask.bounds))
                 .intersect(&self.mirror.physical_mask());
-            changed |= self.next_frame.mirror_input.bounds(index, hitbox) != physical;
-            self.next_frame.mirror_input.stamp(index, scope, physical);
+            let input = &mut self.next_frame.pointer.mirror_input;
+            changed |= input.bounds(index, hitbox) != physical;
+            input.stamp(index, scope, physical);
         }
         if changed {
             self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
@@ -288,7 +291,7 @@ impl Window {
     }
 
     pub(crate) fn mirror_owner(&self, position: Point<Pixels>) -> Option<usize> {
-        let frame = &self.rendered_frame;
+        let frame = self.pointer_frame();
         self.captured_hitbox
             .or_else(|| frame.hit_test(position).ids.first().copied())
             .and_then(|id| frame.mirror_input.hit_scope(&frame.hitboxes, id))
@@ -299,14 +302,13 @@ impl Window {
         bounds: Bounds<Pixels>,
         owner: Option<usize>,
     ) -> Bounds<Pixels> {
-        if !self.mirror.enabled {
+        let frame = self.pointer_frame();
+        if !frame.mirror_input.enabled {
             return bounds;
         }
-        self.rendered_frame.mirror_input.physical_bounds(
-            bounds,
-            owner,
-            &self.rendered_frame.mirror_units,
-        )
+        frame
+            .mirror_input
+            .physical_bounds(bounds, owner, &frame.mirror_units)
     }
 
     pub(crate) fn reuse_mirror_input(&mut self, range: &Range<PaintIndex>, offset: ReplayOffset) {
@@ -314,7 +316,7 @@ impl Window {
         let old_root = range.start.mirror_scope;
         let new_root = self.mirror.scope;
         let old_start = range.start.mirror_scopes_index;
-        let new_start = self.next_frame.mirror_input.scopes.len();
+        let new_start = self.next_frame.pointer.mirror_input.scopes.len();
         let remap = |id: Option<usize>| {
             id.map(|id| {
                 if Some(id) == old_root {
@@ -326,7 +328,7 @@ impl Window {
                 }
             })
         };
-        let scopes = self.rendered_frame.mirror_input.scopes
+        let scopes = self.rendered_frame.pointer.mirror_input.scopes
             [old_start..range.end.mirror_scopes_index]
             .iter()
             .cloned()
@@ -336,19 +338,20 @@ impl Window {
                 scope
             })
             .collect::<Vec<_>>();
-        self.next_frame.mirror_input.scopes.extend(scopes);
-        let mut parents = mem::take(&mut self.next_frame.mirror_input.deferred_parents);
+        self.next_frame.pointer.mirror_input.scopes.extend(scopes);
+        let mut parents = mem::take(&mut self.next_frame.pointer.mirror_input.deferred_parents);
         parents.retain(|(node, scope)| {
             let included = Some(*scope) == old_root
                 || *scope >= old_start && *scope < range.end.mirror_scopes_index;
             if included {
                 self.next_frame
+                    .pointer
                     .mirror_input
                     .bind_node_scope(*node, remap(Some(*scope)).unwrap());
             }
             !included
         });
-        self.next_frame.mirror_input.deferred_parents = parents;
+        self.next_frame.pointer.mirror_input.deferred_parents = parents;
         let old_hits = range.start.mirror_hitbox_start..range.start.mirror_hitbox_end;
         assert_eq!(
             old_hits.len(),
@@ -358,12 +361,13 @@ impl Window {
         for (hit_index, index) in old_hits.enumerate() {
             if let Some(hit) = self
                 .rendered_frame
+                .pointer
                 .mirror_input
                 .hits
                 .get(index)
                 .and_then(Option::as_ref)
             {
-                self.next_frame.mirror_input.stamp(
+                self.next_frame.pointer.mirror_input.stamp(
                     self.mirror.hitbox_start + hit_index,
                     remap(Some(hit.scope)).unwrap(),
                     (hit.physical + offset.physical).intersect(&physical_mask),
@@ -371,10 +375,10 @@ impl Window {
             }
         }
         let old_quads = range.start.mirror_quads_index..range.end.mirror_quads_index;
-        let new_quad_start = self.next_frame.mirror_input.quads.len();
+        let new_quad_start = self.next_frame.pointer.mirror_input.quads.len();
         let mask = self.replay_mask();
-        self.next_frame.mirror_input.quads.extend(
-            self.rendered_frame.mirror_input.quads[old_quads.clone()]
+        self.next_frame.pointer.mirror_input.quads.extend(
+            self.rendered_frame.pointer.mirror_input.quads[old_quads.clone()]
                 .iter()
                 .copied()
                 .map(|mut record| {
@@ -387,8 +391,8 @@ impl Window {
                     record
                 }),
         );
-        self.next_frame.mirror_units.extend(
-            self.rendered_frame.mirror_units
+        self.next_frame.pointer.mirror_units.extend(
+            self.rendered_frame.pointer.mirror_units
                 [range.start.mirror_units_index..range.end.mirror_units_index]
                 .iter()
                 .map(|unit| MirrorUnit {
@@ -406,8 +410,8 @@ impl Window {
                     ..*unit
                 }),
         );
-        self.next_frame.mirror_input.listeners.extend(
-            self.rendered_frame.mirror_input.listeners
+        self.next_frame.pointer.mirror_input.listeners.extend(
+            self.rendered_frame.pointer.mirror_input.listeners
                 [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
                 .iter()
                 .map(|scope| remap(*scope)),

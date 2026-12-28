@@ -107,6 +107,7 @@ fn layered(
     let glyph_x = cx.update(|window, _| {
         window
             .rendered_frame
+            .pointer
             .mirror_units
             .iter()
             .find(|unit| !unit.region && !unit.reflected)
@@ -330,6 +331,7 @@ fn an_unrelated_owned_hitbox_does_not_give_text_the_underlying_receivers_coordin
     cx.update(|window, _| {
         let text = window
             .rendered_frame
+            .pointer
             .mirror_units
             .iter()
             .find(|unit| !unit.region && !unit.reflected)

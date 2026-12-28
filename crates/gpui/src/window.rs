@@ -99,6 +99,8 @@ mod native_view;
 #[cfg(test)]
 mod present_hitbox_tests;
 mod prompts;
+#[cfg(test)]
+mod round2_tests;
 
 pub use a11y::A11ySubtreeBuilder;
 #[cfg(any(test, feature = "test-support", feature = "devtools"))]
@@ -790,17 +792,24 @@ pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
+type WindowMouseCallback = dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App);
+
+#[derive(Clone)]
 pub(crate) enum AnyMouseListener {
     Window {
-        callback: Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
+        callback: Rc<RefCell<WindowMouseCallback>>,
         replayable: bool,
     },
-    Element(Box<ElementMouseListener>),
-    Hover(Box<HoverMouseListener>),
-    GroupHover(Box<GroupHoverListener>),
-    Active(Box<ActiveMouseListener>),
+    Element {
+        hitbox: Hitbox,
+        listener: Rc<ElementMouseListener>,
+    },
+    Hover(HoverMouseListener),
+    GroupHover(GroupHoverListener),
+    Active(ActiveMouseListener),
 }
 
+#[derive(Clone)]
 pub(crate) struct HoverMouseListener {
     hitbox: HitboxId,
     view: EntityId,
@@ -815,6 +824,7 @@ impl HoverMouseListener {
     }
 }
 
+#[derive(Clone)]
 struct GroupMouseBinding {
     name: SharedString,
     hitbox: Option<GroupHitbox>,
@@ -838,6 +848,7 @@ impl GroupMouseBinding {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct GroupHoverListener {
     group: GroupMouseBinding,
     own_hitbox: Option<HitboxId>,
@@ -864,6 +875,7 @@ impl GroupHoverListener {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ActiveMouseListener {
     group: Option<GroupMouseBinding>,
     element: HitboxId,
@@ -902,21 +914,18 @@ impl ActiveMouseListener {
     }
 }
 
-/// Keep the hitbox in the callback's allocation. It becomes available at paint,
-/// when the listener moves from the element into the rendered frame.
+/// Share the callback across cached generations without sharing their geometry.
 pub(crate) struct ElementMouseListener<
     F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, &mut Window, &mut App),
 > {
-    hitbox: Option<Hitbox>,
     callback: F,
 }
 
 impl ElementMouseListener {
     pub(crate) fn new<E: MouseEvent>(
         listener: impl Fn(&E, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static,
-    ) -> Box<Self> {
-        Box::new(ElementMouseListener {
-            hitbox: None,
+    ) -> Rc<Self> {
+        Rc::new(ElementMouseListener {
             callback: move |event: &dyn Any,
                             phase,
                             hitbox: &Hitbox,
@@ -944,12 +953,12 @@ impl AnyMouseListener {
             .and_then(PlatformInput::mouse_event)
             .unwrap_or(event);
         match self {
-            Self::Window { callback, .. } => callback(event, phase, window, cx),
-            Self::Element(listener) => {
-                let hitbox = listener
-                    .hitbox
-                    .as_ref()
-                    .expect("listener registered without a hitbox");
+            Self::Window { callback, .. } => {
+                if let Ok(mut callback) = callback.try_borrow_mut() {
+                    callback(event, phase, window, cx);
+                }
+            }
+            Self::Element { hitbox, listener } => {
                 (listener.callback)(event, phase, hitbox, window, cx);
             }
             Self::Hover(listener)
@@ -1133,12 +1142,8 @@ impl Hitbox {
     /// Checks whether this hitbox would be hovered at `position`, regardless of the current input
     /// modality or mouse position.
     pub fn is_hovered_at(&self, position: Point<Pixels>, window: &Window) -> bool {
-        let frame = if window.mirror.scope.is_some() {
-            &window.next_frame
-        } else {
-            &window.rendered_frame
-        };
-        let position = if window.mirror.enabled {
+        let frame = window.pointer_for_read();
+        let position = if frame.mirror_input.enabled {
             let scope = frame.mirror_input.hit_scope(&frame.hitboxes, self.id);
             frame
                 .mirror_input
@@ -1151,11 +1156,7 @@ impl Hitbox {
         } else {
             position
         };
-        let hit_test = if window.mirror.scope.is_some() {
-            frame.hit_test(position)
-        } else {
-            window.presented_hitboxes.hit_test(frame, position)
-        };
+        let hit_test = frame.hit_test(position);
         hit_test
             .ids
             .iter()
@@ -1356,24 +1357,16 @@ pub(crate) struct Frame {
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
-    pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
-    pub(crate) hitboxes: Vec<Hitbox>,
+    pub(crate) pointer: PointerFrame,
     modal_hosts: Vec<modal::ModalHost>,
-    inert_hitboxes: FxHashSet<HitboxId>,
-    pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     non_translatable_prepaint_count: usize,
     group_hitbox_count: usize,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
-    pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     pub(crate) painted_images: Vec<RenderImageParams>,
-    /// Regions painted left to right in a mirrored window, for pointer and IME mapping.
-    pub(crate) mirror_units: Vec<MirrorUnit>,
-    /// Physical hit geometry and paint ownership, separate from logical receiver coordinates.
-    pub(crate) mirror_input: MirrorInput,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
@@ -1475,61 +1468,65 @@ impl ReplayOffset {
     }
 }
 
+/// Geometry and listeners from the same paint pass. The last presented
+/// generation survives frame swaps while the renderer recovers.
 #[derive(Default)]
-struct PresentedHitboxes {
-    frame_id: u64,
-    failed: bool,
-    previous: Vec<Hitbox>,
+pub(crate) struct PointerFrame {
+    pub(crate) mouse_listeners: Vec<AnyMouseListener>,
+    pub(crate) hitboxes: Vec<Hitbox>,
+    inert_hitboxes: FxHashSet<HitboxId>,
+    pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
+    cursor_styles: Vec<CursorStyleRequest>,
+    pub(crate) mirror_units: Vec<MirrorUnit>,
+    pub(crate) mirror_input: MirrorInput,
 }
 
-impl PresentedHitboxes {
+impl PointerFrame {
+    fn clear(&mut self) {
+        self.mouse_listeners.clear();
+        self.hitboxes.clear();
+        self.inert_hitboxes.clear();
+        self.window_control_hitboxes.clear();
+        self.cursor_styles.clear();
+        self.mirror_units.clear();
+        self.mirror_input.clear();
+    }
+}
+
+#[derive(Default)]
+struct PresentedPointer {
+    frame_id: u64,
+    failed: bool,
+    previous: PointerFrame,
+}
+
+impl PresentedPointer {
     fn preserve(&mut self, frame: &mut Frame) {
-        if self.frame_id == 0 || self.frame_id != frame.frame_id {
-            return;
+        if self.frame_id != 0 && self.frame_id == frame.frame_id {
+            mem::swap(&mut self.previous, &mut frame.pointer);
         }
-        // Keep the actual painted geometry. The source vectors can be recycled
-        // after the frame swap and the next draw still owns its cache indices.
-        for (index, hitbox) in frame.hitboxes.iter_mut().enumerate() {
-            if frame.mirror_input.enabled {
-                let bounds = frame.mirror_input.bounds(index, hitbox);
-                hitbox.bounds = bounds;
-                hitbox.content_mask.bounds = bounds;
-            }
-        }
-        if !frame.inert_hitboxes.is_empty() {
-            frame
-                .hitboxes
-                .retain(|hitbox| !frame.inert_hitboxes.contains(&hitbox.id));
-        }
-        mem::swap(&mut self.previous, &mut frame.hitboxes);
     }
 
-    fn hit_test(&self, frame: &Frame, position: Point<Pixels>) -> HitTest {
-        if self.failed && self.frame_id != 0 && self.frame_id != frame.frame_id {
-            let hitboxes = self.previous.iter().enumerate().map(|(index, hitbox)| {
-                let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-                (index, hitbox, bounds)
-            });
-            HitTest::at(position, hitboxes)
-        } else {
-            frame.hit_test(position)
-        }
+    fn uses_previous(&self, frame: &Frame) -> bool {
+        self.failed && self.frame_id != 0 && self.frame_id != frame.frame_id
     }
 }
 
 impl HitTest {
     fn at<'a>(
         position: Point<Pixels>,
-        hitboxes: impl DoubleEndedIterator<Item = (usize, &'a Hitbox, Bounds<Pixels>)>,
+        hitboxes: impl DoubleEndedIterator<Item = (usize, &'a Hitbox, Bounds<Pixels>, bool)>,
     ) -> Self {
         let mut hit_test = Self::default();
         let mut hover_blocked = false;
-        for (index, hitbox, bounds) in hitboxes.rev() {
+        for (index, hitbox, bounds, inert) in hitboxes.rev() {
             if !bounds.contains(&position) {
                 continue;
             }
-            hit_test.ids.push(hitbox.id);
-            hit_test.indices.push(index);
+            if !inert {
+                hit_test.ids.push(hitbox.id);
+                hit_test.indices.push(index);
+            }
             if !hover_blocked && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll {
                 hit_test.hover_hitbox_count = hit_test.ids.len();
                 hover_blocked = true;
@@ -1559,22 +1556,16 @@ impl Frame {
             window_active: false,
             element_states: FxHashMap::default(),
             accessed_element_states: Vec::new(),
-            mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
-            hitboxes: Vec::new(),
+            pointer: PointerFrame::default(),
             modal_hosts: Vec::new(),
-            inert_hitboxes: FxHashSet::default(),
-            window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             non_translatable_prepaint_count: 0,
             group_hitbox_count: 0,
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
-            cursor_styles: Vec::new(),
             painted_images: Vec::new(),
-            mirror_units: Vec::new(),
-            mirror_input: MirrorInput::default(),
 
             #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             debug_bounds: FxHashMap::default(),
@@ -1599,19 +1590,13 @@ impl Frame {
         self.frame_id = 0;
         self.element_states.clear();
         self.accessed_element_states.clear();
-        self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
+        self.pointer.clear();
         self.input_handlers.clear();
         self.tooltip_requests.clear();
-        self.cursor_styles.clear();
         self.painted_images.clear();
-        self.mirror_units.clear();
-        self.mirror_input.clear();
-        self.hitboxes.clear();
         self.modal_hosts.clear();
-        self.inert_hitboxes.clear();
-        self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.non_translatable_prepaint_count = 0;
         self.group_hitbox_count = 0;
@@ -1632,7 +1617,9 @@ impl Frame {
             self.inspector_hitboxes.clear();
         }
     }
+}
 
+impl PointerFrame {
     pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
         self.cursor_styles
             .iter()
@@ -1657,19 +1644,23 @@ impl Frame {
         position: Point<Pixels>,
         indices: impl DoubleEndedIterator<Item = usize>,
     ) -> HitTest {
-        let hitboxes = indices.filter_map(|index| {
+        let hitboxes = indices.map(|index| {
             let hitbox = &self.hitboxes[index];
-            if self.inert_hitboxes.contains(&hitbox.id) {
-                return None;
-            }
             let bounds = if self.mirror_input.enabled {
                 self.mirror_input.bounds(index, hitbox)
             } else {
                 hitbox.bounds.intersect(&hitbox.content_mask.bounds)
             };
-            Some((index, hitbox, bounds))
+            let inert = self.inert_hitboxes.contains(&hitbox.id);
+            (index, hitbox, bounds, inert)
         });
         HitTest::at(position, hitboxes)
+    }
+}
+
+impl Frame {
+    pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
+        self.pointer.hit_test(position)
     }
 
     pub(crate) fn focus_path(&self) -> SmallVec<[FocusId; 8]> {
@@ -1715,16 +1706,16 @@ impl Frame {
         let buffers: [&mut dyn TrimBuffer; FRAME_BUFFERS] = [
             &mut self.element_states,
             &mut self.accessed_element_states,
-            &mut self.mouse_listeners,
+            &mut self.pointer.mouse_listeners,
             &mut self.dispatch_tree.nodes,
-            &mut self.hitboxes,
-            &mut self.window_control_hitboxes,
+            &mut self.pointer.hitboxes,
+            &mut self.pointer.window_control_hitboxes,
             &mut self.deferred_draws,
             &mut self.input_handlers,
             &mut self.tooltip_requests,
-            &mut self.cursor_styles,
+            &mut self.pointer.cursor_styles,
             &mut self.painted_images,
-            &mut self.mirror_units,
+            &mut self.pointer.mirror_units,
         ];
         (buffers, &mut self.buffer_marks)
     }
@@ -2100,7 +2091,7 @@ pub struct Window {
     pub(crate) frame_presented_observers: SingleSubscriberSet<AnyObserver>,
     frame_presented_hooked: bool,
     frame_feedback_hooked: bool,
-    presented_hitboxes: PresentedHitboxes,
+    presented_pointer: PresentedPointer,
     gpu_completion_hooked: bool,
     gpu_completion_observers:
         SingleSubscriberSet<Box<dyn FnMut(GpuCompletion, &mut Window, &mut App) -> bool>>,
@@ -3207,7 +3198,7 @@ impl Window {
             Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
+                        for (area, hitbox) in &window.pointer_frame().window_control_hitboxes {
                             if window.mouse_hit_test.ids.contains(&hitbox.id) {
                                 return Some(*area);
                             }
@@ -3406,7 +3397,7 @@ impl Window {
             frame_presented_observers: SingleSubscriberSet::new(),
             frame_presented_hooked: false,
             frame_feedback_hooked: false,
-            presented_hitboxes: PresentedHitboxes::default(),
+            presented_pointer: PresentedPointer::default(),
             gpu_completion_hooked: false,
             gpu_completion_observers: SingleSubscriberSet::new(),
             frame_feedback_observers: SingleSubscriberSet::new(),
@@ -3664,7 +3655,7 @@ impl Window {
                 "cached": self.modifiers,
                 "platform": platform_window.modifiers(),
             },
-            "cursor_style": self.rendered_frame.cursor_style(self),
+            "cursor_style": self.pointer_frame().cursor_style(self),
             "frame": {
                 "dirty": self.invalidator.is_dirty(),
                 "needs_present": self.needs_present.get(),
@@ -3797,13 +3788,6 @@ impl Window {
 
     /// Move focus to the element associated with the given [`FocusHandle`].
     pub fn focus(&mut self, handle: &FocusHandle, cx: &mut App) {
-        let tree = &self.rendered_frame.dispatch_tree;
-        if tree
-            .focusable_node_id(handle.id)
-            .is_some_and(|node| tree.node(node).modal_inert)
-        {
-            return;
-        }
         self.set_focused_handle(handle, cx);
     }
 
@@ -4365,7 +4349,7 @@ impl Window {
     /// Returns the most recently rendered frame's hitboxes, back to front.
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub fn rendered_hitboxes(&self) -> &[Hitbox] {
-        &self.rendered_frame.hitboxes
+        &self.rendered_frame.pointer.hitboxes
     }
 
     /// Returns the bounds of each element painted with a
@@ -5207,12 +5191,14 @@ impl Window {
         if let Some(unit) = entered.as_mut() {
             let scope = self
                 .next_frame
+                .pointer
                 .mirror_input
                 .push_scope(previous_scope, Some(unit.delta));
             self.mirror.scope = Some(scope);
             unit.scope = Some(scope);
             self.mirror.unit_scope(scope);
             self.next_frame
+                .pointer
                 .mirror_units
                 .push(self.mirror.visible(*unit));
             self.stamp_mirror_hits(
@@ -5234,7 +5220,8 @@ impl Window {
     ) -> Option<MirrorUnit> {
         let entered = self.mirror.enter(line, false);
         if let Some(unit) = entered.filter(|_| hit) {
-            self.next_frame.mirror_units.push(self.mirror.visible(unit));
+            let unit = self.mirror.visible(unit);
+            self.next_frame.pointer.mirror_units.push(unit);
         }
         entered
     }
@@ -5283,17 +5270,18 @@ impl Window {
         node_id: DispatchNodeId,
         cx: &App,
     ) -> bool {
-        self.rendered_frame
-            .dispatch_tree
-            .is_action_available(action, node_id)
-            || cx
-                .global_action_listeners
-                .contains_key(&action.as_any().type_id())
+        let tree = &self.rendered_frame.dispatch_tree;
+        !tree.node(node_id).modal_inert
+            && (tree.is_action_available(action, node_id)
+                || (tree.node(node_id).modal_root.is_none()
+                    && cx
+                        .global_action_listeners
+                        .contains_key(&action.as_any().type_id())))
     }
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
-        if !self.mirror.enabled {
+        if !self.pointer_for_read().mirror_input.enabled {
             return self.mouse_position;
         }
         if let Some(scope) = self.mirror.scope {
@@ -5316,12 +5304,8 @@ impl Window {
     ///
     /// The capture is automatically released on mouse up.
     pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
-        self.captured_mirror = self.mirror.enabled.then(|| {
-            let frame = if self.mirror.scope.is_some() {
-                &self.next_frame
-            } else {
-                &self.rendered_frame
-            };
+        self.captured_mirror = self.pointer_for_read().mirror_input.enabled.then(|| {
+            let frame = self.pointer_for_read();
             let owner = frame.mirror_input.hit_scope(&frame.hitboxes, hitbox_id);
             let (position, unmirrored, reflected) =
                 self.mirror_mapping(self.mouse_position, owner, false, None);
@@ -5579,9 +5563,9 @@ impl Window {
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
-        self.presented_hitboxes.preserve(&mut self.next_frame);
+        self.presented_pointer.preserve(&mut self.next_frame);
         self.next_frame.clear();
-        if self.presented_hitboxes.failed {
+        if self.presented_pointer.failed {
             self.update_pointer_hit_test();
         }
         self.image_atlas_cache.finish_frame(
@@ -5686,12 +5670,24 @@ impl Window {
     #[profiling::function]
     fn present(&mut self, cx: &mut App) {
         self.memory_used(cx.background_executor().now(), cx);
-        if let Some(event) = self.submit_scene() {
+        #[cfg(feature = "profiler")]
+        let high_rate_input = self
+            .input_rate_tracker
+            .borrow()
+            .is_high_rate(cx.background_executor().now());
+        let event = self.submit_scene(
+            #[cfg(feature = "profiler")]
+            high_rate_input,
+        );
+        if let Some(event) = event {
             self.frame_feedback(event, cx);
         }
     }
 
-    fn submit_scene(&mut self) -> Option<FrameFeedbackEvent> {
+    fn submit_scene(
+        &mut self,
+        #[cfg(feature = "profiler")] high_rate_input: bool,
+    ) -> Option<FrameFeedbackEvent> {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
@@ -5700,10 +5696,10 @@ impl Window {
             .platform_window
             .submit_frame(&self.rendered_frame.scene);
         let presented = matches!(submission, crate::FrameSubmission::Presented(_));
-        let was_failed = std::mem::replace(&mut self.presented_hitboxes.failed, !presented);
+        let was_failed = std::mem::replace(&mut self.presented_pointer.failed, !presented);
         if presented {
-            self.presented_hitboxes.frame_id = self.rendered_frame.frame_id;
-            self.presented_hitboxes.previous.clear();
+            self.presented_pointer.frame_id = self.rendered_frame.frame_id;
+            self.presented_pointer.previous.clear();
         }
         if !presented || was_failed {
             self.update_pointer_hit_test();
@@ -5715,12 +5711,12 @@ impl Window {
         };
         #[cfg(feature = "profiler")]
         self.window_profiler.record_submission(
-            present_start,
-            Instant::now(),
+            present_start..Instant::now(),
             self.active.get(),
             !self.next_frame_callbacks.borrow().is_empty()
                 || self.scene_animation_interval.get().is_some(),
             self.scene_animation_interval.get().is_some(),
+            high_rate_input,
             presented,
         );
         self.needs_present.set(false);
@@ -5740,7 +5736,7 @@ impl Window {
                 !self.frame_feedback_hooked,
                 "feedback requires the native frame request path"
             );
-            let _ = self.submit_scene();
+            let _ = self.submit_scene(false);
         }
     }
 
@@ -5886,8 +5882,8 @@ impl Window {
 
         self.prepaint_deferred_draws_from(overlay_deferred_start, cx);
         self.release_inert_modal_capture();
-        self.next_frame.mirror_input.enabled = self.mirror.enabled;
-        self.next_frame.mirror_input.width = self.viewport_size.width;
+        self.next_frame.pointer.mirror_input.enabled = self.mirror.enabled;
+        self.next_frame.pointer.mirror_input.width = self.viewport_size.width;
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
 
         // Now actually paint the elements.
@@ -6144,6 +6140,7 @@ impl Window {
             );
             let parent_scope = self.mirror.enabled.then(|| {
                 self.next_frame
+                    .pointer
                     .mirror_input
                     .deferred_parent_scope(deferred_draw.parent_node)
             });
@@ -6179,7 +6176,7 @@ impl Window {
 
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
         PrepaintStateIndex {
-            hitboxes_index: self.next_frame.hitboxes.len(),
+            hitboxes_index: self.next_frame.pointer.hitboxes.len(),
             modal_hosts_index: self.next_frame.modal_hosts.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
@@ -6221,8 +6218,9 @@ impl Window {
             range.end.non_translatable_prepaint_count - range.start.non_translatable_prepaint_count;
         self.a11y
             .reuse_prepaint(range.start.a11y..range.end.a11y, offset.device);
-        self.next_frame.hitboxes.extend(
-            self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
+        let hitboxes = range.start.hitboxes_index..range.end.hitboxes_index;
+        self.next_frame.pointer.hitboxes.extend(
+            self.rendered_frame.pointer.hitboxes[hitboxes]
                 .iter()
                 .cloned()
                 .map(|hitbox| hitbox.shifted(offset.logical, mask)),
@@ -6261,11 +6259,13 @@ impl Window {
         {
             if let Some(scope) = self
                 .rendered_frame
+                .pointer
                 .mirror_input
                 .node_scopes
                 .get(&deferred.parent_node)
             {
                 self.next_frame
+                    .pointer
                     .mirror_input
                     .deferred_parents
                     .push((rebase_parent(deferred.parent_node), *scope));
@@ -6302,17 +6302,17 @@ impl Window {
             scene_index: self.next_frame.scene.len(),
             #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
-            mouse_listeners_index: self.next_frame.mouse_listeners.len(),
+            mouse_listeners_index: self.next_frame.pointer.mouse_listeners.len(),
             group_hitbox_count: self.next_frame.group_hitbox_count,
             input_handlers_index: self.next_frame.input_handlers.len(),
-            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
-            cursor_styles_index: self.next_frame.cursor_styles.len(),
-            mirror_units_index: self.next_frame.mirror_units.len(),
-            mirror_quads_index: self.next_frame.mirror_input.quads.len(),
+            window_control_hitboxes_index: self.next_frame.pointer.window_control_hitboxes.len(),
+            cursor_styles_index: self.next_frame.pointer.cursor_styles.len(),
+            mirror_units_index: self.next_frame.pointer.mirror_units.len(),
+            mirror_quads_index: self.next_frame.pointer.mirror_input.quads.len(),
             mirror_hitbox_end: self.mirror.hitbox_end,
             mirror_hitbox_start: self.mirror.hitbox_start,
             mirror_scope: self.mirror.scope,
-            mirror_scopes_index: self.next_frame.mirror_input.scopes.len(),
+            mirror_scopes_index: self.next_frame.pointer.mirror_input.scopes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -6331,18 +6331,18 @@ impl Window {
         coverage: Bounds<ScaledPixels>,
     ) -> bool {
         let tree = &self.next_frame.dispatch_tree;
-        let managed = tree
-            .active_node_id()
-            .is_some_and(|id| tree.node(id).modal_managed);
+        let managed = tree.is_modal_managed(tree.active_node_id());
         let old = &self.rendered_frame;
-        let contains_host = old.modal_hosts.iter().any(|host| {
-            old.dispatch_tree.has_ancestor_in(
-                host.node,
-                prepaint.start.dispatch_tree_index..prepaint.end.dispatch_tree_index,
-            )
-        });
+        let old_tree = &old.dispatch_tree;
+        let active_modal_range = old_tree.is_modal_managed(prepaint.start.dispatch_parent)
+            || old.modal_hosts.iter().any(|host| {
+                old.dispatch_tree.has_ancestor_in(
+                    host.node,
+                    prepaint.start.dispatch_tree_index..prepaint.end.dispatch_tree_index,
+                )
+            });
         // Modal interaction and a11y are rebuilt together, including deferred branches.
-        if managed || contains_host {
+        if managed || active_modal_range {
             return false;
         }
         if offset.logical.is_zero() {
@@ -6354,16 +6354,16 @@ impl Window {
             || prepaint.start.deferred_draws_index != prepaint.end.deferred_draws_index
             || prepaint.start.tooltips_index != prepaint.end.tooltips_index
             || paint.start.input_handlers_index != paint.end.input_handlers_index
-            || self.rendered_frame.mouse_listeners
+            || self.rendered_frame.pointer.mouse_listeners
                 [paint.start.mouse_listeners_index..paint.end.mouse_listeners_index]
                 .iter()
                 .any(|entry| {
                     matches!(
                         entry,
-                        Some(AnyMouseListener::Window {
+                        AnyMouseListener::Window {
                             replayable: false,
                             ..
-                        })
+                        }
                     )
                 })
         {
@@ -6381,7 +6381,7 @@ impl Window {
         };
         (coverage.is_empty() || contains(physical_mask, coverage))
             && (prepaint.start.hitboxes_index..prepaint.end.hitboxes_index).all(|index| {
-                let frame = &self.rendered_frame;
+                let frame = &self.rendered_frame.pointer;
                 let hitbox = &frame.hitboxes[index];
                 let painted = if self.mirror.enabled {
                     frame.mirror_input.bounds(index, hitbox)
@@ -6429,8 +6429,8 @@ impl Window {
             self.next_frame
                 .record_debug_bounds(selector.clone(), *bounds + offset.logical);
         }
-        self.next_frame.cursor_styles.extend(
-            self.rendered_frame.cursor_styles
+        self.next_frame.pointer.cursor_styles.extend(
+            self.rendered_frame.pointer.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
                 .iter()
                 .cloned(),
@@ -6465,9 +6465,10 @@ impl Window {
                 .iter_mut()
                 .map(|handler| handler.take()),
         );
-        self.next_frame.window_control_hitboxes.extend(
-            self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
-                ..range.end.window_control_hitboxes_index]
+        let controls =
+            range.start.window_control_hitboxes_index..range.end.window_control_hitboxes_index;
+        self.next_frame.pointer.window_control_hitboxes.extend(
+            self.rendered_frame.pointer.window_control_hitboxes[controls]
                 .iter()
                 .map(|(area, hitbox)| (*area, hitbox.clone().shifted(offset.logical, mask))),
         );
@@ -6475,15 +6476,12 @@ impl Window {
         let group_start = self.next_frame.group_hitbox_count;
         self.next_frame.group_hitbox_count += old_groups.len();
         for index in range.start.mouse_listeners_index..range.end.mouse_listeners_index {
-            let mut listener = self.rendered_frame.mouse_listeners[index].take();
+            let mut listener = self.rendered_frame.pointer.mouse_listeners[index].clone();
             match &mut listener {
-                Some(AnyMouseListener::Element(listener)) => {
-                    listener.hitbox = listener
-                        .hitbox
-                        .take()
-                        .map(|hitbox| hitbox.shifted(offset.logical, mask));
+                AnyMouseListener::Element { hitbox, .. } => {
+                    *hitbox = hitbox.clone().shifted(offset.logical, mask);
                 }
-                Some(AnyMouseListener::Hover(listener)) => {
+                AnyMouseListener::Hover(listener) => {
                     let hovered = listener.hitbox.is_hovered(self);
                     listener.was_hovered = hovered;
                     if HoverMouseListener::paints_hover(hovered, self, cx) != listener.painted_hover
@@ -6491,7 +6489,7 @@ impl Window {
                         self.hover_repaints.push(listener.view);
                     }
                 }
-                Some(AnyMouseListener::GroupHover(listener)) => {
+                AnyMouseListener::GroupHover(listener) => {
                     listener.group.reuse(&old_groups, group_start, cx);
                     let hovered = listener.is_hovered(self);
                     listener.was_hovered = hovered;
@@ -6500,14 +6498,14 @@ impl Window {
                         self.on_next_frame(move |_, cx| cx.notify(view));
                     }
                 }
-                Some(AnyMouseListener::Active(listener)) => {
+                AnyMouseListener::Active(listener) => {
                     if let Some(group) = &mut listener.group {
                         group.reuse(&old_groups, group_start, cx);
                     }
                 }
                 _ => {}
             }
-            self.next_frame.mouse_listeners.push(listener);
+            self.next_frame.pointer.mouse_listeners.push(listener);
         }
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
@@ -6564,7 +6562,8 @@ impl Window {
     /// during the paint phase of element drawing.
     pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
         self.invalidator.debug_assert_paint();
-        self.next_frame.cursor_styles.push(CursorStyleRequest {
+        let cursor_styles = &mut self.next_frame.pointer.cursor_styles;
+        cursor_styles.push(CursorStyleRequest {
             hitbox_id: Some(hitbox.id),
             style,
         });
@@ -6576,10 +6575,11 @@ impl Window {
     /// phase of element drawing.
     pub fn set_window_cursor_style(&mut self, style: CursorStyle) {
         self.invalidator.debug_assert_paint();
-        self.next_frame.cursor_styles.push(CursorStyleRequest {
+        let cursor_styles = &mut self.next_frame.pointer.cursor_styles;
+        cursor_styles.push(CursorStyleRequest {
             hitbox_id: None,
             style,
-        })
+        });
     }
 
     /// Sets a tooltip to be rendered for the upcoming frame. This method should only be called
@@ -6686,8 +6686,9 @@ impl Window {
             {
                 self.next_frame.cache_stats = cache_stats;
             }
-            for hitbox in self.next_frame.hitboxes.drain(index.hitboxes_index..) {
-                self.next_frame.inert_hitboxes.remove(&hitbox.id);
+            let pointer = &mut self.next_frame.pointer;
+            for hitbox in pointer.hitboxes.drain(index.hitboxes_index..) {
+                pointer.inert_hitboxes.remove(&hitbox.id);
             }
             self.next_frame
                 .modal_hosts
@@ -8231,9 +8232,9 @@ impl Window {
             behavior,
         };
         if self.modal_inert() {
-            self.next_frame.inert_hitboxes.insert(id);
+            self.next_frame.pointer.inert_hitboxes.insert(id);
         }
-        self.next_frame.hitboxes.push(hitbox.clone());
+        self.next_frame.pointer.hitboxes.push(hitbox.clone());
         hitbox
     }
 
@@ -8245,7 +8246,8 @@ impl Window {
             return;
         }
         self.invalidator.debug_assert_paint();
-        self.next_frame.window_control_hitboxes.push((area, hitbox));
+        let controls = &mut self.next_frame.pointer.window_control_hitboxes;
+        controls.push((area, hitbox));
     }
 
     /// Sets the key context for the current element. This context will be used to translate
@@ -8405,13 +8407,7 @@ impl Window {
             was_hovered: hovered,
             state,
         };
-        self.next_frame
-            .mirror_input
-            .listeners
-            .push(self.mirror.scope);
-        self.next_frame
-            .mouse_listeners
-            .push(Some(AnyMouseListener::Hover(Box::new(listener))));
+        self.register_pointer_listener(AnyMouseListener::Hover(listener));
     }
 
     pub(crate) fn on_group_hover(
@@ -8435,13 +8431,7 @@ impl Window {
         let hovered = listener.is_hovered(self);
         listener.painted_hover = hovered;
         listener.was_hovered = hovered;
-        self.next_frame
-            .mirror_input
-            .listeners
-            .push(self.mirror.scope);
-        self.next_frame
-            .mouse_listeners
-            .push(Some(AnyMouseListener::GroupHover(Box::new(listener))));
+        self.register_pointer_listener(AnyMouseListener::GroupHover(listener));
     }
 
     pub(crate) fn on_active_mouse(
@@ -8461,13 +8451,7 @@ impl Window {
             view: self.current_view(),
             state,
         };
-        self.next_frame
-            .mirror_input
-            .listeners
-            .push(self.mirror.scope);
-        self.next_frame
-            .mouse_listeners
-            .push(Some(AnyMouseListener::Active(Box::new(listener))));
+        self.register_pointer_listener(AnyMouseListener::Active(listener));
     }
 
     /// Register a mouse event listener on the window for the next frame. The type of event
@@ -8499,24 +8483,20 @@ impl Window {
             return;
         }
         self.invalidator.debug_assert_paint();
-        self.next_frame
-            .mirror_input
-            .listeners
-            .push(self.mirror.scope);
-        self.next_frame
-            .mouse_listeners
-            .push(Some(AnyMouseListener::Window {
-                replayable,
-                callback: Box::new(move |event, phase, window, cx| {
+        self.register_pointer_listener(AnyMouseListener::Window {
+            replayable,
+            callback: Rc::new(RefCell::new(
+                move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| {
                     if let Some(event) = event.downcast_ref() {
                         listener(event, phase, window, cx);
                     }
-                }),
-            }));
+                },
+            )),
+        });
     }
 
     pub(crate) fn rendered_hitbox_bounds(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
-        self.rendered_frame
+        self.pointer_for_read()
             .hitboxes
             .iter()
             .find(|hitbox| hitbox.id == id)
@@ -8526,20 +8506,22 @@ impl Window {
     pub(crate) fn on_element_mouse_event(
         &mut self,
         hitbox: &Hitbox,
-        mut listener: Box<ElementMouseListener>,
+        listener: Rc<ElementMouseListener>,
     ) {
         if self.modal_inert() {
             return;
         }
         self.invalidator.debug_assert_paint();
-        listener.hitbox = Some(hitbox.clone());
-        self.next_frame
-            .mirror_input
-            .listeners
-            .push(self.mirror.scope);
-        self.next_frame
-            .mouse_listeners
-            .push(Some(AnyMouseListener::Element(listener)));
+        self.register_pointer_listener(AnyMouseListener::Element {
+            hitbox: hitbox.clone(),
+            listener,
+        });
+    }
+
+    fn register_pointer_listener(&mut self, listener: AnyMouseListener) {
+        let pointer = &mut self.next_frame.pointer;
+        pointer.mirror_input.listeners.push(self.mirror.scope);
+        pointer.mouse_listeners.push(listener);
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
@@ -8639,7 +8621,7 @@ impl Window {
             // A drag can start before the next paint records its cursor in the frame.
             let style = cx
                 .active_drag_cursor_style()
-                .or_else(|| self.rendered_frame.cursor_style(self))
+                .or_else(|| self.pointer_frame().cursor_style(self))
                 .unwrap_or(CursorStyle::Arrow);
             cx.platform.set_cursor_style(style);
         }
@@ -9200,10 +9182,32 @@ impl Window {
         Some(drag)
     }
 
+    fn pointer_frame(&self) -> &PointerFrame {
+        if self.presented_pointer.uses_previous(&self.rendered_frame) {
+            &self.presented_pointer.previous
+        } else {
+            &self.rendered_frame.pointer
+        }
+    }
+
+    fn pointer_for_read(&self) -> &PointerFrame {
+        if self.mirror.scope.is_some() {
+            &self.next_frame.pointer
+        } else {
+            self.pointer_frame()
+        }
+    }
+
+    fn pointer_frame_id(&self) -> u64 {
+        if self.presented_pointer.uses_previous(&self.rendered_frame) {
+            self.presented_pointer.frame_id
+        } else {
+            self.rendered_frame.frame_id
+        }
+    }
+
     fn update_pointer_hit_test(&mut self) {
-        self.mouse_hit_test = self
-            .presented_hitboxes
-            .hit_test(&self.rendered_frame, self.mouse_position);
+        self.mouse_hit_test = self.pointer_frame().hit_test(self.mouse_position);
     }
 
     /// Returns whether the event is a mouse up that released a drag.
@@ -9218,51 +9222,42 @@ impl Window {
             return false;
         }
 
-        let frame_id = self.rendered_frame.frame_id;
+        let frame_id = self.pointer_frame_id();
         let outer_dispatch_frame = self.mouse_dispatch_frame.replace(frame_id);
-        let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
+        let mut mouse_listeners = if self.presented_pointer.uses_previous(&self.rendered_frame) {
+            mem::take(&mut self.presented_pointer.previous.mouse_listeners)
+        } else {
+            mem::take(&mut self.rendered_frame.pointer.mouse_listeners)
+        };
         let released_drag_id = cx.active_drag_id().filter(|_| event.is::<MouseUpEvent>());
         let outer_released_drag_id = mem::replace(&mut self.released_drag_id, released_drag_id);
 
-        // Capture phase, events bubble from back to front. Handlers for this phase are used for
-        // special purposes, such as detecting events outside of a given Bounds.
-        for (index, listener) in mouse_listeners.iter_mut().enumerate() {
+        let outer_scope = self.mirror.event_scope;
+        // Capture runs back to front, then bubble runs front to back.
+        let count = mouse_listeners.len();
+        for (index, phase) in (0..count)
+            .map(|index| (index, DispatchPhase::Capture))
+            .chain((0..count).rev().map(|index| (index, DispatchPhase::Bubble)))
+        {
+            if !cx.propagate_event || self.pointer_frame_id() != frame_id {
+                break;
+            }
             self.mirror.event_scope = self
-                .rendered_frame
+                .pointer_frame()
                 .mirror_input
                 .listeners
                 .get(index)
                 .copied()
                 .flatten();
-            let listener = listener.as_mut().unwrap();
-            listener.dispatch(event, DispatchPhase::Capture, self, cx);
-            if !cx.propagate_event {
-                break;
-            }
+            mouse_listeners[index].dispatch(event, phase, self, cx);
         }
 
-        // Bubble phase, where most normal handlers do their work.
-        if cx.propagate_event {
-            for (index, listener) in mouse_listeners.iter_mut().enumerate().rev() {
-                self.mirror.event_scope = self
-                    .rendered_frame
-                    .mirror_input
-                    .listeners
-                    .get(index)
-                    .copied()
-                    .flatten();
-                let listener = listener.as_mut().unwrap();
-                listener.dispatch(event, DispatchPhase::Bubble, self, cx);
-                if !cx.propagate_event {
-                    break;
-                }
-            }
-        }
-
-        self.mirror.event_scope = None;
+        self.mirror.event_scope = outer_scope;
         self.mouse_dispatch_frame = outer_dispatch_frame;
         if self.rendered_frame.frame_id == frame_id {
-            self.rendered_frame.mouse_listeners = mouse_listeners;
+            self.rendered_frame.pointer.mouse_listeners = mouse_listeners;
+        } else if self.presented_pointer.frame_id == frame_id {
+            self.presented_pointer.previous.mouse_listeners = mouse_listeners;
         }
 
         // Redraw the window so that the active drag follows the mouse cursor, or goes away.
@@ -9322,24 +9317,6 @@ impl Window {
         }
 
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let modal = self
-            .rendered_frame
-            .dispatch_tree
-            .node(node_id)
-            .modal_root
-            .is_some();
-        if modal && let Some(event) = event.downcast_ref::<KeyDownEvent>() {
-            let key = &event.keystroke;
-            let only_shift = key.modifiers.number_of_modifiers() == u8::from(key.modifiers.shift);
-            if key.key == "tab" && only_shift {
-                if let Some(handle) = self.tab_target(key.modifiers.shift) {
-                    self.focus(&handle, cx);
-                }
-                self.prevent_default();
-                cx.stop_propagation();
-                return;
-            }
-        }
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         let mut keystroke: Option<Keystroke> = None;
@@ -9570,6 +9547,27 @@ impl Window {
             return;
         }
 
+        let modal = self
+            .rendered_frame
+            .dispatch_tree
+            .node(self.focus_node_id_in_rendered_frame(self.focus))
+            .modal_root
+            .is_some();
+        if modal
+            && !self.default_prevented()
+            && let Some(event) = event.downcast_ref::<KeyDownEvent>()
+        {
+            let key = &event.keystroke;
+            let only_shift = key.modifiers.number_of_modifiers() == u8::from(key.modifiers.shift);
+            if key.key == "tab" && only_shift {
+                if let Some(handle) = self.tab_target(key.modifiers.shift) {
+                    self.focus(&handle, cx);
+                }
+                self.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
         self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
         if !cx.propagate_event {
             return;
@@ -9837,11 +9835,14 @@ impl Window {
         cx: &mut App,
     ) {
         let tree = &self.rendered_frame.dispatch_tree;
+        cx.propagate_event = true;
+        if tree.node(node_id).modal_inert {
+            return;
+        }
         let uses_global_actions = tree.node(node_id).modal_root.is_none();
         let dispatch_path = tree.dispatch_path(node_id);
 
         // Capture phase for global actions.
-        cx.propagate_event = true;
         if uses_global_actions
             && let Some(mut global_listeners) = cx
                 .global_action_listeners
@@ -10588,6 +10589,7 @@ impl Window {
             if let Some((hitbox_id, _)) = self.hovered_inspector_hitbox(inspector, &self.next_frame)
                 && let Some(hitbox) = self
                     .next_frame
+                    .pointer
                     .hitboxes
                     .iter()
                     .find(|hitbox| hitbox.id == hitbox_id)
@@ -17554,6 +17556,7 @@ mod inspector_tests {
                 };
                 let position = window
                     .rendered_frame
+                    .pointer
                     .hitboxes
                     .iter()
                     .find(|hitbox| {

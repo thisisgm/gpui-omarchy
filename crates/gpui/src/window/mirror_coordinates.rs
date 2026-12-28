@@ -44,14 +44,10 @@ impl Window {
         scroll: bool,
         capture: Option<MirrorCapture>,
     ) -> (Point<Pixels>, bool, bool) {
-        if !self.mirror.enabled {
+        let frame = self.pointer_for_read();
+        if !frame.mirror_input.enabled {
             return (position, false, false);
         }
-        let frame = if self.mirror.scope.is_some() {
-            &self.next_frame
-        } else {
-            &self.rendered_frame
-        };
         let input = &frame.mirror_input;
         let captured = capture
             .and_then(|capture| {
@@ -108,16 +104,14 @@ impl Window {
         {
             return;
         }
-        let before = self.next_frame.mirror_units.len();
+        let before = self.next_frame.pointer.mirror_units.len();
         self.record_mirror_surface(logical, quad.bounds);
-        if self.next_frame.mirror_units.len() > before {
-            let index = self.next_frame.mirror_input.quads.len();
+        if self.next_frame.pointer.mirror_units.len() > before {
             let scale = self.scale_factor();
-            self.next_frame
-                .mirror_input
-                .quads
-                .push(MirrorQuad { quad, scale });
-            self.next_frame.mirror_units.last_mut().unwrap().quad = Some(index);
+            let pointer = &mut self.next_frame.pointer;
+            let index = pointer.mirror_input.quads.len();
+            pointer.mirror_input.quads.push(MirrorQuad { quad, scale });
+            pointer.mirror_units.last_mut().unwrap().quad = Some(index);
         }
     }
 
@@ -151,7 +145,7 @@ impl Window {
         };
         let visible = self.mirror.visible(unit);
         if !visible.logical.is_empty() {
-            self.next_frame.mirror_units.push(visible);
+            self.next_frame.pointer.mirror_units.push(visible);
         }
     }
 }

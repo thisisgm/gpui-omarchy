@@ -44,7 +44,7 @@ fn failed_present_freezes_hitboxes_until_success(cx: &mut TestAppContext) {
     handle.update(cx, |view, _, _| view.empty = true).unwrap();
     draw_and_present(cx, handle.into(), at_left);
     cx.update_window(handle.into(), |_, window, _| {
-        assert!(window.rendered_frame.hitboxes.is_empty());
+        assert!(window.rendered_frame.pointer.hitboxes.is_empty());
         assert_eq!(window.mouse_hit_test.ids.as_slice(), &[original]);
     })
     .unwrap();
@@ -59,16 +59,12 @@ fn failed_present_freezes_hitboxes_until_success(cx: &mut TestAppContext) {
     draw_and_present(cx, handle.into(), at_right);
     cx.update_window(handle.into(), |_, window, cx| {
         assert!(window.mouse_hit_test.ids.is_empty());
-        let frozen = window
-            .presented_hitboxes
-            .hit_test(&window.rendered_frame, at_left);
+        let frozen = window.pointer_frame().hit_test(at_left);
         assert_eq!(frozen.ids[0], original);
         window.present(cx);
         assert_eq!(window.mouse_hit_test.ids.len(), 1);
         assert_ne!(window.mouse_hit_test.ids[0], original);
-        let updated = window
-            .presented_hitboxes
-            .hit_test(&window.rendered_frame, at_left);
+        let updated = window.pointer_frame().hit_test(at_left);
         assert!(updated.ids.is_empty());
     })
     .unwrap();

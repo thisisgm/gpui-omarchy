@@ -9,7 +9,7 @@ fn captured_text_keeps_its_acquired_frame_outside_all_line_rows(cx: &mut TestApp
     cx.update(|window, _| {
         let width = window.viewport_size().width;
         let at = point(width - px(35.), px(10.));
-        let frame = &mut window.rendered_frame;
+        let frame = &mut window.rendered_frame.pointer;
         frame.mirror_input = MirrorInput::default();
         frame.mirror_input.enabled = true;
         frame.mirror_input.width = width;
@@ -49,7 +49,7 @@ fn capture_keeps_a_disjoint_foregrounds_acquired_frame(cx: &mut TestAppContext) 
     cx.update(|window, _| {
         let width = window.viewport_size().width;
         let at = point(width - px(40.), px(10.));
-        let frame = &mut window.rendered_frame;
+        let frame = &mut window.rendered_frame.pointer;
         frame.mirror_input = MirrorInput::default();
         frame.mirror_input.enabled = true;
         frame.mirror_input.width = width;
@@ -158,6 +158,7 @@ fn clear_shape_points(
         let expected = cx.update(|window, _| {
             let unit = window
                 .rendered_frame
+                .pointer
                 .mirror_units
                 .iter()
                 .find(|unit| !unit.reflected && !unit.region)

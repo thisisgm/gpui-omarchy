@@ -6,7 +6,7 @@ use crate::{
 
 impl Window {
     pub(crate) fn mirror_event(&self, event: &dyn Any) -> Option<PlatformInput> {
-        if !self.mirror.enabled {
+        if !self.pointer_frame().mirror_input.enabled {
             return None;
         }
         let input = if let Some(event) = event.downcast_ref::<MouseMoveEvent>() {

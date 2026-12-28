@@ -150,6 +150,7 @@ fn cached_quad_coverage_rebases_after_prefix_insert_and_remove(cx: &mut TestAppC
         let expected = cx.update(|window, _| {
             let text = window
                 .rendered_frame
+                .pointer
                 .mirror_units
                 .iter()
                 .find(|u| !u.region && !u.reflected)

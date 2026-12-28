@@ -249,6 +249,7 @@ fn a_click_on_a_mirrored_text_line_maps_to_its_own_glyph() {
         window.draw(cx).clear(cx);
         let unit = *window
             .rendered_frame
+            .pointer
             .mirror_units
             .iter()
             .find(|unit| !unit.region && !unit.reflected)
@@ -296,6 +297,7 @@ fn a_clipped_mirrored_text_line_takes_the_pointer_only_where_it_shows() {
         let width = window.viewport_size().width;
         let unit = *window
             .rendered_frame
+            .pointer
             .mirror_units
             .iter()
             .find(|unit| !unit.region && !unit.reflected)

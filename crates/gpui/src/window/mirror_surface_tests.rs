@@ -5,7 +5,7 @@ fn captured_text_extrapolates_over_its_earlier_background(cx: &mut TestAppContex
     let cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
-        let frame = &mut window.rendered_frame;
+        let frame = &mut window.rendered_frame.pointer;
         frame.mirror_input = MirrorInput::default();
         frame.mirror_input.enabled = true;
         frame.mirror_input.width = width;
@@ -103,6 +103,7 @@ fn a_border_only_surface_preserves_text_in_its_transparent_interior(cx: &mut Tes
     let expected_text = cx.update(|window, _| {
         let text = window
             .rendered_frame
+            .pointer
             .mirror_units
             .iter()
             .find(|unit| !unit.region && !unit.reflected)

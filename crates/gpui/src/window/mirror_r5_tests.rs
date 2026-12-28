@@ -25,7 +25,7 @@ fn registered_hit_order_survives_parent_and_child_paint_scopes(cx: &mut TestAppC
     let cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
-        let frame = &mut window.rendered_frame;
+        let frame = &mut window.rendered_frame.pointer;
         frame.mirror_input = MirrorInput::default();
         frame.mirror_input.enabled = true;
         frame.mirror_input.width = width;
@@ -53,7 +53,7 @@ fn an_unstamped_later_overlay_still_blocks_during_incremental_hit_testing(cx: &m
     let cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
-        let frame = &mut window.rendered_frame;
+        let frame = &mut window.rendered_frame.pointer;
         frame.mirror_input = MirrorInput::default();
         frame.mirror_input.enabled = true;
         frame.mirror_input.width = width;
@@ -82,7 +82,7 @@ fn a_covered_descendant_does_not_supply_its_ancestors_pointer_transform(cx: &mut
     let cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
-        let frame = &mut window.rendered_frame;
+        let frame = &mut window.rendered_frame.pointer;
         frame.mirror_input = MirrorInput::default();
         frame.mirror_input.enabled = true;
         frame.mirror_input.width = width;
@@ -130,7 +130,7 @@ fn capture_prefers_a_containing_line_before_other_same_y_lines(cx: &mut TestAppC
     let cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
-        let frame = &mut window.rendered_frame;
+        let frame = &mut window.rendered_frame.pointer;
         frame.mirror_input = MirrorInput::default();
         frame.mirror_input.enabled = true;
         frame.mirror_input.width = width;

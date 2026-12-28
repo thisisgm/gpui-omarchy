@@ -27,6 +27,7 @@ impl Render for DeferredAncestor {
                 if window.layout_mirrored() {
                     let unit = window
                         .next_frame
+                        .pointer
                         .mirror_units
                         .iter()
                         .rev()

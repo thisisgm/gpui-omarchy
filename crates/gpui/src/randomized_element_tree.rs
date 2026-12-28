@@ -3474,6 +3474,7 @@ mod tests {
             .update_window(window, |_, window, _| {
                 window
                     .rendered_frame
+                    .pointer
                     .hitboxes
                     .iter()
                     .map(|hitbox| hitbox.bounds)

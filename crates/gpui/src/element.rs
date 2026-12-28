@@ -497,7 +497,7 @@ impl<E: Element> Drawable<E> {
                 }
 
                 let node_id = window.next_frame.dispatch_tree.push_node();
-                let mirror_hitbox_start = window.next_frame.hitboxes.len();
+                let mirror_hitbox_start = window.next_frame.pointer.hitboxes.len();
                 if !self.element.is_translation_safe() {
                     window.record_non_translatable_prepaint();
                 }
@@ -562,7 +562,7 @@ impl<E: Element> Drawable<E> {
                 self.phase = ElementDrawPhase::Prepaint {
                     node_id,
                     mirror_hitbox_start,
-                    mirror_hitbox_end: window.next_frame.hitboxes.len(),
+                    mirror_hitbox_end: window.next_frame.pointer.hitboxes.len(),
                     a11y_node_id,
                     a11y_node_index,
                     global_id,

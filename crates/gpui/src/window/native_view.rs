@@ -228,6 +228,7 @@ impl Element for NativeViewElement {
         let is_shown_elsewhere = state.shown_hitbox.get().is_some_and(|shown| {
             window
                 .next_frame
+                .pointer
                 .hitboxes
                 .iter()
                 .any(|hitbox| hitbox.id == shown)

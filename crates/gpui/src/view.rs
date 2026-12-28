@@ -1117,7 +1117,7 @@ mod tests {
             for _ in 0..2 {
                 window.draw(cx).clear(cx);
                 let frame = &window.rendered_frame;
-                let [(area, hitbox)] = frame.window_control_hitboxes.as_slice() else {
+                let [(area, hitbox)] = frame.pointer.window_control_hitboxes.as_slice() else {
                     panic!("expected one window control");
                 };
                 assert_eq!(*area, WindowControlArea::Drag);
@@ -1162,7 +1162,7 @@ mod tests {
                 .unwrap();
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
-                assert_eq!(window.rendered_frame.mirror_input.enabled, !target);
+                assert_eq!(window.rendered_frame.pointer.mirror_input.enabled, !target);
                 let _ = window.dispatch_event(
                     crate::PlatformInput::MouseMove(MouseMoveEvent {
                         position: point(width - px(10.), px(10.)),
@@ -1174,7 +1174,7 @@ mod tests {
                 assert_eq!(seen_x.take(), Some(expected_before));
 
                 window.draw(cx).clear(cx);
-                assert_eq!(window.rendered_frame.mirror_input.enabled, target);
+                assert_eq!(window.rendered_frame.pointer.mirror_input.enabled, target);
                 assert_eq!(calls.get(), expected_calls);
                 let _ = window.dispatch_event(
                     crate::PlatformInput::MouseMove(MouseMoveEvent {
@@ -1237,7 +1237,7 @@ mod tests {
             "first frame must paint mirrored without a one-frame delay"
         );
         cx.update_window(window.into(), |_, window, _| {
-            assert!(window.rendered_frame.mirror_input.enabled);
+            assert!(window.rendered_frame.pointer.mirror_input.enabled);
         })
         .unwrap();
 
@@ -1250,7 +1250,7 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             assert_eq!(seen.get(), (true, true), "prepaint cannot flip mid-frame");
-            assert!(window.rendered_frame.mirror_input.enabled);
+            assert!(window.rendered_frame.pointer.mirror_input.enabled);
 
             window.draw(cx).clear(cx);
             assert_eq!(
@@ -1258,7 +1258,7 @@ mod tests {
                 (false, false),
                 "deferred mode applies next draw"
             );
-            assert!(!window.rendered_frame.mirror_input.enabled);
+            assert!(!window.rendered_frame.pointer.mirror_input.enabled);
         })
         .unwrap();
     }
@@ -1307,17 +1307,17 @@ mod tests {
             {
                 window.set_layout_mirrored(active);
                 window.draw(cx).clear(cx);
-                assert_eq!(window.rendered_frame.mirror_input.enabled, active);
+                assert_eq!(window.rendered_frame.pointer.mirror_input.enabled, active);
 
                 prepaint_request.set(Some(deferred));
                 window.draw(cx).clear(cx);
-                assert_eq!(window.rendered_frame.mirror_input.enabled, active);
+                assert_eq!(window.rendered_frame.pointer.mirror_input.enabled, active);
 
                 // Cancel the queued deferred toggle between draws.
                 window.set_layout_mirrored(active);
                 window.draw(cx).clear(cx);
                 assert_eq!(
-                    window.rendered_frame.mirror_input.enabled, active,
+                    window.rendered_frame.pointer.mirror_input.enabled, active,
                     "stale deferred toggle must not override newer setter"
                 );
                 let _ = window.dispatch_event(

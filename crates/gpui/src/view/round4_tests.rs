@@ -372,6 +372,7 @@ fn layout_hover_stays_put(cx: &mut TestAppContext, group: bool) {
                 window.draw(cx).clear(cx);
                 window
                     .rendered_frame
+                    .pointer
                     .hitboxes
                     .iter()
                     .find(|hitbox| hitbox.bounds.size.width == px(40.))

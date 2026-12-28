@@ -86,6 +86,11 @@ impl FrameStages {
         self.samples.iter()
     }
 
+    #[cfg(test)]
+    pub(super) fn idle_wakeup_streak(&self) -> u32 {
+        self.idle.consecutive
+    }
+
     pub(super) fn write_trace(&self, writer: impl Write) -> serde_json::Result<()> {
         #[derive(Serialize)]
         struct Trace {

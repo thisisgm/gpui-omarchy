@@ -438,6 +438,7 @@ fn round3_memo_external_group_active(cx: &mut TestAppContext) {
         let outer_hitbox = |window: &Window| {
             window
                 .rendered_frame
+                .pointer
                 .hitboxes
                 .iter()
                 .find(|hitbox| hitbox.bounds.size.width == px(100.))

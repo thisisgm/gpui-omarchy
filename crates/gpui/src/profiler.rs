@@ -1227,6 +1227,7 @@ pub struct WindowProfiler {
     animating_at_last_present: bool,
     throttled_since_present: bool,
     pending_frame: Option<FrameTiming>,
+    draw_sample_pending: bool,
     frame_stages: frame_stages::FrameStages,
     refresh_interval: Option<Duration>,
     frame_signal_at: Option<Instant>,
@@ -1270,6 +1271,7 @@ impl WindowProfiler {
             animating_at_last_present: false,
             throttled_since_present: false,
             pending_frame: None,
+            draw_sample_pending: false,
             frame_stages: Default::default(),
             refresh_interval: None,
             frame_signal_at: None,
@@ -1470,44 +1472,50 @@ impl WindowProfiler {
         scene_animating: bool,
     ) {
         self.record_submission(
-            present_start,
-            present_end,
+            present_start..present_end,
             window_active,
             next_frame_scheduled,
             scene_animating,
+            false,
             true,
         );
     }
 
     pub(crate) fn record_submission(
         &mut self,
-        present_start: Instant,
-        present_end: Instant,
+        present: std::ops::Range<Instant>,
         window_active: bool,
         next_frame_scheduled: bool,
         scene_animating: bool,
+        high_rate_input: bool,
         presented: bool,
     ) {
         let scene_dirty = self
             .pending_frame
             .is_some_and(|frame| frame.invalidations != 0);
-        let idle = self.pending_input_count == 0
+        let idle = !high_rate_input
+            && self.pending_input_count == 0
             && self.first_input_at.is_none()
             && !next_frame_scheduled
             && !scene_animating
             && !scene_dirty;
+        let draw = if std::mem::take(&mut self.draw_sample_pending) {
+            self.pending_frame.as_ref()
+        } else {
+            None
+        };
         self.frame_stages.record(
             self.window_id,
-            self.pending_frame.as_ref(),
-            present_start,
-            present_end,
+            draw,
+            present.start,
+            present.end,
             presented,
             idle,
         );
         if presented {
             self.record_present_at(
-                present_start,
-                present_end,
+                present.start,
+                present.end,
                 window_active,
                 next_frame_scheduled,
                 scene_animating,
@@ -1518,6 +1526,11 @@ impl WindowProfiler {
     /// The most recent frame-stage samples, from oldest to newest.
     pub fn frame_stage_samples(&self) -> impl ExactSizeIterator<Item = &FrameStageSample> {
         self.frame_stages.samples()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_wakeup_streak(&self) -> u32 {
+        self.frame_stages.idle_wakeup_streak()
     }
 
     /// Writes the retained frame stages in Chrome Trace Event format.
@@ -1646,6 +1659,7 @@ impl WindowProfiler {
         frames.frames_drawn += 1;
         record_duration(&mut frames.draw_duration, timing.draw_duration());
         self.pending_frame = Some(timing);
+        self.draw_sample_pending = true;
         record_frame_event(FrameEvent::Draw(timing));
         journal::record_draw(timing);
     }

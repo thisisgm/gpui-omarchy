@@ -2328,7 +2328,7 @@ pub struct Interactivity {
     pub(crate) group_hover_style: Option<GroupStyle>,
     pub(crate) active_style: Option<ConditionalStyle>,
     pub(crate) group_active_style: Option<GroupStyle>,
-    pub(crate) mouse_listeners: SmallVec<[Box<ElementMouseListener>; 1]>,
+    pub(crate) mouse_listeners: SmallVec<[Rc<ElementMouseListener>; 1]>,
     pub(crate) click_listeners: Vec<ClickListener>,
     pub(crate) aux_click_listeners: Vec<ClickListener>,
     pub(crate) hover_listener: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
@@ -2530,6 +2530,13 @@ impl Interactivity {
             |element_state, window| {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
+                if window.modal_inert()
+                    && let Some(state) = element_state.as_mut()
+                {
+                    // The presented frame may still dispatch to its old press state.
+                    state.pending_mouse_down = None;
+                    state.clicked_state = None;
+                }
                 let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
 
                 if let Some(element_state) = element_state.as_mut() {
@@ -3031,9 +3038,10 @@ impl Interactivity {
         }
 
         if let Some(element_state) = element_state {
-            if !click_listeners.is_empty()
-                || !aux_click_listeners.is_empty()
-                || drag_listener.is_some()
+            if !window.modal_inert()
+                && (!click_listeners.is_empty()
+                    || !aux_click_listeners.is_empty()
+                    || drag_listener.is_some())
             {
                 let pending_mouse_down = element_state
                     .pending_mouse_down
@@ -4730,12 +4738,12 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
         let listeners = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            window.rendered_frame.mouse_listeners.len()
+            window.rendered_frame.pointer.mouse_listeners.len()
         });
         let position = point(px(10.), px(10.));
         cx.simulate_mouse_move(position, None, Modifiers::default());
         assert_eq!(
-            cx.update(|window, _| window.rendered_frame.cursor_style(window)),
+            cx.update(|window, _| window.rendered_frame.pointer.cursor_style(window)),
             Some(crate::CursorStyle::PointingHand)
         );
         cx.simulate_click(position, Modifiers::default());

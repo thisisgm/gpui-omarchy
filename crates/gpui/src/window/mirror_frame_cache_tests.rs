@@ -63,7 +63,7 @@ impl Element for Probe {
                 .zip(&window.mouse_hit_test.indices)
             {
                 assert_eq!(
-                    *id, window.next_frame.hitboxes[*index].id,
+                    *id, window.next_frame.pointer.hitboxes[*index].id,
                     "cached hit index belongs to next_frame during paint"
                 );
             }

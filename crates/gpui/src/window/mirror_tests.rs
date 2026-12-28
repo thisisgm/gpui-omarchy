@@ -444,7 +444,7 @@ fn a_cleared_frame_keeps_its_mirror_tables(cx: &mut TestAppContext) {
         }
         // This scene leaves hits and the deferred tables empty, so they are filled by hand.
         let node = window.rendered_frame.dispatch_tree.root_node_id();
-        let input = &mut window.rendered_frame.mirror_input;
+        let input = &mut window.rendered_frame.pointer.mirror_input;
         input.stamp(0, 0, bounds(10., 0., 20., 20.));
         input.deferred_parents.push((node, 0));
         input.pending_parents.insert(node, 0);
@@ -453,7 +453,7 @@ fn a_cleared_frame_keeps_its_mirror_tables(cx: &mut TestAppContext) {
         assert!(before.iter().all(|&(len, _)| len > 0), "{before:?}");
         // Every draw clears the frame it just swapped out, as here.
         window.rendered_frame.clear();
-        let input = &window.rendered_frame.mirror_input;
+        let input = &window.rendered_frame.pointer.mirror_input;
         assert!(!input.enabled && input.width == px(0.));
         let after = mirror_tables(input);
         assert_eq!(

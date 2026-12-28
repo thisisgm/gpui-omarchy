@@ -193,6 +193,10 @@ impl DispatchTree {
         id
     }
 
+    pub(crate) fn is_modal_managed(&self, node: Option<DispatchNodeId>) -> bool {
+        node.is_some_and(|id| self.node(id).modal_managed)
+    }
+
     pub(crate) fn has_ancestor_in(&self, node: DispatchNodeId, range: Range<usize>) -> bool {
         std::iter::successors(Some(node), |id| self.nodes[id.0].parent)
             .any(|id| range.contains(&id.0))
