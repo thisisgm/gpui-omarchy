@@ -17,7 +17,14 @@ use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
-use std::{borrow::Cow, ops::Range, sync::Arc};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
@@ -27,7 +34,19 @@ use unicode_segmentation::UnicodeSegmentation;
 // Subtracting glyph advances in cosmic-text RTL layout can leave a residual of about 1e-5 px.
 const RTL_ORIGIN_SNAP_EPSILON: f32 = 1e-4;
 
-pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
+/// The second field is whether the desktop prefers grayscale antialiasing. Text epochs made from
+/// this system share it, since the desktop's choice reaches the platform's text system, not theirs.
+pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>, Arc<AtomicBool>);
+
+/// The desktop's preferred antialiasing, which [`TextRenderingMode::PlatformDefault`] resolves to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SystemTextRenderingMode {
+    /// Subpixel antialiasing for a horizontal RGB panel.
+    #[default]
+    Subpixel,
+    /// Grayscale antialiasing.
+    Grayscale,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FontKey {
@@ -175,7 +194,7 @@ impl CosmicTextSystem {
     }
 
     fn from_font_system(font_system: FontSystem, system_font_fallback: &str) -> Self {
-        Self(RwLock::new(CosmicTextSystemState {
+        let state = RwLock::new(CosmicTextSystemState {
             generation: 0,
             custom_fonts: Vec::new(),
             preferred_fallbacks: FxHashMap::default(),
@@ -192,7 +211,18 @@ impl CosmicTextSystem {
             missing_glyph_sink: None,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             on_demand: None,
-        }))
+        });
+        Self(state, Arc::default())
+    }
+
+    /// Sets the desktop's preferred antialiasing, which text with
+    /// [`TextRenderingMode::PlatformDefault`] uses, here and in the text epochs made from this
+    /// system.
+    ///
+    /// Returns whether the preference changed, in which case windows must repaint their text.
+    pub fn set_system_rendering_mode(&self, mode: SystemTextRenderingMode) -> bool {
+        let grayscale = mode == SystemTextRenderingMode::Grayscale;
+        self.1.swap(grayscale, Ordering::Relaxed) != grayscale
     }
 }
 
@@ -265,10 +295,11 @@ impl PlatformTextSystem for CosmicTextSystem {
         }
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         db.load_system_fonts();
-        let system = Self::from_font_system(
+        let mut system = Self::from_font_system(
             FontSystem::new_with_locale_and_db(locale, db),
             &system_fallback,
         );
+        system.1 = self.1.clone();
         {
             let mut state = system.0.write();
             state.generation = token.generation();
@@ -453,7 +484,11 @@ impl PlatformTextSystem for CosmicTextSystem {
         _font_id: FontId,
         _font_size: Pixels,
     ) -> TextRenderingMode {
-        TextRenderingMode::Subpixel
+        if self.1.load(Ordering::Relaxed) {
+            TextRenderingMode::Grayscale
+        } else {
+            TextRenderingMode::Subpixel
+        }
     }
 }
 
@@ -1937,6 +1972,22 @@ mod tests {
         }
 
         #[test]
+        fn i50_locale_epochs_follow_the_system_rendering_mode() -> Result<()> {
+            let fixture = Fixture::new()?;
+            let platform = CosmicTextSystem::new_without_system_fonts("Epoch Latin");
+            let token = fixture.prepare(&source(), "ja_JP.UTF-8")?.token();
+            let epoch = platform.prepare_text_epoch(&fixture.config("ja_JP.UTF-8"), &token)?;
+            let font_id = epoch.font_id(&gpui::font("Epoch Latin"))?;
+            let recommended = || epoch.recommended_rendering_mode(font_id, gpui::px(14.));
+
+            assert_eq!(recommended(), TextRenderingMode::Subpixel);
+            // The desktop's setting arrives at the platform's text system.
+            assert!(platform.set_system_rendering_mode(SystemTextRenderingMode::Grayscale));
+            assert_eq!(recommended(), TextRenderingMode::Grayscale);
+            Ok(())
+        }
+
+        #[test]
         fn i50_locale_stale_font_id_fails_softly() -> Result<()> {
             let fixture = Fixture::new()?;
             let current = fixture.prepare(&source(), "ja_JP.UTF-8")?.commit()?;
@@ -2524,6 +2575,22 @@ mod tests {
         let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
         text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
         Ok(text_system)
+    }
+
+    #[test]
+    fn system_rendering_mode_reports_changes() -> Result<()> {
+        let text_system = text_system()?;
+        let font_id = text_system.font_id(&gpui::font(".ZedSans"))?;
+        let recommended = || text_system.recommended_rendering_mode(font_id, gpui::px(14.));
+
+        assert_eq!(recommended(), TextRenderingMode::Subpixel);
+        assert!(!text_system.set_system_rendering_mode(SystemTextRenderingMode::Subpixel));
+        assert!(text_system.set_system_rendering_mode(SystemTextRenderingMode::Grayscale));
+        assert_eq!(recommended(), TextRenderingMode::Grayscale);
+        assert!(!text_system.set_system_rendering_mode(SystemTextRenderingMode::Grayscale));
+        assert!(text_system.set_system_rendering_mode(SystemTextRenderingMode::Subpixel));
+        assert_eq!(recommended(), TextRenderingMode::Subpixel);
+        Ok(())
     }
 
     #[test]

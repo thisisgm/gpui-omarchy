@@ -742,6 +742,17 @@ impl X11Client {
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                             // noop, X11 manages this for us.
                         }
+                        XDPEvent::TextRenderingMode(mode) => {
+                            if client.with_common(|common| {
+                                common.text_system.set_system_rendering_mode(mode)
+                            }) {
+                                let mut state = client.0.borrow_mut();
+                                let windows: Vec<_> = state.windows.keys().copied().collect();
+                                for x_window in windows {
+                                    state.request_redraw(x_window);
+                                }
+                            }
+                        }
                         XDPEvent::TextScaleFactor(_) => {
                             // noop, the desktop already folds this into `Xft.dpi`, which
                             // the scale factor comes from.
@@ -2280,6 +2291,15 @@ impl X11ClientState {
                     event_loop_token: Some(event_loop_token),
                 });
             }
+        }
+    }
+
+    /// Makes the next frame of a window repaint everything, and asks for that frame.
+    #[cfg(feature = "xdg-portal")]
+    fn request_redraw(&mut self, x_window: xproto::Window) {
+        if let Some(window_ref) = self.windows.get(&x_window) {
+            window_ref.window.state.borrow_mut().redraw_requested = true;
+            self.schedule_frame(x_window);
         }
     }
 
