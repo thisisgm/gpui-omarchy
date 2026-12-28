@@ -1,6 +1,6 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
-    Point, Size, Style, Window, size,
+    Point, ScaledPixels, Size, Style, Window, size,
     util::{
         ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
         round_to_device_pixel,
@@ -666,6 +666,11 @@ impl TaffyLayoutEngine {
         let bounds = (snapped_bounds / scale_factor).map(Pixels);
         self.absolute_layout_bounds.insert(id, bounds);
         bounds
+    }
+
+    /// The unsnapped origin in device pixels after `layout_bounds`.
+    pub(crate) fn raw_layout_origin(&self, id: LayoutId) -> Point<ScaledPixels> {
+        self.absolute_outer_origins[&id].map(ScaledPixels)
     }
 
     /// The padding of `id` as distances between snapped edges, resolved by layout.

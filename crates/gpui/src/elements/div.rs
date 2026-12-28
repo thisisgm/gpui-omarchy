@@ -2953,7 +2953,7 @@ impl Interactivity {
         // This behavior can be suppressed by using `cx.prevent_default()`.
         if let Some(focus_handle) = self.tracked_focus_handle.clone() {
             let hitbox = hitbox.clone();
-            window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+            window.on_replayable_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && hitbox.is_hovered(window)
                     && !window.default_prevented()
@@ -2978,7 +2978,7 @@ impl Interactivity {
             let hitbox_id = hitbox.id;
             let current_view = window.current_view();
 
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            window.on_replayable_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture {
                     return;
                 }
@@ -2998,7 +2998,7 @@ impl Interactivity {
                     .cloned();
                 let current_view = window.current_view();
 
-                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                window.on_replayable_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                     let group_hovered = group_hitbox_id.is_hovered(window);
                     let was_group_hovered = hover_state
                         .as_ref()
@@ -3029,7 +3029,7 @@ impl Interactivity {
 
         if !drop_listeners.is_empty() {
             let hitbox = hitbox.clone();
-            window.on_mouse_event({
+            window.on_replayable_mouse_event({
                 move |_: &MouseUpEvent, phase, window, cx| {
                     if let Some(drag) = &cx.active_drag
                         && phase == DispatchPhase::Bubble
@@ -3075,7 +3075,7 @@ impl Interactivity {
                     .get_or_insert_with(Default::default)
                     .clone();
 
-                window.on_mouse_event({
+                window.on_replayable_mouse_event({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
                     let has_aux_click_listeners = !aux_click_listeners.is_empty();
@@ -3097,49 +3097,55 @@ impl Interactivity {
                         .clone();
                     let drag_cursor_style = self.base_style.mouse_cursor;
                     let pending_mouse_down = pending_mouse_down.clone();
-                    let origin = hitbox.origin;
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Capture {
-                            return;
-                        }
+                    let hitbox_id = hitbox.id;
+                    window.on_replayable_mouse_event(
+                        move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                return;
+                            }
 
-                        let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                        if let Some(mouse_down) = pending_mouse_down.clone()
-                            && !cx.has_active_drag()
-                            && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
-                            && let Some(listener) = drag_listener.take()
-                            && mouse_down.button == MouseButton::Left
-                        {
-                            *clicked_state.borrow_mut() = ElementClickedState::default();
-                            let cursor_offset = event.position - origin;
-                            let drag = (listener.render)(
-                                listener.value.as_ref(),
-                                cursor_offset,
-                                window,
-                                cx,
-                            );
-                            let external_payload_source =
-                                listener.external_payload.map(|external_payload| {
-                                    let value = listener.value.clone();
-                                    Box::new(move |window: &mut Window, cx: &mut App| {
-                                        external_payload(value.as_ref(), window, cx)
-                                    })
-                                        as ExternalDragPayloadSource
+                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                            if let Some(mouse_down) = pending_mouse_down.clone()
+                                && !cx.has_active_drag()
+                                && (event.position - mouse_down.position).magnitude()
+                                    > DRAG_THRESHOLD
+                                && let Some(listener) = drag_listener.take()
+                                && mouse_down.button == MouseButton::Left
+                            {
+                                *clicked_state.borrow_mut() = ElementClickedState::default();
+                                let origin = window
+                                    .rendered_hitbox_bounds(hitbox_id)
+                                    .map_or(mouse_down.position, |bounds| bounds.origin);
+                                let cursor_offset = event.position - origin;
+                                let drag = (listener.render)(
+                                    listener.value.as_ref(),
+                                    cursor_offset,
+                                    window,
+                                    cx,
+                                );
+                                let external_payload_source =
+                                    listener.external_payload.map(|external_payload| {
+                                        let value = listener.value.clone();
+                                        Box::new(move |window: &mut Window, cx: &mut App| {
+                                            external_payload(value.as_ref(), window, cx)
+                                        })
+                                            as ExternalDragPayloadSource
+                                    });
+                                cx.begin_drag(AnyDrag {
+                                    view: drag,
+                                    value: listener.value,
+                                    cursor_offset,
+                                    cursor_style: drag_cursor_style,
+                                    external_at_start: listener.external_at_start
+                                        && external_payload_source.is_some(),
+                                    external_payload_source,
                                 });
-                            cx.begin_drag(AnyDrag {
-                                view: drag,
-                                value: listener.value,
-                                cursor_offset,
-                                cursor_style: drag_cursor_style,
-                                external_at_start: listener.external_at_start
-                                    && external_payload_source.is_some(),
-                                external_payload_source,
-                            });
-                            pending_mouse_down.take();
-                            window.refresh();
-                            cx.stop_propagation();
-                        }
-                    });
+                                pending_mouse_down.take();
+                                window.refresh();
+                                cx.stop_propagation();
+                            }
+                        },
+                    );
                 }
 
                 if is_focused {
@@ -3192,7 +3198,9 @@ impl Interactivity {
 
                                     let click_event = ClickEvent::Keyboard(KeyboardClickEvent {
                                         button,
-                                        bounds: hitbox.bounds,
+                                        bounds: window
+                                            .rendered_hitbox_bounds(hitbox.id)
+                                            .unwrap_or(hitbox.bounds),
                                     });
 
                                     for listener in &click_listeners {
@@ -3209,7 +3217,7 @@ impl Interactivity {
                     });
                 }
 
-                window.on_mouse_event({
+                window.on_replayable_mouse_event({
                     let mut captured_mouse_down = None;
                     let hitbox = hitbox.clone();
                     move |event: &MouseUpEvent, phase, window, cx| match phase {
@@ -3291,7 +3299,7 @@ impl Interactivity {
                     }
                 }
 
-                window.on_mouse_event({
+                window.on_replayable_mouse_event({
                     let update_hover = update_hover.clone();
                     let hitbox = hitbox.clone();
                     move |_: &MouseMoveEvent, phase, window, cx| {
@@ -3306,7 +3314,7 @@ impl Interactivity {
 
                 // The pointer can leave the window without a final MouseMove, so also
                 // clear hover on MouseExited.
-                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                window.on_replayable_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble {
                         update_hover(false, window, cx);
                     }
@@ -3371,7 +3379,7 @@ impl Interactivity {
 
             {
                 let active_state = active_state.clone();
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
+                window.on_replayable_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
                     if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
                         *active_state.borrow_mut() = ElementClickedState::default();
                         window.refresh();
@@ -3385,7 +3393,7 @@ impl Interactivity {
                     .as_ref()
                     .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
                 let hitbox = hitbox.clone();
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
+                window.on_replayable_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
                     if phase == DispatchPhase::Bubble && !window.default_prevented() {
                         let group_hovered = active_group_hitbox
                             .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
@@ -3443,7 +3451,7 @@ impl Interactivity {
         if let Some(group_hitbox) = group_hitbox {
             let was_hovered = group_hitbox.is_hovered(window);
             let current_view = window.current_view();
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            window.on_replayable_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 let hovered = group_hitbox.is_hovered(window);
                 if phase == DispatchPhase::Capture && hovered != was_hovered {
                     cx.notify(current_view);
@@ -3468,7 +3476,7 @@ impl Interactivity {
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             let scroll_max = self.scroll_max;
-            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            window.on_replayable_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;

@@ -778,7 +778,10 @@ pub struct DismissEvent;
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 pub(crate) enum AnyMouseListener {
-    Window(Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>),
+    Window {
+        callback: Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
+        replayable: bool,
+    },
     Element(Box<ElementMouseListener>),
 }
 
@@ -824,7 +827,7 @@ impl AnyMouseListener {
             .and_then(PlatformInput::mouse_event)
             .unwrap_or(event);
         match self {
-            Self::Window(listener) => listener(event, phase, window, cx),
+            Self::Window { callback, .. } => callback(event, phase, window, cx),
             Self::Element(listener) => {
                 let hitbox = listener
                     .hitbox
@@ -946,6 +949,17 @@ pub struct Hitbox {
 }
 
 impl Hitbox {
+    fn shifted(mut self, delta: Point<Pixels>, parent: ContentMask<Pixels>) -> Self {
+        if !delta.is_zero() {
+            self.bounds = self.bounds + delta;
+            if self.content_mask != parent {
+                self.content_mask.bounds =
+                    (self.content_mask.bounds + delta).intersect(&parent.bounds);
+            }
+        }
+        self
+    }
+
     /// Checks if the hitbox is currently hovered. Returns `false` during keyboard input modality
     /// so that keyboard navigation suppresses hover highlights. Except when handling
     /// `ScrollEvent`, this is typically what you want when determining whether to handle mouse
@@ -1157,7 +1171,7 @@ pub(crate) struct DeferredDraw {
 
 /// How many cached views a frame reused, from [`Window::frame_cache_stats`].
 ///
-/// Only views that ask for caching count, such as [`Entity::cached`]. A reused view counts once,
+/// Only subtrees that ask for caching count, such as [`Entity::cached`] and [`crate::memo`]. A reused subtree counts once,
 /// whatever cached views it contains.
 #[cfg(any(test, feature = "test-support", feature = "devtools"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1229,6 +1243,7 @@ pub(crate) struct PrepaintStateIndex {
     dispatch_tree_index: usize,
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
+    a11y: a11y::PrepaintIndex,
 }
 
 #[derive(Clone, Default)]
@@ -1250,6 +1265,52 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
     painted_images_index: usize,
+    a11y: usize,
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    painted_texts_index: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReplayOffset {
+    pub(crate) logical: Point<Pixels>,
+    pub(crate) physical: Point<Pixels>,
+    pub(crate) device: Point<ScaledPixels>,
+}
+
+impl ReplayOffset {
+    pub(crate) fn new(
+        logical: Point<Pixels>,
+        raw_device: Point<ScaledPixels>,
+        mirrored: bool,
+        scale: f32,
+    ) -> Option<Self> {
+        // Permit only the arithmetic error of subtracting/scaling logical positions.
+        const EPSILON: f32 = 0.0001;
+        let physical = point(if mirrored { -logical.x } else { logical.x }, logical.y);
+        let scaled = logical.map(|value| value.0 * scale);
+        let device = scaled.map(f32::round);
+        let matches = |raw: f32, snapped: f32| (raw - snapped).abs() <= EPSILON;
+        if !matches(scaled.x, device.x)
+            || !matches(scaled.y, device.y)
+            || !matches(raw_device.x.0, device.x)
+            || !matches(raw_device.y.0, device.y)
+        {
+            return None;
+        }
+        // A nonzero logical move that rounds to zero still changes hit testing.
+        if (logical.x != px(0.) && device.x == 0.) || (logical.y != px(0.) && device.y == 0.) {
+            return None;
+        }
+        let device = point(
+            ScaledPixels(if mirrored { -device.x } else { device.x }),
+            ScaledPixels(device.y),
+        );
+        Some(Self {
+            logical,
+            physical,
+            device,
+        })
+    }
 }
 
 impl Frame {
@@ -2299,6 +2360,7 @@ impl Window {
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
+        let a11y_adapter_reset = Arc::new(AtomicBool::new(false));
 
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
@@ -2320,8 +2382,10 @@ impl Window {
             platform_window.a11y_init(crate::A11yCallbacks {
                 activation: {
                     let active_flag = a11y_active_flag.clone();
+                    let adapter_reset = a11y_adapter_reset.clone();
                     Box::new(move || {
                         log::info!("Accessibility activated");
+                        adapter_reset.store(true, SeqCst);
                         active_flag.store(true, SeqCst);
                         activation_sender
                             .send_blocking(())
@@ -3145,6 +3209,7 @@ impl Window {
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
             a11y: A11y::new(
                 a11y_active_flag,
+                a11y_adapter_reset,
                 accessibility_force_disabled,
                 initial_window_title,
             ),
@@ -4156,7 +4221,7 @@ impl Window {
     /// Builds the accessibility tree from the next frame on, even without assistive technology, for
     /// [`Self::last_a11y_update`]. The platform doesn't receive a tree it didn't request.
     ///
-    /// Like assistive technology, this turns off view caching. It does nothing in an app made by
+    /// It does nothing in an app made by
     /// [`Application::new_inaccessible`](crate::Application::new_inaccessible).
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub fn set_a11y_inspected(&mut self, inspected: bool) {
@@ -5565,16 +5630,15 @@ impl Window {
                 scale_factor: self.scale_factor,
                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
             };
-            // clear the builder state regardless
-            let tree_update = self.a11y.end_frame(frame_info);
-
-            if should_send_a11y_update {
+            if let Some(tree_update) = self.a11y.end_frame(frame_info, should_send_a11y_update) {
                 log::debug!(
                     "Sending a11y tree update: {} nodes",
                     tree_update.nodes.len()
                 );
                 self.platform_window.a11y_tree_update(tree_update);
             }
+        } else {
+            self.a11y.clear_inactive();
         }
     }
 
@@ -5718,7 +5782,7 @@ impl Window {
                             .iter()
                             .copied(),
                     );
-                    self.reuse_prepaint(prepaint_range);
+                    self.reuse_prepaint(prepaint_range, ReplayOffset::default());
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -5782,7 +5846,7 @@ impl Window {
                 });
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
+                self.reuse_paint(deferred_draw.paint_range.clone(), ReplayOffset::default());
             }
             let paint_end = self.paint_index();
             self.mirror.scope = previous_scope;
@@ -5801,14 +5865,23 @@ impl Window {
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
+            a11y: self.a11y.prepaint_index(),
         }
     }
 
-    pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+    pub(crate) fn reuse_prepaint(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        offset: ReplayOffset,
+    ) {
+        let mask = self.content_mask();
+        self.a11y
+            .reuse_prepaint(range.start.a11y..range.end.a11y, offset.device);
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
-                .cloned(),
+                .cloned()
+                .map(|hitbox| hitbox.shifted(offset.logical, mask)),
         );
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
@@ -5891,17 +5964,95 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
             painted_images_index: self.next_frame.painted_images.len(),
+            a11y: self.a11y.paint_index(),
+            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+            painted_texts_index: self.next_frame.painted_texts.len(),
         }
     }
 
-    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+    pub(crate) fn can_shift_replay(
+        &self,
+        prepaint: &Range<PrepaintStateIndex>,
+        paint: &Range<PaintIndex>,
+        offset: ReplayOffset,
+        coverage: Bounds<ScaledPixels>,
+    ) -> bool {
+        if offset.logical.is_zero() {
+            return true;
+        }
+        // Deferred overlays and platform input handlers may capture absolute geometry.
+        if prepaint.start.deferred_draws_index != prepaint.end.deferred_draws_index
+            || prepaint.start.tooltips_index != prepaint.end.tooltips_index
+            || paint.start.input_handlers_index != paint.end.input_handlers_index
+            || self.rendered_frame.mouse_listeners
+                [paint.start.mouse_listeners_index..paint.end.mouse_listeners_index]
+                .iter()
+                .any(|entry| {
+                    matches!(
+                        entry,
+                        Some(AnyMouseListener::Window {
+                            replayable: false,
+                            ..
+                        })
+                    )
+                })
+        {
+            return false;
+        }
+        let mask = self.content_mask().bounds;
+        let physical_mask = self.replay_mask().bounds;
+        // If the inherited clip had already discarded geometry, rebuilding can reveal
+        // it. Also keep nested clip and device mask rounding invariant during replay.
+        let contains = |outer: Bounds<ScaledPixels>, inner: Bounds<ScaledPixels>| {
+            outer.left() <= inner.left()
+                && outer.top() <= inner.top()
+                && outer.right() >= inner.right()
+                && outer.bottom() >= inner.bottom()
+        };
+        (coverage.is_empty() || contains(physical_mask, coverage))
+            && (prepaint.start.hitboxes_index..prepaint.end.hitboxes_index).all(|index| {
+                let frame = &self.rendered_frame;
+                let hitbox = &frame.hitboxes[index];
+                let painted = if self.mirror.enabled {
+                    frame.mirror_input.bounds(index, hitbox)
+                } else {
+                    hitbox.bounds.intersect(&hitbox.content_mask.bounds)
+                };
+                // A new hit under a stationary pointer can change hover styling.
+                !painted.contains(&self.mouse_position)
+                    && !(painted + offset.physical).contains(&self.mouse_position)
+                    && mask.left() <= hitbox.bounds.left()
+                    && mask.top() <= hitbox.bounds.top()
+                    && mask.right() >= hitbox.bounds.right()
+                    && mask.bottom() >= hitbox.bounds.bottom()
+            })
+    }
+
+    pub(crate) fn record_clipped_paint_bounds(&mut self, bounds: Bounds<Pixels>) {
+        self.next_frame
+            .scene
+            .record_replay_bounds(self.cover_bounds(self.mirror.bounds(bounds)));
+    }
+
+    fn replay_mask(&self) -> ContentMask<ScaledPixels> {
+        if self.mirror.enabled {
+            self.mirror_mask()
+        } else {
+            self.snapped_content_mask()
+        }
+    }
+
+    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>, offset: ReplayOffset) {
+        let mask = self.content_mask();
+        self.a11y
+            .reuse_paint(range.start.a11y..range.end.a11y, offset.physical);
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support", feature = "devtools"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
             [range.start.debug_bounds_index..range.end.debug_bounds_index]
         {
             self.next_frame
-                .record_debug_bounds(selector.clone(), *bounds);
+                .record_debug_bounds(selector.clone(), *bounds + offset.logical);
         }
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
@@ -5909,22 +6060,57 @@ impl Window {
                 .iter()
                 .cloned(),
         );
-        self.reuse_mirror_input(&range);
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+        self.next_frame.painted_texts.extend(
+            self.rendered_frame.painted_texts
+                [range.start.painted_texts_index..range.end.painted_texts_index]
+                .iter()
+                .cloned()
+                .map(|mut text| {
+                    if !offset.physical.is_zero() {
+                        let parent = if self.mirror.enabled {
+                            self.mirror.physical_mask()
+                        } else {
+                            mask.bounds
+                        };
+                        if text.clip != parent {
+                            text.clip = (text.clip + offset.physical).intersect(&parent);
+                        }
+                        for row in &mut text.rows {
+                            *row = *row + offset.physical;
+                        }
+                    }
+                    text
+                }),
+        );
+        self.reuse_mirror_input(&range, offset);
         self.next_frame.input_handlers.extend(
             self.rendered_frame.input_handlers
                 [range.start.input_handlers_index..range.end.input_handlers_index]
                 .iter_mut()
                 .map(|handler| handler.take()),
         );
-        self.next_frame.window_control_hitboxes.extend_from_slice(
-            &self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
-                ..range.end.window_control_hitboxes_index],
+        self.next_frame.window_control_hitboxes.extend(
+            self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index]
+                .iter()
+                .map(|(area, hitbox)| (*area, hitbox.clone().shifted(offset.logical, mask))),
         );
         self.next_frame.mouse_listeners.extend(
             self.rendered_frame.mouse_listeners
                 [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
                 .iter_mut()
-                .map(|listener| listener.take()),
+                .map(|listener| {
+                    listener.take().map(|mut listener| {
+                        if let AnyMouseListener::Element(listener) = &mut listener {
+                            listener.hitbox = listener
+                                .hitbox
+                                .take()
+                                .map(|hitbox| hitbox.shifted(offset.logical, mask));
+                        }
+                        listener
+                    })
+                }),
         );
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
@@ -5939,10 +6125,20 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
-        self.next_frame.scene.replay(
-            range.start.scene_index..range.end.scene_index,
-            &self.rendered_frame.scene,
-        );
+        let operations = range.start.scene_index..range.end.scene_index;
+        if offset.device.is_zero() {
+            self.next_frame
+                .scene
+                .replay(operations, &self.rendered_frame.scene);
+        } else {
+            let mask = self.replay_mask();
+            self.next_frame.scene.replay_range_shifted(
+                operations,
+                &self.rendered_frame.scene,
+                offset.device,
+                mask,
+            );
+        }
         self.next_frame.painted_images.extend_from_slice(
             &self.rendered_frame.painted_images
                 [range.start.painted_images_index..range.end.painted_images_index],
@@ -6586,6 +6782,7 @@ impl Window {
             self.mirror.quad(&mut quad, self.mirror_mask());
             self.record_mirror_quad(snapped_bounds, quad);
         }
+        self.next_frame.scene.record_replay_bounds(quad.bounds);
         self.insert_quad(quad);
     }
 
@@ -7585,6 +7782,16 @@ impl Window {
         bounds
     }
 
+    /// Read the origin before layout and scroll offsets are individually snapped.
+    pub(crate) fn raw_cache_origin(&self) -> Point<ScaledPixels> {
+        let layout_id = self.prepaint_layout_id.expect("cached element prepaint");
+        self.layout_engine
+            .as_ref()
+            .unwrap()
+            .raw_layout_origin(layout_id)
+            + self.element_offset().scale(self.scale_factor())
+    }
+
     /// This method should be called during `prepaint`. You can use
     /// the returned [Hitbox] during `paint` or in an event handler
     /// to determine whether the inserted hitbox was the topmost.
@@ -7752,23 +7959,47 @@ impl Window {
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn on_mouse_event<Event: MouseEvent>(
         &mut self,
+        listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        self.register_mouse_event(listener, false);
+    }
+
+    // These handlers look up their hitbox by ID or use its live hover status.
+    pub(crate) fn on_replayable_mouse_event<Event: MouseEvent>(
+        &mut self,
+        listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        self.register_mouse_event(listener, true);
+    }
+
+    fn register_mouse_event<Event: MouseEvent>(
+        &mut self,
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
+        replayable: bool,
     ) {
         self.invalidator.debug_assert_paint();
-
         self.next_frame
             .mirror_input
             .listeners
             .push(self.mirror.scope);
         self.next_frame
             .mouse_listeners
-            .push(Some(AnyMouseListener::Window(Box::new(
-                move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
+            .push(Some(AnyMouseListener::Window {
+                replayable,
+                callback: Box::new(move |event, phase, window, cx| {
                     if let Some(event) = event.downcast_ref() {
-                        listener(event, phase, window, cx)
+                        listener(event, phase, window, cx);
                     }
-                },
-            ))));
+                }),
+            }));
+    }
+
+    pub(crate) fn rendered_hitbox_bounds(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
+        self.rendered_frame
+            .hitboxes
+            .iter()
+            .find(|hitbox| hitbox.id == id)
+            .map(|hitbox| hitbox.bounds)
     }
 
     pub(crate) fn on_element_mouse_event(
@@ -9614,29 +9845,28 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
-        self.a11y
-            .action_listeners
-            .entry(node_id)
-            .or_default()
-            .push((action, Box::new(listener)));
+        self.a11y.record_action(node_id, action, Box::new(listener));
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
+        let frame_id = self.rendered_frame.frame_id;
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
             let extra_data = request.data.as_ref();
             let mut matched = false;
-            for (action, listener) in &mut listeners {
+            for (action, listener) in listeners.iter_mut().flatten() {
                 if *action == request.action {
                     listener(extra_data, self, cx);
                     matched = true;
                 }
             }
-            self.a11y
-                .action_listeners
-                .insert(request.target_node, listeners);
+            if frame_id == self.rendered_frame.frame_id {
+                self.a11y
+                    .action_listeners
+                    .insert(request.target_node, listeners);
+            }
             if matched {
                 return;
             }

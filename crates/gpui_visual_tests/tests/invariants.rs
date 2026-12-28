@@ -269,6 +269,177 @@ fn only_subpixel_text_has_colored_edges() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn shifted_cache_matches_fresh_pixels_even_at_the_viewport_edge() -> Result<()> {
+    use gpui::{AppContext as _, HeadlessAppContext, Window, size};
+    use std::{cell::Cell, rc::Rc, sync::Arc};
+
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_visual_tests::text_system()?,
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let x = Rc::new(Cell::new(px(24.)));
+    let window = cx.open_window(size(px(184.), px(144.)), |_, cx| {
+        let child = cx.new(|_| ShiftedPaint);
+        cx.new(|_| ShiftedHost {
+            child,
+            x: x.clone(),
+        })
+    })?;
+    let mut mismatches = Vec::new();
+    for scale in [1., 1.25, 1.5, 2.] {
+        cx.simulate_window_scale_factor_change(window.into(), scale);
+        x.set(px(24.));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_a11y_inspected(true);
+            window.draw(cx).clear(cx);
+        })?;
+
+        // The view starts inside the scroll clip, and moves partly outside it.
+        x.set(px(80.));
+        let shifted = cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.frame_cache_stats().hits, 1, "scale {scale}");
+            let actual = window.render_to_image()?;
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert_eq!(window.frame_cache_stats().misses, 1);
+            let fresh = window.render_to_image()?;
+            Ok::<_, anyhow::Error>((actual, fresh))
+        })??;
+        mismatches.extend(compare(
+            &format!("shifted_cache_{scale}"),
+            "replayed",
+            &shifted.1,
+            &shifted.0,
+            0,
+        ));
+        // Replaying from the clipped position would lose paint that becomes visible.
+        x.set(px(24.));
+        cx.update_window(window.into(), |_, window: &mut Window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.frame_cache_stats().misses, 1);
+        })?;
+    }
+    cx.update_window(window.into(), |_, window, _| window.remove_window())?;
+    report(mismatches)
+}
+
+struct ShiftedHost {
+    child: gpui::Entity<ShiftedPaint>,
+    x: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
+}
+
+impl gpui::Render for ShiftedHost {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{
+            InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+            Styled as _, div, rgb,
+        };
+
+        let style = div()
+            .absolute()
+            .left(self.x.get())
+            .top(px(24.))
+            .w(px(64.))
+            .h(px(70.))
+            .style()
+            .clone();
+        div().size_full().bg(rgb(0x283238)).child(
+            div()
+                .id("scroll-clip")
+                .relative()
+                .w(px(128.))
+                .h(px(128.))
+                .overflow_scroll()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(30.))
+                        .w(px(52.))
+                        .h_full()
+                        .bg(rgb(0x573612)),
+                )
+                .child(self.child.clone().cached(style)),
+        )
+    }
+}
+
+struct ShiftedPaint;
+
+impl gpui::Render for ShiftedPaint {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{
+            Bounds, Corners, ParentElement as _, PathBuilder, RenderImage, Styled as _,
+            UnderlineStyle, canvas, div, hsla, rgb, size,
+        };
+
+        let image = std::sync::Arc::new(
+            RenderImage::from_bgra(4, 4, [220, 115, 20, 255].repeat(16)).unwrap(),
+        );
+        div()
+            .relative()
+            .size_full()
+            .text_size(px(13.))
+            .font_family("IBM Plex Sans")
+            .bg(hsla(0.58, 0.4, 0.35, 0.6))
+            .text_color(rgb(0xe4edf9))
+            .border_1()
+            .border_color(rgb(0x8594a3))
+            .rounded_md()
+            .shadow_md()
+            .backdrop_blur(px(4.))
+            .child(div().pl(px(4.)).pt(px(1.)).child("Shifted text"))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        window.paint_underline(
+                            bounds.origin + point(px(6.), px(18.)),
+                            px(45.),
+                            &UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(rgb(0xcedbfa).into()),
+                                wavy: false,
+                            },
+                        );
+                        let mut path = PathBuilder::fill();
+                        path.move_to(bounds.origin + point(px(8.), px(53.)));
+                        path.line_to(bounds.origin + point(px(38.), px(41.)));
+                        path.line_to(bounds.origin + point(px(52.), px(59.)));
+                        path.close();
+                        window.paint_path(path.build().unwrap(), rgb(0x8dea44));
+                        let image_bounds = Bounds::new(
+                            bounds.origin + point(px(35.), px(23.)),
+                            size(px(20.), px(17.)),
+                        );
+                        window
+                            .paint_image(
+                                image_bounds,
+                                image_bounds,
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
+                            )
+                            .unwrap();
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+    }
+}
+
 fn find<'a>(scenes: &'a [SceneSpec], name: &str) -> &'a SceneSpec {
     scenes
         .iter()

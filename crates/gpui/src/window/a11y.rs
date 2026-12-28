@@ -44,8 +44,8 @@
 //!
 //! ### Reporting UI changes
 //!
-//! Every frame, we build a [`TreeUpdate`] and send it to the platform-specific
-//! adapter. A [`TreeUpdate`] is a representation of a subset of the UI tree.
+//! Every active frame builds the complete accessibility tree. The platform-specific
+//! adapter receives a [`TreeUpdate`] only when nodes, tree metadata, or focus change.
 //! When the adapter receives the update, it diffs it against the previous
 //! update, and calls platform-specific APIs to inform screen readers about the
 //! changes. Nodes may have been created, destroyed, or updated.
@@ -104,14 +104,17 @@ use crate::*;
 
 pub(crate) mod debug;
 
-use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
+use crate::{App, Bounds, FocusId, Pixels, Point, ScaledPixels, SharedString, Window};
 use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
+};
+use std::{
+    hash::{Hash, Hasher},
+    ops::Range,
 };
 
 /// The fixed AccessKit node ID used for the root of every window's a11y tree.
@@ -119,7 +122,28 @@ pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
 
 /// A listener for an accessibility action on a specific node.
 pub(crate) type A11yActionListener =
-    Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static>;
+    Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App)>;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PrepaintIndex {
+    nodes: usize,
+    focus: usize,
+}
+
+#[derive(Clone, Copy)]
+enum FocusRecord {
+    Focusable(NodeId, FocusId),
+    Focus(NodeId),
+    ActiveDescendant(NodeId, NodeId),
+}
+
+#[derive(Clone, Copy)]
+enum PaintRecord {
+    Bounds(NodeId, Bounds<Pixels>),
+    Action(NodeId, usize),
+}
+
+type ActionListeners = FxHashMap<NodeId, Vec<Option<(Action, A11yActionListener)>>>;
 
 /// Per-window accessibility state.
 ///
@@ -135,6 +159,7 @@ pub(crate) struct A11y {
     /// Updated by AccessKit using callbacks provided to the adapter. Can change
     /// halfway through a frame.
     active_flag: Arc<AtomicBool>,
+    adapter_reset: Arc<AtomicBool>,
     /// Whether the tree is built for inspection even if the system doesn't request it.
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     inspected: bool,
@@ -154,10 +179,18 @@ pub(crate) struct A11y {
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     /// Painted bounds recorded in [`Drawable::paint`] for built-in [`Action::Click`] dispatch.
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
-    pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    pub(crate) action_listeners: ActionListeners,
+    previous_actions: ActionListeners,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
+    previous_indices: FxHashMap<NodeId, usize>,
+    previous_parents: FxHashMap<NodeId, NodeId>,
+    previous_focus: Vec<FocusRecord>,
+    focus_records: Vec<FocusRecord>,
+    previous_paint: Vec<PaintRecord>,
+    paint_records: Vec<PaintRecord>,
+    sent_to_adapter: bool,
     /// The focus id we most recently reported as having no accessibility node,
     /// used to log at most once per focus change rather than every frame.
     last_focus_without_node: Option<FocusId>,
@@ -172,12 +205,14 @@ pub(crate) struct A11y {
 impl A11y {
     pub(crate) fn new(
         active_flag: Arc<AtomicBool>,
+        adapter_reset: Arc<AtomicBool>,
         force_disabled: bool,
         window_title: Option<SharedString>,
     ) -> Self {
         Self {
             force_disabled,
             active_flag,
+            adapter_reset,
             #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             inspected: false,
             active_this_frame: false,
@@ -185,7 +220,15 @@ impl A11y {
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
+            previous_actions: FxHashMap::default(),
             window_title,
+            previous_indices: FxHashMap::default(),
+            previous_parents: FxHashMap::default(),
+            previous_focus: Vec::new(),
+            focus_records: Vec::new(),
+            previous_paint: Vec::new(),
+            paint_records: Vec::new(),
+            sent_to_adapter: false,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
             #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
@@ -271,6 +314,8 @@ impl A11y {
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         self.focus_ids.insert(node_id, focus_id);
+        self.focus_records
+            .push(FocusRecord::Focusable(node_id, focus_id));
     }
 
     /// Report `node_id` as the currently-focused node, if it is present in the
@@ -278,6 +323,11 @@ impl A11y {
     ///
     /// Must only be called once per frame.
     pub(crate) fn set_focus(&mut self, node_id: NodeId) {
+        self.focus_records.push(FocusRecord::Focus(node_id));
+        self.apply_focus(node_id);
+    }
+
+    fn apply_focus(&mut self, node_id: NodeId) {
         // A focused node must have been registered as focusable this frame.
         if !self.focus_ids.contains_key(&node_id) {
             if cfg!(debug_assertions) {
@@ -304,6 +354,20 @@ impl A11y {
     }
 
     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
+        let parent = self
+            .nodes
+            .ids_stack
+            .iter()
+            .rev()
+            .nth(1)
+            .copied()
+            .unwrap_or(ROOT_NODE_ID);
+        self.focus_records
+            .push(FocusRecord::ActiveDescendant(node_id, parent));
+        self.apply_active_descendant(node_id, parent);
+    }
+
+    fn apply_active_descendant(&mut self, node_id: NodeId, mut parent: NodeId) {
         // The active descendant must be a descendant of the focused container,
         // not the focused node itself.
         if self.nodes.node_is_focused(node_id) {
@@ -314,8 +378,19 @@ impl A11y {
             }
             return;
         }
-        if self.nodes.has_node(node_id) && self.nodes.focus_is_ancestor_of_current() {
-            self.nodes.set_active_descendant(node_id);
+        if self.nodes.has_node(node_id)
+            && let Some(focus) = self.nodes.focus
+        {
+            loop {
+                if parent == focus {
+                    self.nodes.set_active_descendant(node_id);
+                    break;
+                }
+                let Some(next) = self.nodes.parents.get(&parent) else {
+                    break;
+                };
+                parent = *next;
+            }
         }
     }
 
@@ -325,13 +400,149 @@ impl A11y {
     /// Without it, UI Automation reports the native window's rectangle, whose corners are on the
     /// frame. NVDA looks for a status bar at the bottom-left corner.
     pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
+        std::mem::swap(&mut self.previous_parents, &mut self.nodes.parents);
+        std::mem::swap(&mut self.previous_focus, &mut self.focus_records);
+        std::mem::swap(&mut self.previous_paint, &mut self.paint_records);
+        self.focus_records.clear();
+        self.paint_records.clear();
         self.focus_ids.clear();
         self.node_bounds.clear();
+        std::mem::swap(&mut self.action_listeners, &mut self.previous_actions);
         self.action_listeners.clear();
         #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         self.view_type_names.clear();
         self.nodes
             .begin_frame(self.window_title.as_ref(), root_bounds);
+    }
+
+    pub(crate) fn prepaint_index(&self) -> PrepaintIndex {
+        if self.is_active() {
+            PrepaintIndex {
+                nodes: self.nodes.all_nodes.len(),
+                focus: self.focus_records.len(),
+            }
+        } else {
+            PrepaintIndex::default()
+        }
+    }
+
+    pub(crate) fn reuse_prepaint(
+        &mut self,
+        range: Range<PrepaintIndex>,
+        delta: Point<ScaledPixels>,
+    ) {
+        if !self.is_active()
+            || range.start.nodes == range.end.nodes && range.start.focus == range.end.focus
+        {
+            return;
+        }
+        let previous = self
+            .debug
+            .last_tree_update()
+            .expect("cached accessibility frame");
+        let parent = *self.nodes.ids_stack.last().expect("accessibility root");
+        let old_nodes = range.start.nodes..range.end.nodes;
+        let old_parent = previous.nodes.get(old_nodes.clone()).and_then(|nodes| {
+            nodes
+                .last()
+                .and_then(|(id, _)| self.previous_parents.get(id))
+                .copied()
+        });
+        for (id, node) in &previous.nodes[old_nodes.clone()] {
+            if !self.nodes.can_push(*id) {
+                continue;
+            }
+            let old_parent_id = self.previous_parents[id];
+            let inside = self
+                .previous_indices
+                .get(&old_parent_id)
+                .is_some_and(|index| old_nodes.contains(index));
+            let new_parent = if inside { old_parent_id } else { parent };
+            self.nodes.parents.insert(*id, new_parent);
+            if !inside {
+                self.nodes.nodes_stack.last_mut().unwrap().push_child(*id);
+            }
+
+            let mut node = node.clone();
+            if !delta.is_zero()
+                && let Some(rect) = node.bounds()
+            {
+                node.set_bounds(rect + accesskit::Vec2::new(delta.x.0 as f64, delta.y.0 as f64));
+            }
+            self.nodes.all_nodes.push((*id, node));
+            #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
+            if let Some(info) = self.debug.node_info(*id) {
+                self.nodes.record_node_info(*id, info.clone());
+            }
+        }
+        for index in range.start.focus..range.end.focus {
+            match self.previous_focus[index] {
+                FocusRecord::Focusable(id, focus) => self.set_focusable(id, focus),
+                FocusRecord::Focus(id) => self.set_focus(id),
+                FocusRecord::ActiveDescendant(id, ancestor) => {
+                    let ancestor = if Some(ancestor) == old_parent {
+                        parent
+                    } else {
+                        ancestor
+                    };
+                    self.focus_records
+                        .push(FocusRecord::ActiveDescendant(id, ancestor));
+                    self.apply_active_descendant(id, ancestor);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn paint_index(&self) -> usize {
+        self.paint_records.len()
+    }
+
+    pub(crate) fn record_painted_bounds(&mut self, id: NodeId, bounds: Bounds<Pixels>) {
+        self.node_bounds.insert(id, bounds);
+        self.paint_records.push(PaintRecord::Bounds(id, bounds));
+    }
+
+    pub(crate) fn record_action(
+        &mut self,
+        id: NodeId,
+        action: Action,
+        listener: A11yActionListener,
+    ) {
+        let listeners = self.action_listeners.entry(id).or_default();
+        self.paint_records
+            .push(PaintRecord::Action(id, listeners.len()));
+        listeners.push(Some((action, listener)));
+    }
+
+    pub(crate) fn reuse_paint(&mut self, range: Range<usize>, delta: Point<Pixels>) {
+        if !self.is_active() {
+            return;
+        }
+        for index in range {
+            match self.previous_paint[index] {
+                PaintRecord::Bounds(id, bounds) => self.record_painted_bounds(id, bounds + delta),
+                PaintRecord::Action(id, index) => {
+                    if let Some((action, listener)) = self
+                        .previous_actions
+                        .get_mut(&id)
+                        .and_then(|listeners| listeners.get_mut(index))
+                        .and_then(Option::take)
+                    {
+                        self.record_action(id, action, listener);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear_inactive(&mut self) {
+        self.sent_to_adapter = false;
+        self.focus_ids.clear();
+        self.node_bounds.clear();
+        self.action_listeners.clear();
+        self.paint_records.clear();
+        self.previous_paint.clear();
+        self.previous_actions.clear();
     }
 
     /// Snapshot the prepaint accessibility builder state so [`Window::transact`] can roll it back.
@@ -341,6 +552,7 @@ impl A11y {
         }
         Some(A11yCheckpoint {
             all_nodes_len: self.nodes.all_nodes.len(),
+            focus_records_len: self.focus_records.len(),
             stack_len: self.nodes.ids_stack.len(),
             parent_children_len: self
                 .nodes
@@ -361,7 +573,7 @@ impl A11y {
         if self.nodes.ids_stack.len() > checkpoint.stack_len {
             for id in self.nodes.ids_stack.drain(checkpoint.stack_len..) {
                 self.nodes.seen_ids.remove(&id);
-                self.focus_ids.remove(&id);
+                self.nodes.parents.remove(&id);
                 #[cfg(any(
                     test,
                     debug_assertions,
@@ -375,7 +587,7 @@ impl A11y {
         if self.nodes.all_nodes.len() > checkpoint.all_nodes_len {
             for (id, _) in self.nodes.all_nodes.drain(checkpoint.all_nodes_len..) {
                 self.nodes.seen_ids.remove(&id);
-                self.focus_ids.remove(&id);
+                self.nodes.parents.remove(&id);
                 #[cfg(any(
                     test,
                     debug_assertions,
@@ -391,16 +603,72 @@ impl A11y {
             let kept = parent.children()[..checkpoint.parent_children_len].to_vec();
             parent.set_children(kept);
         }
+        if self.focus_records.len() > checkpoint.focus_records_len {
+            self.focus_records.truncate(checkpoint.focus_records_len);
+            self.focus_ids.clear();
+            self.focus_ids.extend(
+                self.focus_records
+                    .iter()
+                    .filter_map(|record| match *record {
+                        FocusRecord::Focusable(id, focus) => Some((id, focus)),
+                        _ => None,
+                    }),
+            );
+        }
         self.nodes.focus = checkpoint.focus;
         self.nodes.active_descendant = checkpoint.active_descendant;
         self.last_focus_without_node = checkpoint.last_focus_without_node;
     }
 
-    /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
-    pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
+    /// Finalize the full inspection tree and send only changes to the adapter.
+    pub(crate) fn end_frame(
+        &mut self,
+        frame: debug::FrameDebugInfo,
+        send_to_adapter: bool,
+    ) -> Option<TreeUpdate> {
         let update = self.nodes.finalize();
-        self.debug.capture(
-            &update,
+        let previous = self.debug.last_tree_update();
+        let delta = if send_to_adapter {
+            let reset = self.adapter_reset.swap(false, Ordering::SeqCst);
+            if let Some(previous) = previous.filter(|_| self.sent_to_adapter && !reset) {
+                let nodes = update
+                    .nodes
+                    .iter()
+                    .filter(|(id, node)| {
+                        self.previous_indices
+                            .get(id)
+                            .is_none_or(|&index| previous.nodes[index].1 != *node)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let tree = (update.tree != previous.tree)
+                    .then(|| update.tree.clone())
+                    .flatten();
+                (!nodes.is_empty() || tree.is_some() || update.focus != previous.focus).then_some(
+                    TreeUpdate {
+                        nodes,
+                        tree,
+                        tree_id: update.tree_id,
+                        focus: update.focus,
+                    },
+                )
+            } else {
+                Some(update.clone())
+            }
+        } else {
+            None
+        };
+        self.sent_to_adapter = send_to_adapter;
+        self.previous_indices.clear();
+        self.previous_indices.extend(
+            update
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(index, (id, _))| (*id, index)),
+        );
+        self.nodes.all_nodes = self.debug.capture(
+            update,
             self.nodes.focus,
             self.nodes.active_descendant,
             self.window_title.as_ref(),
@@ -408,7 +676,9 @@ impl A11y {
         );
         #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         self.debug.capture_node_info(&self.nodes.node_info);
-        update
+        self.previous_paint.clear();
+        self.previous_actions.clear();
+        delta
     }
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
@@ -423,6 +693,7 @@ impl A11y {
 
 pub(crate) struct A11yCheckpoint {
     all_nodes_len: usize,
+    focus_records_len: usize,
     stack_len: usize,
     parent_children_len: usize,
     focus: Option<NodeId>,
@@ -506,6 +777,7 @@ pub(crate) struct A11yNodeBuilder {
     /// `FxHashMap<NodeId, Node>` to remove the need for `seen_ids`
     all_nodes: Vec<(NodeId, accesskit::Node)>,
     seen_ids: FxHashSet<NodeId>,
+    parents: FxHashMap<NodeId, NodeId>,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
     focus: Option<NodeId>,
@@ -525,6 +797,7 @@ impl A11yNodeBuilder {
             nodes_stack: SmallVec::new(),
             all_nodes: Vec::new(),
             seen_ids: FxHashSet::default(),
+            parents: FxHashMap::default(),
             focus: None,
             active_descendant: None,
             #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
@@ -550,6 +823,7 @@ impl A11yNodeBuilder {
             return false;
         }
 
+        self.parents.insert(id, *self.ids_stack.last().unwrap());
         true
     }
 
@@ -620,6 +894,7 @@ impl A11yNodeBuilder {
         self.ids_stack.clear();
         self.nodes_stack.clear();
         self.seen_ids.clear();
+        self.parents.clear();
         #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
@@ -644,6 +919,7 @@ impl A11yNodeBuilder {
         self.focus == Some(id)
     }
 
+    #[cfg(test)]
     pub(crate) fn focus_is_ancestor_of_current(&self) -> bool {
         let Some(focus) = self.focus else {
             return false;
@@ -728,16 +1004,16 @@ impl A11yNodeBuilder {
             focus,
         };
 
-        Self::repair_tree_update(update)
+        Self::repair_tree_update(update, &self.seen_ids)
     }
 
     /// Accesskit panics on invalid [`TreeUpdate`]s. This function defensively
     /// checks invariants that accesskit panics on, and tries to fix them.
-    fn repair_tree_update(mut update: TreeUpdate) -> TreeUpdate {
-        let node_ids: FxHashSet<NodeId> = update.nodes.iter().map(|(id, _)| *id).collect();
+    fn repair_tree_update(mut update: TreeUpdate, node_ids: &FxHashSet<NodeId>) -> TreeUpdate {
+        let has_node = |id: &NodeId| *id == ROOT_NODE_ID || node_ids.contains(id);
 
         // Focus must point to a node in the tree.
-        if !node_ids.contains(&update.focus) {
+        if !has_node(&update.focus) {
             log::error!(
                 "a11y: Focused node {:?} is not in the tree ({} nodes). \
                  Falling back to root. This is a bug in the a11y tree builder.",
@@ -749,15 +1025,12 @@ impl A11yNodeBuilder {
 
         // Every child reference must point to a node in the update.
         for (id, node) in &mut update.nodes {
-            let has_invalid_child = node
-                .children()
-                .iter()
-                .any(|child_id| !node_ids.contains(child_id));
+            let has_invalid_child = node.children().iter().any(|child_id| !has_node(child_id));
             if has_invalid_child {
                 let children = node.children();
                 let invalid_count = children
                     .iter()
-                    .filter(|child_id| !node_ids.contains(child_id))
+                    .filter(|child_id| !has_node(child_id))
                     .count();
                 log::error!(
                     "a11y: Node {:?} references {} children not present in the tree. \
@@ -768,7 +1041,7 @@ impl A11yNodeBuilder {
                 let valid: Vec<NodeId> = children
                     .iter()
                     .copied()
-                    .filter(|child_id| node_ids.contains(child_id))
+                    .filter(|child_id| has_node(child_id))
                     .collect();
                 node.set_children(valid);
             }
@@ -787,6 +1060,54 @@ mod tests {
     use accesskit::{NodeId, Role};
     use std::sync::{Arc, atomic::AtomicBool};
 
+    #[test]
+    fn adapter_receives_only_changed_nodes_and_focus() {
+        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), Arc::default(), false, None);
+        let first = NodeId(1);
+        let second = NodeId(2);
+        let mut draw = |label: &str, focused: NodeId, include_second: bool, reset: bool| {
+            if reset {
+                a11y.adapter_reset
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            a11y.begin_frame(accesskit::Rect::new(0., 0., 100., 100.));
+            let mut child = accesskit::Node::new(Role::Button);
+            child.set_label(label);
+            assert!(a11y.nodes.push_leaf(first, child));
+            a11y.set_focusable(first, FocusId::default());
+            if include_second {
+                assert!(a11y.nodes.push_leaf(second, test_node()));
+                a11y.set_focusable(second, FocusId::default());
+            }
+            a11y.set_focus(focused);
+            a11y.end_frame(Default::default(), true)
+        };
+
+        let initial = draw("initial", first, true, false).unwrap();
+        assert_eq!(initial.nodes.len(), 3);
+        assert!(initial.tree.is_some());
+        assert!(draw("initial", first, true, false).is_none());
+
+        let changed = draw("changed", second, true, false).unwrap();
+        assert_eq!(changed.focus, second);
+        assert!(changed.tree.is_none());
+        assert_eq!(changed.nodes.len(), 1);
+        assert_eq!(changed.nodes[0].0, first);
+
+        let focus_only = draw("changed", first, true, false).unwrap();
+        assert!(focus_only.nodes.is_empty());
+        assert_eq!(focus_only.focus, first);
+
+        let removed = draw("changed", first, false, false).unwrap();
+        assert_eq!(removed.nodes.len(), 1);
+        assert_eq!(removed.nodes[0].0, ROOT_NODE_ID);
+        assert_eq!(removed.nodes[0].1.children(), &[first]);
+
+        let activated = draw("changed", first, false, true).unwrap();
+        assert_eq!(activated.nodes.len(), 2);
+        assert!(activated.tree.is_some());
+    }
+
     fn test_node() -> accesskit::Node {
         accesskit::Node::new(Role::GenericContainer)
     }
@@ -798,7 +1119,7 @@ mod tests {
     }
 
     fn new_a11y() -> A11y {
-        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
+        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), Arc::default(), false, None);
         a11y.begin_frame(accesskit::Rect::ZERO);
         a11y
     }
@@ -807,7 +1128,12 @@ mod tests {
     fn accessibility_enabled_is_independent_of_activation() {
         for force_disabled in [false, true] {
             for active in [false, true] {
-                let mut a11y = A11y::new(Arc::new(AtomicBool::new(active)), force_disabled, None);
+                let mut a11y = A11y::new(
+                    Arc::new(AtomicBool::new(active)),
+                    Arc::default(),
+                    force_disabled,
+                    None,
+                );
                 a11y.sync_active_flag();
 
                 assert_eq!(a11y.is_enabled(), !force_disabled);
@@ -1044,7 +1370,7 @@ mod tests {
         a11y.nodes.pop(); // c
         a11y.nodes.pop(); // b
 
-        let update = a11y.end_frame(Default::default());
+        let update = a11y.end_frame(Default::default(), true).unwrap();
         assert_eq!(update.focus, a);
     }
 
@@ -1088,7 +1414,7 @@ mod tests {
 
         a11y.nodes.pop(); // container
 
-        let update = a11y.end_frame(Default::default());
+        let update = a11y.end_frame(Default::default(), true).unwrap();
         assert_eq!(update.focus, retried);
         let (_, container_node) = update
             .nodes

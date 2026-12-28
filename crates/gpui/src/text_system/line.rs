@@ -888,6 +888,8 @@ fn paint_line(
                         window.exit_text_unit(unit);
                         return painted;
                     }
+                } else {
+                    window.record_clipped_paint_bounds(max_glyph_bounds);
                 }
             }
         }

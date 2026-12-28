@@ -9,6 +9,7 @@ use crate::{
     HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
     TimedTransformation,
     bounds_tree::BoundsTree,
+    point,
     rest::{BufferMarks, TrimBuffer, TrimLevel},
 };
 use smallvec::SmallVec;
@@ -57,6 +58,9 @@ const SCENE_BUFFERS: usize = 19;
 #[expect(missing_docs)]
 pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
+    // While a cache is being painted, include primitives lost to clipping.
+    // A later move cannot replay paint that was discarded at the old position.
+    replay_bounds: Option<Bounds<ScaledPixels>>,
     primitive_bounds: BoundsTree,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
@@ -96,6 +100,7 @@ struct LogicalQuads {
 impl Scene {
     pub fn clear(&mut self) {
         self.paint_operations.clear();
+        self.replay_bounds = None;
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.layers.clear();
@@ -291,8 +296,42 @@ impl Scene {
         self.try_insert_primitive(primitive.into());
     }
 
+    pub(crate) fn begin_replay_bounds(&mut self) -> Option<Bounds<ScaledPixels>> {
+        self.replay_bounds.replace(Bounds::default())
+    }
+
+    pub(crate) fn end_replay_bounds(
+        &mut self,
+        outer: Option<Bounds<ScaledPixels>>,
+    ) -> Bounds<ScaledPixels> {
+        let collected = std::mem::replace(&mut self.replay_bounds, outer).unwrap();
+        self.record_replay_bounds(collected);
+        collected
+    }
+
+    pub(crate) fn record_replay_bounds(&mut self, bounds: Bounds<ScaledPixels>) {
+        if let Some(coverage) = &mut self.replay_bounds
+            && !bounds.is_empty()
+        {
+            *coverage = if coverage.is_empty() {
+                bounds
+            } else {
+                coverage.join(&bounds)
+            };
+        }
+    }
+
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+        if self.replay_bounds.is_some() {
+            let bounds = match &primitive {
+                Primitive::Path(path) => path.paint.bounds.join(&path.bounds),
+                _ => primitive
+                    .transformation()
+                    .transform_bounds(*primitive.bounds()),
+            };
+            self.record_replay_bounds(bounds);
+        }
         let clipped_bounds = primitive.clipped_bounds();
         #[cfg(any(test, feature = "test-support", feature = "devtools"))]
         {
@@ -386,24 +425,89 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
-        // A replayed operation keeps its place relative to the range start.
+        self.replay_range(range, prev_scene, None);
+    }
+
+    /// Replays paint at a whole-device-pixel offset under the current parent clip.
+    ///
+    /// The caller must ensure that moving cannot reveal paint that was discarded
+    /// by the previous parent clip.
+    pub fn replay_range_shifted(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        delta: Point<ScaledPixels>,
+        parent_mask: ContentMask<ScaledPixels>,
+    ) {
+        self.replay_range(range, prev_scene, Some((delta, parent_mask)));
+    }
+
+    fn replay_range(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        shift: Option<(Point<ScaledPixels>, ContentMask<ScaledPixels>)>,
+    ) {
         #[cfg(any(test, feature = "test-support"))]
-        self.replay_logical_quads(&range, prev_scene);
-        for operation in &prev_scene.paint_operations[range] {
+        let start = self.paint_operations.len();
+        #[cfg(any(test, feature = "test-support"))]
+        let mut operation_offsets = shift.map(|_| Vec::with_capacity(range.len() + 1));
+        for operation in &prev_scene.paint_operations[range.start..range.end] {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(offsets) = &mut operation_offsets {
+                offsets.push(self.paint_operations.len());
+            }
             match operation {
                 PaintOperation::Primitive(primitive) => {
+                    let mut primitive = primitive.clone();
+                    if let Some((delta, mask)) = shift.as_ref() {
+                        primitive.shift(*delta, mask);
+                    }
                     // Animation ids index the scene they were inserted into.
-                    if let Primitive::MonochromeSprite(sprite) = primitive
+                    if let Primitive::MonochromeSprite(sprite) = &primitive
                         && let Some(animation) =
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
-                        self.insert_animated_sprite(*sprite, *animation);
+                        let mut animation = *animation;
+                        if let Some((delta, _)) = shift.as_ref() {
+                            animation.center += point(
+                                Pixels(delta.x.0 / animation.scale_factor),
+                                Pixels(delta.y.0 / animation.scale_factor),
+                            );
+                        }
+                        self.insert_animated_sprite(*sprite, animation);
                     } else {
-                        self.insert_primitive(primitive.clone());
+                        self.insert_primitive(primitive);
                     }
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            if let Some(offsets) = &mut operation_offsets {
+                offsets.push(self.paint_operations.len());
+            }
+            for (quad, operations) in &prev_scene.logical_quads.quads {
+                if range.start <= operations.start && operations.end <= range.end {
+                    let at = |index| {
+                        operation_offsets
+                            .as_ref()
+                            .map_or(start + index - range.start, |offsets| {
+                                offsets[index - range.start]
+                            })
+                    };
+                    let mut quad = *quad;
+                    if let Some((delta, parent_mask)) = &shift {
+                        quad.bounds = quad.bounds + *delta;
+                        quad.content_mask = shifted_mask(quad.content_mask, *delta, parent_mask);
+                    }
+                    let operations = at(operations.start)..at(operations.end);
+                    if !operations.is_empty() {
+                        self.logical_quads.quads.push((quad, operations));
+                    }
+                }
             }
         }
     }
@@ -414,18 +518,6 @@ impl Scene {
         let end = self.paint_operations.len();
         if end > start {
             self.logical_quads.quads.push((quad, start..end));
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    fn replay_logical_quads(&mut self, range: &Range<usize>, prev_scene: &Scene) {
-        let offset = self.paint_operations.len();
-        for (quad, operations) in &prev_scene.logical_quads.quads {
-            if range.start <= operations.start && operations.end <= range.end {
-                let start = operations.start - range.start + offset;
-                let end = operations.end - range.start + offset;
-                self.logical_quads.quads.push((*quad, start..end));
-            }
         }
     }
 
@@ -722,6 +814,36 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    fn shift(&mut self, delta: Point<ScaledPixels>, parent_mask: &ContentMask<ScaledPixels>) {
+        let (bounds, mask) = match self {
+            Self::Shadow(shadow) => {
+                shadow.shape_bounds = shadow.shape_bounds + delta;
+                (&mut shadow.bounds, &mut shadow.content_mask)
+            }
+            Self::Quad(quad) => (&mut quad.bounds, &mut quad.content_mask),
+            Self::Path(path) => {
+                path.paint.bounds = path.paint.bounds + delta;
+                path.tile_offset += point(delta.x.0, delta.y.0);
+                (&mut path.bounds, &mut path.paint.content_mask)
+            }
+            Self::Underline(underline) => (&mut underline.bounds, &mut underline.content_mask),
+            Self::MonochromeSprite(sprite) => {
+                sprite.transformation = sprite.transformation.moved(delta);
+                (&mut sprite.bounds, &mut sprite.content_mask)
+            }
+            Self::SubpixelSprite(sprite) => {
+                sprite.transformation = sprite.transformation.moved(delta);
+                (&mut sprite.bounds, &mut sprite.content_mask)
+            }
+            Self::PolychromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Self::Surface(surface) => (&mut surface.bounds, &mut surface.content_mask),
+            Self::NativeView(view) => (&mut view.bounds, &mut view.content_mask),
+            Self::BackdropBlur(blur) => (&mut blur.bounds, &mut blur.content_mask),
+        };
+        *bounds = *bounds + delta;
+        *mask = shifted_mask(*mask, delta, parent_mask);
+    }
+
     pub(crate) fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
@@ -792,6 +914,20 @@ impl Primitive {
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
             Primitive::BackdropBlur(blur) => &blur.content_mask,
+        }
+    }
+}
+
+fn shifted_mask(
+    mask: ContentMask<ScaledPixels>,
+    delta: Point<ScaledPixels>,
+    parent: &ContentMask<ScaledPixels>,
+) -> ContentMask<ScaledPixels> {
+    if mask == *parent {
+        *parent
+    } else {
+        ContentMask {
+            bounds: (mask.bounds + delta).intersect(&parent.bounds),
         }
     }
 }
@@ -1238,6 +1374,19 @@ impl TransformationMatrix {
         })
     }
 
+    /// Conjugates the transform by a position shift, preserving the pivot.
+    pub(crate) fn moved(self, delta: Point<ScaledPixels>) -> Self {
+        let [[a, b], [c, d]] = self.rotation_scale;
+        let [x, y] = self.translation;
+        Self {
+            translation: [
+                x + (1. - a) * delta.x.0 - b * delta.y.0,
+                y + (1. - d) * delta.y.0 - c * delta.x.0,
+            ],
+            ..self
+        }
+    }
+
     /// Perform matrix multiplication with another transformation
     /// to produce a new transformation that is the result of
     /// applying both transformations: first, `other`, then `self`.
@@ -1515,6 +1664,7 @@ pub struct PaintedPath {
     order: DrawOrder,
     bounds: Bounds<ScaledPixels>,
     tiles: Rc<PathTiles>,
+    tile_offset: Point<f32>,
     paint: PathPaint,
 }
 
@@ -1541,12 +1691,31 @@ impl PaintedPath {
             order: 0,
             bounds: tiles.painted_bounds(),
             tiles: Rc::new(tiles),
+            tile_offset: Point::default(),
             paint,
         }
     }
 
     pub fn tile_count(&self) -> usize {
-        self.tiles.tiles().len()
+        if self.tile_offset == Point::default() {
+            self.tiles.tiles().len()
+        } else {
+            self.tiles
+                .tiles()
+                .iter()
+                .filter(|tile| self.tile_visible(tile))
+                .count()
+        }
+    }
+
+    fn tile_visible(&self, tile: &PathTile) -> bool {
+        let mask = self.paint.content_mask.bounds;
+        let top_left = tile.top_left + self.tile_offset;
+        let bottom_right = tile.bottom_right + self.tile_offset;
+        top_left.x < mask.right().0
+            && top_left.y < mask.bottom().0
+            && bottom_right.x > mask.left().0
+            && bottom_right.y > mask.top().0
     }
 
     pub fn append_to(
@@ -1558,12 +1727,33 @@ impl PaintedPath {
         let paint_index = paints.len() as u32;
         let curve_start = curves.len() as u32;
         paints.push(self.paint);
-        curves.extend_from_slice(self.tiles.curves());
-        tiles.extend(self.tiles.tiles().iter().map(|tile| PathTile {
-            paint: paint_index,
-            curve_start: curve_start + tile.curve_start,
-            ..*tile
-        }));
+        let offset = self.tile_offset;
+        if offset == Point::default() {
+            curves.extend_from_slice(self.tiles.curves());
+        } else {
+            // The endpoints are positions. The quadratic coefficients are offsets.
+            curves.extend(self.tiles.curves().iter().map(|curve| PathCurve {
+                p0: curve.p0 + offset,
+                p1: curve.p1 + offset,
+                ..*curve
+            }));
+        }
+        tiles.extend(
+            self.tiles
+                .tiles()
+                .iter()
+                .filter(|tile| offset == Point::default() || self.tile_visible(tile))
+                .map(|tile| PathTile {
+                    paint: paint_index,
+                    curve_start: curve_start + tile.curve_start,
+                    top_left: tile.top_left + offset,
+                    bottom_right: tile.bottom_right + offset,
+                    reference: tile.reference + offset,
+                    curves_top_left: tile.curves_top_left + offset,
+                    curves_bottom_right: tile.curves_bottom_right + offset,
+                    ..*tile
+                }),
+        );
     }
 }
 

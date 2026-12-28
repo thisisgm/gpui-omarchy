@@ -52,7 +52,7 @@ pub struct NodeDebugInfo {
 #[cfg(any(test, feature = "test-support", feature = "devtools"))]
 #[derive(Clone, Copy)]
 pub struct A11yUpdate<'a> {
-    /// The update as platform adapters receive it. It holds every node.
+    /// The complete tree, including nodes unchanged since the previous frame.
     pub tree: &'a TreeUpdate,
     node_info: &'a FxHashMap<NodeId, NodeDebugInfo>,
 }
@@ -90,13 +90,14 @@ pub(crate) struct A11yDebug {
 impl A11yDebug {
     pub(crate) fn capture(
         &mut self,
-        update: &TreeUpdate,
+        update: TreeUpdate,
         gpui_focus: Option<NodeId>,
         active_descendant: Option<NodeId>,
         window_title: Option<&SharedString>,
         frame: FrameDebugInfo,
-    ) {
-        self.last_tree_update = Some(update.clone());
+    ) -> Vec<(NodeId, accesskit::Node)> {
+        let node_count = update.nodes.len();
+        let previous = self.last_tree_update.replace(update);
         self.last_gpui_focus = gpui_focus;
         self.last_active_descendant = active_descendant;
         self.frame_number += 1;
@@ -104,11 +105,15 @@ impl A11yDebug {
             rendered_at: utc_timestamp(SystemTime::now()),
             frame_number: self.frame_number,
             window_title: window_title.cloned(),
-            node_count: update.nodes.len(),
+            node_count,
             tab_stop_count: frame.tab_stop_count,
             viewport_size: frame.viewport_size,
             scale_factor: frame.scale_factor,
         });
+        previous.map_or_else(Vec::new, |mut update| {
+            update.nodes.clear();
+            update.nodes
+        })
     }
 
     #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
@@ -116,9 +121,13 @@ impl A11yDebug {
         self.last_node_info = node_info.clone();
     }
 
-    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
         self.last_tree_update.as_ref()
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
+    pub(crate) fn node_info(&self, id: NodeId) -> Option<&NodeDebugInfo> {
+        self.last_node_info.get(&id)
     }
 
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]

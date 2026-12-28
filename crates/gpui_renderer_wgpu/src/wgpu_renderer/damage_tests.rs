@@ -419,6 +419,44 @@ impl Screen {
 }
 
 #[test]
+fn shifted_cache_damage_covers_both_positions_and_respects_the_clip() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let size = device_size(SIZE.0, SIZE.1);
+    let mut first = Scene::default();
+    let mut quad = solid_quad(20., 20., 30., 20., hsla(0.25, 1., 0.5, 1.));
+    let clip = ContentMask {
+        bounds: Bounds::from_corners(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            point(ScaledPixels(90.), ScaledPixels(100.)),
+        ),
+    };
+    quad.content_mask = clip;
+    first.insert_primitive(quad);
+    first.finish();
+    screen.draw(&first, size, true)?;
+
+    let mut moved = Scene::default();
+    moved.replay_range_shifted(
+        0..first.len(),
+        &first,
+        point(ScaledPixels(60.), ScaledPixels(0.)),
+        clip,
+    );
+    moved.finish();
+    let result = screen.draw(&moved, size, false)?;
+    assert!(!result.everything);
+    assert_eq!(result.changed, (30 + 10) * 20);
+    let actual = screen
+        .damage
+        .rects()
+        .iter()
+        .map(|r| (r.x, r.y, r.w, r.h))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, [(19, 19, 32, 22), (79, 19, 12, 22)]);
+    Ok(())
+}
+
+#[test]
 fn every_changed_pixel_is_reported() -> anyhow::Result<()> {
     let mut screen = Screen::new()?;
     let image = image_tile(&screen.atlas, 1);

@@ -68,8 +68,8 @@ fn each_frame_counts_the_cached_views_it_reused(cx: &mut TestAppContext) {
     draw(cx, |_, cx| root.update(cx, |_, cx| cx.notify()));
     assert_eq!(
         stats(cx),
-        FrameCacheStats { hits: 0, misses: 2 },
-        "an accessibility tree needs every view"
+        FrameCacheStats { hits: 2, misses: 0 },
+        "inspection reuses the accessibility nodes of cached views"
     );
 }
 

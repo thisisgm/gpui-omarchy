@@ -309,7 +309,8 @@ impl Window {
         )
     }
 
-    pub(crate) fn reuse_mirror_input(&mut self, range: &Range<PaintIndex>) {
+    pub(crate) fn reuse_mirror_input(&mut self, range: &Range<PaintIndex>, offset: ReplayOffset) {
+        let delta = offset.physical.x - offset.logical.x;
         let old_root = range.start.mirror_scope;
         let new_root = self.mirror.scope;
         let old_start = range.start.mirror_scopes_index;
@@ -331,6 +332,7 @@ impl Window {
             .cloned()
             .map(|mut scope| {
                 scope.parent = remap(scope.parent);
+                scope.delta = scope.delta.map(|previous| previous + delta);
                 scope
             })
             .collect::<Vec<_>>();
@@ -352,7 +354,8 @@ impl Window {
             old_hits.len(),
             self.mirror.hitbox_end - self.mirror.hitbox_start
         );
-        for (offset, index) in old_hits.enumerate() {
+        let physical_mask = self.mirror.physical_mask();
+        for (hit_index, index) in old_hits.enumerate() {
             if let Some(hit) = self
                 .rendered_frame
                 .mirror_input
@@ -361,18 +364,28 @@ impl Window {
                 .and_then(Option::as_ref)
             {
                 self.next_frame.mirror_input.stamp(
-                    self.mirror.hitbox_start + offset,
+                    self.mirror.hitbox_start + hit_index,
                     remap(Some(hit.scope)).unwrap(),
-                    hit.physical,
+                    (hit.physical + offset.physical).intersect(&physical_mask),
                 );
             }
         }
         let old_quads = range.start.mirror_quads_index..range.end.mirror_quads_index;
         let new_quad_start = self.next_frame.mirror_input.quads.len();
+        let mask = self.replay_mask();
         self.next_frame.mirror_input.quads.extend(
             self.rendered_frame.mirror_input.quads[old_quads.clone()]
                 .iter()
-                .copied(),
+                .copied()
+                .map(|mut record| {
+                    if !offset.device.is_zero() {
+                        record.quad.bounds = record.quad.bounds + offset.device;
+                        record.quad.content_mask.bounds = (record.quad.content_mask.bounds
+                            + offset.device)
+                            .intersect(&mask.bounds);
+                    }
+                    record
+                }),
         );
         self.next_frame.mirror_units.extend(
             self.rendered_frame.mirror_units
@@ -380,6 +393,13 @@ impl Window {
                 .iter()
                 .map(|unit| MirrorUnit {
                     scope: remap(unit.scope),
+                    logical: if offset.logical.is_zero() {
+                        unit.logical
+                    } else {
+                        (unit.physical() + offset.physical).intersect(&physical_mask)
+                            - point(unit.delta + delta, px(0.))
+                    },
+                    delta: unit.delta + delta,
                     quad: unit
                         .quad
                         .map(|index| new_quad_start + index - old_quads.start),
