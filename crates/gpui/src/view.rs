@@ -12,8 +12,10 @@ use refineable::Refineable;
 use std::mem;
 use std::{
     any::{TypeId, type_name},
+    cell::{Cell, RefCell},
     fmt,
     ops::Range,
+    rc::Rc,
 };
 
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
@@ -316,8 +318,24 @@ impl<V: View> ViewElement<V> {
     }
 }
 
+pub(crate) struct SubtreeInvalidation {
+    dirty: Cell<bool>,
+    parent: RefCell<Option<Rc<Self>>>,
+}
+
+impl SubtreeInvalidation {
+    pub(crate) fn invalidate(&self) {
+        if !self.dirty.replace(true)
+            && let Some(parent) = self.parent.borrow().as_deref()
+        {
+            parent.invalidate();
+        }
+    }
+}
+
 struct CachedSubtree<S> {
     stamp: S,
+    invalidation: Rc<SubtreeInvalidation>,
     // Both ranges belong to the frame that completed paint.
     frame_id: u64,
     prepaint_range: Range<PrepaintStateIndex>,
@@ -641,6 +659,9 @@ fn prepaint_cached<S: PartialEq + 'static>(
             && state.stamp == stamp
             && !invalidated
             && !window.refreshing
+            && !state.invalidation.dirty.get()
+            && state.accessed_entities.is_disjoint(&window.dirty_views)
+            && !window.deferred_draws_are_dirty(&state.prepaint_range)
             && let Some(offset) = cache_key.offset_from(&state.cache_key)
             && window.can_shift_replay(
                 &state.prepaint_range,
@@ -654,6 +675,11 @@ fn prepaint_cached<S: PartialEq + 'static>(
                 window.next_frame.cache_stats.hits += 1;
             }
             let start = window.prepaint_index();
+            // A deferred draw can reuse this cache even after its enclosing cache rebuilt.
+            state
+                .invalidation
+                .parent
+                .replace(window.subtree_invalidation.clone());
             window.reuse_prepaint(state.prepaint_range.clone(), offset);
             cx.entities
                 .extend_accessed(state.accessed_entities.iter().copied());
@@ -672,17 +698,24 @@ fn prepaint_cached<S: PartialEq + 'static>(
         }
         let refreshing = mem::replace(&mut window.refreshing, true);
         let start = window.prepaint_index();
+        let invalidation = Rc::new(SubtreeInvalidation {
+            dirty: Cell::new(false),
+            parent: RefCell::new(window.subtree_invalidation.clone()),
+        });
         let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
-            let mut element = render(window, cx);
-            element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
-            element.prepaint_at(bounds.origin, window, cx);
-            element
+            window.with_subtree_invalidation(Some(invalidation.clone()), |window| {
+                let mut element = render(window, cx);
+                element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
+                element.prepaint_at(bounds.origin, window, cx);
+                element
+            })
         });
         window.refreshing = refreshing;
         (
             Some(element),
             CachedSubtree {
                 stamp,
+                invalidation,
                 frame_id: 0,
                 accessed_entities,
                 prepaint_range: start..window.prepaint_index(),
@@ -745,8 +778,11 @@ fn paint_cached<S: 'static>(
             let refreshing = mem::replace(&mut window.refreshing, true);
             let outer = window.next_frame.scene.begin_replay_bounds();
             window.record_clipped_paint_bounds(state.cache_key.bounds);
-            let ((), accessed_entities) =
-                cx.detect_accessed_entities(|cx| element.paint(window, cx));
+            let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                window.with_subtree_invalidation(Some(state.invalidation.clone()), |window| {
+                    element.paint(window, cx);
+                });
+            });
             state.coverage = window.next_frame.scene.end_replay_bounds(outer);
             state.accessed_entities.extend(accessed_entities);
             window.refreshing = refreshing;
@@ -768,7 +804,10 @@ fn paint_cached<S: 'static>(
     });
 }
 
-/// Memoizes a subtree under a stable element ID until its stamp changes.
+/// Caches a subtree under a stable element ID and stamp.
+///
+/// Updates to entities read while drawing the subtree and built-in interactions
+/// such as hover and wheel scrolling also invalidate the cache.
 ///
 /// The closure runs only when the subtree must be built. Give the memo a layout
 /// size with [`Styled`] or let its parent stretch it. Like [`Entity::cached`],
@@ -904,7 +943,10 @@ mod tests {
         point, px, size, white,
     };
     use accesskit::{Action, ActionRequest, NodeId, Role, TreeId};
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     struct CacheLeaf {
         calls: Rc<Cell<(usize, usize)>>,
@@ -1424,23 +1466,41 @@ mod tests {
         .unwrap();
     }
 
+    #[derive(Clone)]
+    enum RedrawOnClick {
+        KeepMounted,
+        Unmount(Rc<Cell<bool>>),
+    }
+
     struct CachedButton {
         focus: FocusHandle,
         clicks: Rc<Cell<usize>>,
         renders: Rc<Cell<usize>>,
+        redraw: Option<RedrawOnClick>,
     }
 
     impl Render for CachedButton {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             self.renders.set(self.renders.get() + 1);
             let clicks = self.clicks.clone();
+            let redraw = self.redraw.clone();
             div()
                 .size_full()
                 .id("cached-a11y-button")
                 .role(Role::Button)
                 .aria_label("Cached Action")
                 .track_focus(&self.focus)
-                .on_a11y_action(Action::Click, move |_, _, _| clicks.set(clicks.get() + 1))
+                .on_a11y_action(Action::Click, move |_, window, cx| {
+                    clicks.set(clicks.get() + 1);
+                    if clicks.get() == 1
+                        && let Some(redraw) = &redraw
+                    {
+                        if let RedrawOnClick::Unmount(show) = redraw {
+                            show.set(false);
+                        }
+                        window.draw(cx).clear(cx);
+                    }
+                })
         }
     }
 
@@ -1511,6 +1571,7 @@ mod tests {
                     focus: focus.clone(),
                     clicks: clicks.clone(),
                     renders: renders.clone(),
+                    redraw: None,
                 });
                 ParentView {
                     group: cx.new(|_| A11yGroup(button)),
@@ -1728,5 +1789,399 @@ mod tests {
             assert_eq!(builds.get(), initial_builds + 3);
         })
         .unwrap();
+    }
+
+    struct InputMemoRoot {
+        sibling_builds: Rc<Cell<usize>>,
+    }
+
+    impl Render for InputMemoRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let sibling_builds = self.sibling_builds.clone();
+            div()
+                .size_full()
+                .flex()
+                .flex_row()
+                .child(
+                    memo("hover", (), |_, _| {
+                        div()
+                            .id("hover-target")
+                            .size_full()
+                            .bg(crate::black())
+                            .hover(|style| style.bg(white()))
+                    })
+                    .flex_none()
+                    .size(px(40.)),
+                )
+                .child(
+                    memo("scroll", (), |_, _| {
+                        div()
+                            .id("scroll-target")
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .child(div().flex_none().size_full().bg(crate::black()))
+                            .child(div().flex_none().size_full().bg(white()))
+                    })
+                    .flex_none()
+                    .size(px(40.)),
+                )
+                .child(
+                    memo("sibling", (), move |_, _| {
+                        sibling_builds.set(sibling_builds.get() + 1);
+                        div()
+                    })
+                    .flex_none()
+                    .size(px(40.)),
+                )
+        }
+    }
+
+    fn has_white_quad(window: &Window, at: crate::Point<Pixels>) -> bool {
+        let at = at.scale(window.scale_factor());
+        window.rendered_frame.scene.quads.iter().any(|quad| {
+            quad.background == white().into()
+                && quad
+                    .bounds
+                    .intersect(&quad.content_mask.bounds)
+                    .contains(&at)
+        })
+    }
+
+    #[gpui::test]
+    fn round2_memo_hover_invalidates_only_its_subtree(cx: &mut TestAppContext) {
+        let sibling_builds = Rc::new(Cell::new(0));
+        let handle = cx.add_window(|_, _| InputMemoRoot {
+            sibling_builds: sibling_builds.clone(),
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            let at = point(px(20.), px(20.));
+            window.simulate_mouse_move(point(px(150.), px(100.)), cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert!(!has_white_quad(window, at));
+            let before = sibling_builds.get();
+            window.simulate_mouse_move(at, cx);
+            window.draw(cx).clear(cx);
+            let notified = has_white_quad(window, at);
+            assert_eq!(sibling_builds.get(), before, "unrelated memo must replay");
+            let hits = window.frame_cache_stats().hits;
+
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert!(has_white_quad(window, at), "fresh paint must show hover");
+            assert_eq!(
+                notified,
+                has_white_quad(window, at),
+                "memo froze hover paint"
+            );
+            assert_eq!(hits, 2);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn round2_memo_wheel_scroll_updates_paint(cx: &mut TestAppContext) {
+        let sibling_builds = Rc::new(Cell::new(0));
+        let handle = cx.add_window(|_, _| InputMemoRoot {
+            sibling_builds: sibling_builds.clone(),
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            let at = point(px(60.), px(20.));
+            window.simulate_mouse_move(at, cx);
+            window.draw(cx).clear(cx);
+            assert!(!has_white_quad(window, at));
+            let before = sibling_builds.get();
+            window.dispatch_event(
+                crate::PlatformInput::Scroll(crate::ScrollEvent {
+                    position: at,
+                    delta: crate::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            assert_eq!(sibling_builds.get(), before, "unrelated memo must replay");
+            assert!(has_white_quad(window, at), "memo froze the scrolled rows");
+        })
+        .unwrap();
+    }
+
+    struct EntityMemoRoot {
+        light: Entity<bool>,
+        sibling_builds: Rc<Cell<usize>>,
+    }
+
+    impl Render for EntityMemoRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let light = self.light.clone();
+            let sibling_builds = self.sibling_builds.clone();
+            div()
+                .size_full()
+                .child(
+                    memo("entity-reader", (), move |_, _| {
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, cx| {
+                                let color = if *light.read(cx) {
+                                    white()
+                                } else {
+                                    crate::black()
+                                };
+                                window.paint_quad(fill(bounds, color));
+                            },
+                        )
+                        .size_full()
+                    })
+                    .size(px(40.)),
+                )
+                .child(memo("entity-sibling", (), move |_, _| {
+                    sibling_builds.set(sibling_builds.get() + 1);
+                    div()
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn round2_memo_invalidates_for_entity_read_in_paint(cx: &mut TestAppContext) {
+        let light = cx.new(|_| false);
+        let sibling_builds = Rc::new(Cell::new(0));
+        let handle = cx.add_window(|_, _| EntityMemoRoot {
+            light: light.clone(),
+            sibling_builds: sibling_builds.clone(),
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            let at = point(px(20.), px(20.));
+            window.draw(cx).clear(cx);
+            assert!(!has_white_quad(window, at));
+            let before = sibling_builds.get();
+            light.update(cx, |light, cx| {
+                *light = true;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            assert_eq!(sibling_builds.get(), before, "unrelated memo must replay");
+            assert!(has_white_quad(window, at), "memo froze a dirty entity read");
+        })
+        .unwrap();
+    }
+
+    struct ScrollBoundsLeaf {
+        scroll: crate::ScrollHandle,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for ScrollBoundsLeaf {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div()
+                .id("tracked-scroll")
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .children((0..2).map(|_| div().flex_none().h(px(20.)).w_full()))
+        }
+    }
+
+    struct ScrollBoundsParent(Entity<ScrollBoundsLeaf>);
+
+    impl Render for ScrollBoundsParent {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+        }
+    }
+
+    struct MovingCache {
+        x: Rc<Cell<Pixels>>,
+        child: AnyView,
+    }
+
+    impl Render for MovingCache {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let style = div()
+                .absolute()
+                .left(self.x.get())
+                .top(px(20.))
+                .w(px(100.))
+                .h(px(60.))
+                .style()
+                .clone();
+            div()
+                .relative()
+                .size_full()
+                .child(self.child.clone().cached(style))
+        }
+    }
+
+    fn check_tracked_scroll_shift(cx: &mut TestAppContext, nested: bool) {
+        let scroll = crate::ScrollHandle::new();
+        let x = Rc::new(Cell::new(px(20.)));
+        let renders = Rc::new(Cell::new(0));
+        let handle = cx.add_window(|_, cx| {
+            let leaf = cx.new(|_| ScrollBoundsLeaf {
+                scroll: scroll.clone(),
+                renders: renders.clone(),
+            });
+            MovingCache {
+                x: x.clone(),
+                child: if nested {
+                    cx.new(|_| ScrollBoundsParent(leaf)).into()
+                } else {
+                    leaf.into()
+                },
+            }
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.set_scale_factor(1.);
+            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.draw(cx).clear(cx);
+            let before = (scroll.bounds(), scroll.bounds_for_item(0).unwrap());
+            let before_renders = renders.get();
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                renders.get(),
+                before_renders,
+                "unchanged origin must replay"
+            );
+
+            x.set(px(100.));
+            window.draw(cx).clear(cx);
+            let moved = (scroll.bounds(), scroll.bounds_for_item(0).unwrap());
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let fresh = (scroll.bounds(), scroll.bounds_for_item(0).unwrap());
+            let delta = point(px(80.), px(0.));
+            assert_eq!(fresh, (before.0 + delta, before.1 + delta));
+            assert_eq!(
+                moved, fresh,
+                "shifted cache left scroll bounds at the old origin"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn round2_shift_rebuilds_tracked_scroll(cx: &mut TestAppContext) {
+        check_tracked_scroll_shift(cx, false);
+    }
+
+    #[gpui::test]
+    fn round2_shift_rebuilds_nested_tracked_scroll(cx: &mut TestAppContext) {
+        check_tracked_scroll_shift(cx, true);
+    }
+
+    struct PublishedChildBounds(Rc<RefCell<Vec<Bounds<Pixels>>>>);
+
+    impl Render for PublishedChildBounds {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let recorded = self.0.clone();
+            div()
+                .size_full()
+                .child(div().w_full().h(px(20.)))
+                .on_children_prepainted(move |bounds, _, _| *recorded.borrow_mut() = bounds)
+        }
+    }
+
+    #[gpui::test]
+    fn round2_shift_rebuilds_published_child_bounds(cx: &mut TestAppContext) {
+        let x = Rc::new(Cell::new(px(20.)));
+        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let handle = cx.add_window(|_, cx| MovingCache {
+            x: x.clone(),
+            child: cx.new(|_| PublishedChildBounds(recorded.clone())).into(),
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.set_scale_factor(1.);
+            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.draw(cx).clear(cx);
+            let before = recorded.borrow()[0];
+            window.draw(cx).clear(cx);
+            assert_eq!(window.frame_cache_stats().hits, 1);
+
+            x.set(px(100.));
+            window.draw(cx).clear(cx);
+            let moved = recorded.borrow()[0];
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let fresh = recorded.borrow()[0];
+            assert_eq!(fresh, before + point(px(80.), px(0.)));
+            assert_eq!(
+                moved, fresh,
+                "shifted cache skipped publishing child bounds"
+            );
+        })
+        .unwrap();
+    }
+
+    fn check_a11y_redraw(cx: &mut TestAppContext, unmount: bool) {
+        let show = Rc::new(Cell::new(true));
+        let clicks = Rc::new(Cell::new(0));
+        let renders = Rc::new(Cell::new(0));
+        let handle = cx.add_window(|_, cx| {
+            let focus = cx.focus_handle();
+            let button = cx.new(|_| CachedButton {
+                focus: focus.clone(),
+                clicks: clicks.clone(),
+                renders: renders.clone(),
+                redraw: Some(if unmount {
+                    RedrawOnClick::Unmount(show.clone())
+                } else {
+                    RedrawOnClick::KeepMounted
+                }),
+            });
+            ParentView {
+                group: cx.new(|_| A11yGroup(button)),
+                focus,
+                show,
+                x: Rc::new(Cell::new(px(20.))),
+            }
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.a11y.set_active_for_test(true);
+            window.draw(cx).clear(cx);
+            let button = window
+                .last_a11y_update()
+                .unwrap()
+                .tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Button)
+                .unwrap()
+                .0;
+            let before = renders.get();
+            click_button(button, window, cx);
+            assert_eq!(clicks.get(), 1);
+            assert_eq!(
+                renders.get(),
+                before,
+                "synchronous draw must skip rendering the button"
+            );
+            assert_eq!(window.frame_cache_stats().hits, usize::from(!unmount));
+            let tree = window.last_a11y_update().unwrap().tree;
+            assert_eq!(tree.nodes.iter().any(|(id, _)| *id == button), !unmount);
+
+            click_button(button, window, cx);
+            assert_eq!(
+                clicks.get(),
+                if unmount { 1 } else { 2 },
+                "a synchronous draw must keep the handler only while the button is mounted",
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn round2_a11y_redraw_keeps_mounted_handler(cx: &mut TestAppContext) {
+        check_a11y_redraw(cx, false);
+    }
+
+    #[gpui::test]
+    fn round2_a11y_redraw_drops_unmounted_handler(cx: &mut TestAppContext) {
+        check_a11y_redraw(cx, true);
     }
 }

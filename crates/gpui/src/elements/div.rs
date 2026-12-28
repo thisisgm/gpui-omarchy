@@ -1657,7 +1657,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     ) -> Self {
         self.interactivity()
             .a11y_action_listeners
-            .push((action, Box::new(listener)));
+            .push((action, Rc::new(RefCell::new(listener))));
         self
     }
 
@@ -2120,6 +2120,9 @@ impl Element for Div {
             .map(|provider| provider.provide(window, cx));
 
         let has_prepaint_listener = self.prepaint_listener.is_some();
+        if has_prepaint_listener || self.interactivity.scroll_anchor.is_some() {
+            window.record_absolute_prepaint();
+        }
         let mut children_bounds = Vec::with_capacity(if has_prepaint_listener {
             request_layout.child_layout_ids.len()
         } else {
@@ -2473,6 +2476,10 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, Point<Pixels>, Option<Hitbox>, &mut Window, &mut App) -> R,
     ) -> R {
+        if self.tracked_scroll_handle.is_some() {
+            window.record_absolute_prepaint();
+        }
+
         #[cfg(any(feature = "inspector", debug_assertions))]
         window.with_inspector_state(
             _inspector_id,
@@ -2784,7 +2791,7 @@ impl Interactivity {
                                                     for (action, listener) in
                                                         self.a11y_action_listeners.drain(..)
                                                     {
-                                                        window.on_a11y_action(
+                                                        window.a11y.record_action(
                                                             node_id, action, listener,
                                                         );
                                                     }
@@ -2976,7 +2983,7 @@ impl Interactivity {
                 .and_then(|state| state.hover_state.clone())
         {
             let hitbox_id = hitbox.id;
-            let current_view = window.current_view();
+            let notify = window.view_state_notifier();
 
             window.on_replayable_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture {
@@ -2985,7 +2992,7 @@ impl Interactivity {
                 let hovered = hitbox_id.is_hovered(window);
                 if hovered != hover_state.borrow().element {
                     hover_state.borrow_mut().element = hovered;
-                    cx.notify(current_view);
+                    notify(cx);
                 }
             });
         }
@@ -2996,7 +3003,7 @@ impl Interactivity {
                     .as_ref()
                     .and_then(|element| element.hover_state.as_ref())
                     .cloned();
-                let current_view = window.current_view();
+                let notify = window.view_state_notifier();
 
                 window.on_replayable_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                     let group_hovered = group_hitbox_id.is_hovered(window);
@@ -3006,7 +3013,7 @@ impl Interactivity {
                     if phase == DispatchPhase::Capture && group_hovered != was_group_hovered {
                         if let Some(hover_state) = &hover_state {
                             hover_state.borrow_mut().group = group_hovered;
-                            cx.notify(current_view);
+                            notify(cx);
                         }
                     }
                 });
@@ -3450,11 +3457,11 @@ impl Interactivity {
 
         if let Some(group_hitbox) = group_hitbox {
             let was_hovered = group_hitbox.is_hovered(window);
-            let current_view = window.current_view();
+            let notify = window.view_state_notifier();
             window.on_replayable_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 let hovered = group_hitbox.is_hovered(window);
                 if phase == DispatchPhase::Capture && hovered != was_hovered {
-                    cx.notify(current_view);
+                    notify(cx);
                 }
             });
         }
@@ -3474,7 +3481,7 @@ impl Interactivity {
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
-            let current_view = window.current_view();
+            let notify = window.view_state_notifier();
             let scroll_max = self.scroll_max;
             window.on_replayable_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
@@ -3526,7 +3533,7 @@ impl Interactivity {
                             .clamp(-scroll_max.x, PrecisePixels::ZERO);
                     }
                     if *scroll_offset != old_scroll_offset {
-                        cx.notify(current_view);
+                        notify(cx);
                     }
                 }
             });

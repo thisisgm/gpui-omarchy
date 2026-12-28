@@ -6,6 +6,7 @@ use crate::Inspector;
 use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
+use crate::view::SubtreeInvalidation;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, BackdropBlur,
@@ -1154,6 +1155,7 @@ impl std::ops::Deref for ElementIdStack {
 
 pub(crate) struct DeferredDraw {
     current_view: EntityId,
+    subtree_invalidation: Option<Rc<SubtreeInvalidation>>,
     priority: usize,
     parent_node: DispatchNodeId,
     element_id_stack: ElementIdStack,
@@ -1208,6 +1210,7 @@ pub(crate) struct Frame {
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
+    absolute_prepaint_count: usize,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
@@ -1240,6 +1243,7 @@ pub(crate) struct PrepaintStateIndex {
     hitboxes_index: usize,
     tooltips_index: usize,
     deferred_draws_index: usize,
+    absolute_prepaint_count: usize,
     dispatch_tree_index: usize,
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
@@ -1333,6 +1337,7 @@ impl Frame {
             hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
+            absolute_prepaint_count: 0,
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
@@ -1375,6 +1380,7 @@ impl Frame {
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
+        self.absolute_prepaint_count = 0;
         self.tab_stops.clear();
         self.focus = None;
 
@@ -1847,6 +1853,7 @@ pub struct Window {
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    pub(crate) subtree_invalidation: Option<Rc<SubtreeInvalidation>>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -3150,6 +3157,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            subtree_invalidation: None,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -3347,15 +3355,17 @@ impl ContentMask<Pixels> {
 
 impl Window {
     fn mark_view_dirty(&mut self, view_id: EntityId) {
-        // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-        // should already be dirty.
-        for view_id in self
-            .rendered_frame
-            .dispatch_tree
-            .view_path_reversed(view_id)
-        {
-            if !self.dirty_views.insert(view_id) {
-                break;
+        // Entities read during a draw may have no dispatch node of their own.
+        if self.dirty_views.insert(view_id) {
+            for ancestor in self
+                .rendered_frame
+                .dispatch_tree
+                .view_path_reversed(view_id)
+                .skip(1)
+            {
+                if !self.dirty_views.insert(ancestor) {
+                    break;
+                }
             }
         }
     }
@@ -4774,6 +4784,7 @@ impl Window {
 
         let bounds = underline.bounds.intersect(&underline.content_mask.bounds);
         if bounds.is_empty() {
+            self.next_frame.scene.record_replay_bounds(underline.bounds);
             return;
         }
 
@@ -5761,13 +5772,21 @@ impl Window {
                 if let Some(mut element) = element {
                     let content_mask =
                         self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
+                    let invalidation = self.next_frame.deferred_draws[deferred_draw_ix]
+                        .subtree_invalidation
+                        .clone();
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                        self.with_rendered_view(current_view, |window| {
-                            window.with_rem_size(Some(rem_size), |window| {
-                                window.with_absolute_element_offset(absolute_offset, |window| {
-                                    window.with_content_mask(content_mask, |window| {
-                                        element.prepaint(window, cx);
-                                    });
+                        self.with_subtree_invalidation(invalidation, |window| {
+                            window.with_rendered_view(current_view, |window| {
+                                window.with_rem_size(Some(rem_size), |window| {
+                                    window.with_absolute_element_offset(
+                                        absolute_offset,
+                                        |window| {
+                                            window.with_content_mask(content_mask, |window| {
+                                                element.prepaint(window, cx);
+                                            });
+                                        },
+                                    );
                                 });
                             });
                         });
@@ -5836,13 +5855,18 @@ impl Window {
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                    self.with_rendered_view(deferred_draw.current_view, |window| {
-                        window.with_content_mask(content_mask, |window| {
-                            window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                                element.paint(window, cx);
+                    self.with_subtree_invalidation(
+                        deferred_draw.subtree_invalidation.clone(),
+                        |window| {
+                            window.with_rendered_view(deferred_draw.current_view, |window| {
+                                window.with_content_mask(content_mask, |window| {
+                                    window.with_rem_size(Some(deferred_draw.rem_size), |window| {
+                                        element.paint(window, cx);
+                                    });
+                                });
                             });
-                        })
-                    })
+                        },
+                    );
                 });
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
@@ -5862,11 +5886,28 @@ impl Window {
             hitboxes_index: self.next_frame.hitboxes.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
+            absolute_prepaint_count: self.next_frame.absolute_prepaint_count,
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
             a11y: self.a11y.prepaint_index(),
         }
+    }
+
+    pub(crate) fn record_absolute_prepaint(&mut self) {
+        self.invalidator.debug_assert_prepaint();
+        self.next_frame.absolute_prepaint_count += 1;
+    }
+
+    pub(crate) fn deferred_draws_are_dirty(&self, range: &Range<PrepaintStateIndex>) -> bool {
+        !self.dirty_views.is_empty()
+            && self.rendered_frame.deferred_draws
+                [range.start.deferred_draws_index..range.end.deferred_draws_index]
+                .iter()
+                .any(|draw| {
+                    !draw.accessed_entities.is_disjoint(&self.dirty_views)
+                        || self.deferred_draws_are_dirty(&draw.prepaint_range)
+                })
     }
 
     pub(crate) fn reuse_prepaint(
@@ -5875,6 +5916,9 @@ impl Window {
         offset: ReplayOffset,
     ) {
         let mask = self.content_mask();
+        // Same-origin replay must carry the marker into enclosing cache ranges.
+        self.next_frame.absolute_prepaint_count +=
+            range.end.absolute_prepaint_count - range.start.absolute_prepaint_count;
         self.a11y
             .reuse_prepaint(range.start.a11y..range.end.a11y, offset.device);
         self.next_frame.hitboxes.extend(
@@ -5930,6 +5974,7 @@ impl Window {
                 .iter()
                 .map(|deferred_draw| DeferredDraw {
                     current_view: deferred_draw.current_view,
+                    subtree_invalidation: deferred_draw.subtree_invalidation.clone(),
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
@@ -5980,8 +6025,9 @@ impl Window {
         if offset.logical.is_zero() {
             return true;
         }
-        // Deferred overlays and platform input handlers may capture absolute geometry.
-        if prepaint.start.deferred_draws_index != prepaint.end.deferred_draws_index
+        // These ranges contain consumers of absolute geometry that replay cannot update.
+        if prepaint.start.absolute_prepaint_count != prepaint.end.absolute_prepaint_count
+            || prepaint.start.deferred_draws_index != prepaint.end.deferred_draws_index
             || prepaint.start.tooltips_index != prepaint.end.tooltips_index
             || paint.start.input_handlers_index != paint.end.input_handlers_index
             || self.rendered_frame.mouse_listeners
@@ -6563,6 +6609,7 @@ impl Window {
         let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap();
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
+            subtree_invalidation: self.subtree_invalidation.clone(),
             parent_node,
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
@@ -7868,6 +7915,28 @@ impl Window {
         let result = f(self);
         self.rendered_entity_stack.pop();
         result
+    }
+
+    pub(crate) fn with_subtree_invalidation<R>(
+        &mut self,
+        scope: Option<Rc<SubtreeInvalidation>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = mem::replace(&mut self.subtree_invalidation, scope);
+        let result = f(self);
+        self.subtree_invalidation = previous;
+        result
+    }
+
+    pub(crate) fn view_state_notifier(&self) -> impl Fn(&mut App) + use<> {
+        let view = self.current_view();
+        let cache = self.subtree_invalidation.clone();
+        move |cx| {
+            if let Some(cache) = &cache {
+                cache.invalidate();
+            }
+            cx.notify(view);
+        }
     }
 
     /// Executes the provided function with the specified image cache.
@@ -9845,31 +9914,23 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
-        self.a11y.record_action(node_id, action, Box::new(listener));
+        self.a11y
+            .record_action(node_id, action, Rc::new(RefCell::new(listener)));
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
-        // Take listeners out temporarily so the closures can borrow Window
-        // mutably, then restore them afterward.
-        let frame_id = self.rendered_frame.frame_id;
-        if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
-            let extra_data = request.data.as_ref();
-            let mut matched = false;
-            for (action, listener) in listeners.iter_mut().flatten() {
-                if *action == request.action {
-                    listener(extra_data, self, cx);
-                    matched = true;
+        // Keep each slot in the frame so a synchronous draw can replay it.
+        let listeners = self
+            .a11y
+            .listeners_for_action(request.target_node, request.action);
+        if !listeners.is_empty() {
+            for listener in listeners {
+                if let Ok(mut listener) = listener.try_borrow_mut() {
+                    listener(request.data.as_ref(), self, cx);
                 }
             }
-            if frame_id == self.rendered_frame.frame_id {
-                self.a11y
-                    .action_listeners
-                    .insert(request.target_node, listeners);
-            }
-            if matched {
-                return;
-            }
+            return;
         }
 
         // Fall back to built-in action handling.

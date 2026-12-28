@@ -113,8 +113,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::{
+    cell::RefCell,
     hash::{Hash, Hasher},
     ops::Range,
+    rc::Rc,
 };
 
 /// The fixed AccessKit node ID used for the root of every window's a11y tree.
@@ -122,7 +124,7 @@ pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
 
 /// A listener for an accessibility action on a specific node.
 pub(crate) type A11yActionListener =
-    Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App)>;
+    Rc<RefCell<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App)>>;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PrepaintIndex {
@@ -179,7 +181,7 @@ pub(crate) struct A11y {
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     /// Painted bounds recorded in [`Drawable::paint`] for built-in [`Action::Click`] dispatch.
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
-    pub(crate) action_listeners: ActionListeners,
+    action_listeners: ActionListeners,
     previous_actions: ActionListeners,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
@@ -512,6 +514,22 @@ impl A11y {
         self.paint_records
             .push(PaintRecord::Action(id, listeners.len()));
         listeners.push(Some((action, listener)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn listeners_for_action(
+        &self,
+        id: NodeId,
+        action: Action,
+    ) -> SmallVec<[A11yActionListener; 1]> {
+        self.action_listeners
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|(registered, _)| *registered == action)
+            .map(|(_, listener)| listener.clone())
+            .collect()
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<usize>, delta: Point<Pixels>) {
