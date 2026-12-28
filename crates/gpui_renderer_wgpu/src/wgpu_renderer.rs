@@ -1,5 +1,7 @@
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 use crate::HeadlessBackend;
+use crate::compact_sprites::{CompactMonoSprite, CompactSprites, SpriteStyle};
+use crate::damage::{DISABLE_PARTIAL_DAMAGE_VARIABLE, DamageTracker};
 #[cfg(not(target_family = "wasm"))]
 use crate::pipeline_cache::{DiskPipelineCache, PipelineKind, PipelineVariant};
 #[cfg(not(target_family = "wasm"))]
@@ -8,12 +10,13 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, HighWater, PaintedPath, PathCurve, PathPaint,
-    PathTile, PrimitiveBatch, ScaledPixels, Scene, Size, TrimLevel, get_gamma_correction_ratios,
-    quad_depth, quad_depth_scale, trim_buffer,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, HighWater, MonochromeSprite, PaintedPath,
+    PathCurve, PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene, Size, TrimLevel,
+    get_gamma_correction_ratios, quad_depth, quad_depth_scale, trim_buffer,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
+use parking_lot::Mutex;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
@@ -21,7 +24,7 @@ use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// What the instance data starts with, and shrinks back to after a spike.
 const INITIAL_INSTANCE_BUFFER_SIZE: u64 = 2 * 1024 * 1024;
@@ -57,7 +60,7 @@ pub(crate) const STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders_storage.wgsl"),
 );
 
-pub(crate) fn create_storage_shader_module(device: &wgpu::Device) -> wgpu::ShaderModule {
+fn create_storage_shader_module(device: &wgpu::Device) -> wgpu::ShaderModule {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if device
         .features()
@@ -111,6 +114,10 @@ pub(crate) fn create_storage_shader_module(device: &wgpu::Device) -> wgpu::Shade
             },
             wgpu::PassthroughShaderEntryPoint {
                 name: Cow::Borrowed("fs_mono_sprite"),
+                workgroup_size: (0, 0, 0),
+            },
+            wgpu::PassthroughShaderEntryPoint {
+                name: Cow::Borrowed("vs_compact_mono_sprite"),
                 workgroup_size: (0, 0, 0),
             },
             wgpu::PassthroughShaderEntryPoint {
@@ -269,7 +276,35 @@ pub struct WgpuSurfaceConfig {
     pub desired_maximum_frame_latency: u32,
 }
 
+/// How many samples a pixel has. Shapes antialias themselves in the fragment shaders.
+const SAMPLE_COUNT: u32 = 1;
+
+/// What a set of pipelines is compiled for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PipelineKey {
+    target_format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    sample_count: u32,
+    depth_prepass: bool,
+}
+
+impl PipelineKey {
+    pub(crate) fn new(
+        target_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+        depth_prepass: bool,
+    ) -> Self {
+        Self {
+            target_format,
+            alpha_mode,
+            sample_count: SAMPLE_COUNT,
+            depth_prepass,
+        }
+    }
+}
+
 struct WgpuPipelines {
+    key: PipelineKey,
     quads: wgpu::RenderPipeline,
     /// Built only for the depth prepass.
     opaque_quads: Option<wgpu::RenderPipeline>,
@@ -277,10 +312,24 @@ struct WgpuPipelines {
     path_tiles: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
     mono_sprites: wgpu::RenderPipeline,
-    /// Built by the first frame that draws subpixel text.
-    subpixel_sprites: Option<wgpu::RenderPipeline>,
+    /// Built only with storage buffers.
+    compact_mono_sprites: Option<wgpu::RenderPipeline>,
+    /// Built by the first frame that draws subpixel text. It blends without the alpha mode, so
+    /// sets that differ only in that share it.
+    subpixel_sprites: Arc<OnceLock<wgpu::RenderPipeline>>,
     poly_sprites: wgpu::RenderPipeline,
-    premultiplied_alpha: bool,
+}
+
+/// The pipelines of one device. Its windows share them, so only the first window of a kind
+/// compiles any. A device that replaces a lost one starts with none.
+pub(crate) struct SharedPipelines {
+    device: Arc<wgpu::Device>,
+    uses_texture_instance_data: bool,
+    layouts: WgpuBindGroupLayouts,
+    shader: OnceLock<wgpu::ShaderModule>,
+    #[cfg(not(target_family = "wasm"))]
+    disk_cache: Option<Arc<DiskPipelineCache>>,
+    built: Mutex<Vec<Arc<WgpuPipelines>>>,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -333,7 +382,9 @@ struct InstanceBindings {
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
     underlines: InstanceBinding,
+    /// The runs of `CompactSprites` index the instance data absolutely.
     monochrome_sprites: InstanceBinding,
+    compact_sprites: Option<InstanceBinding>,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
 }
@@ -341,58 +392,10 @@ struct InstanceBindings {
 struct WgpuBindGroupLayouts {
     globals: wgpu::BindGroupLayout,
     instances: wgpu::BindGroupLayout,
+    /// Absent without storage buffers.
+    compact_sprites: Option<wgpu::BindGroupLayout>,
     path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub(crate) struct PrewarmedPipelines {
-    target_format: wgpu::TextureFormat,
-    alpha_mode: wgpu::CompositeAlphaMode,
-    bind_group_layouts: WgpuBindGroupLayouts,
-    pipelines: WgpuPipelines,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl PrewarmedPipelines {
-    pub(crate) fn build(
-        device: &wgpu::Device,
-        shader: &wgpu::ShaderModule,
-        pipeline_cache: Option<&DiskPipelineCache>,
-        target_format: wgpu::TextureFormat,
-        alpha_mode: wgpu::CompositeAlphaMode,
-    ) -> Self {
-        let bind_group_layouts = WgpuRendererCore::create_bind_group_layouts(device, false);
-        let variant = PipelineVariant::base(target_format, alpha_mode, false);
-        let pipelines = WgpuRendererCore::create_pipelines(
-            device,
-            &bind_group_layouts,
-            target_format,
-            alpha_mode,
-            false,
-            false,
-            pipeline_cache.map(DiskPipelineCache::raw),
-            pipeline_workers(pipeline_cache, variant),
-            Some(shader),
-        );
-        if let Some(cache) = pipeline_cache {
-            cache.record(variant);
-        }
-        Self {
-            target_format,
-            alpha_mode,
-            bind_group_layouts,
-            pipelines,
-        }
-    }
-
-    pub(crate) fn matches(
-        &self,
-        target_format: wgpu::TextureFormat,
-        alpha_mode: wgpu::CompositeAlphaMode,
-    ) -> bool {
-        self.target_format == target_format && self.alpha_mode == alpha_mode
-    }
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -414,8 +417,8 @@ enum InstanceData {
 struct WgpuResources {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    pipelines: WgpuPipelines,
-    bind_group_layouts: WgpuBindGroupLayouts,
+    pipelines: Arc<WgpuPipelines>,
+    shared_pipelines: Arc<SharedPipelines>,
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
     globals_buffer: wgpu::Buffer,
@@ -423,6 +426,8 @@ struct WgpuResources {
     instance_data: InstanceData,
     /// Binds all of `instance_data`; rebuilt only when the instance data grows.
     instance_bind_group: wgpu::BindGroup,
+    /// Binds all of `instance_data` as compact sprites and as their styles.
+    compact_sprite_bind_group: Option<wgpu::BindGroup>,
     /// Uniforms last written, so unchanged frames skip the upload.
     written_globals: Option<GlobalParams>,
     written_gamma: Option<GammaParams>,
@@ -461,10 +466,7 @@ struct WgpuRendererCore {
     path_paints: Vec<PathPaint>,
     path_curves: Vec<PathCurve>,
     path_tiles: Vec<PathTile>,
-    #[cfg(not(target_family = "wasm"))]
-    pipeline_cache: Option<Arc<DiskPipelineCache>>,
-    #[cfg(not(target_family = "wasm"))]
-    storage_shader: Option<Arc<wgpu::ShaderModule>>,
+    compact_sprites: CompactSprites,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -510,6 +512,8 @@ pub struct WgpuRenderer {
     last_surface_error: Option<String>,
     needs_redraw: bool,
     suboptimal: SuboptimalRebuild,
+    /// What changed since the last frame that was presented.
+    damage: DamageTracker,
     /// The device's shared fence watcher, taken on first use and again after device recovery.
     #[cfg(not(target_family = "wasm"))]
     gpu_fence: Option<(Arc<crate::gpu_fence::GpuFence>, Arc<wgpu::Device>)>,
@@ -936,6 +940,10 @@ impl WgpuRenderer {
             last_surface_error: None,
             needs_redraw: false,
             suboptimal: SuboptimalRebuild::default(),
+            damage: DamageTracker::new(
+                context.supports_partial_present(),
+                std::env::var_os(DISABLE_PARTIAL_DAMAGE_VARIABLE).as_deref(),
+            ),
             #[cfg(not(target_family = "wasm"))]
             gpu_fence: None,
             #[cfg(not(target_family = "wasm"))]
@@ -1006,7 +1014,76 @@ fn check_configure(
     Ok(())
 }
 
-impl WgpuRendererCore {
+impl SharedPipelines {
+    pub(crate) fn new(
+        device: Arc<wgpu::Device>,
+        uses_texture_instance_data: bool,
+        #[cfg(not(target_family = "wasm"))] disk_cache: Option<Arc<DiskPipelineCache>>,
+    ) -> Self {
+        let layouts = Self::create_bind_group_layouts(&device, uses_texture_instance_data);
+        Self {
+            device,
+            uses_texture_instance_data,
+            layouts,
+            shader: OnceLock::new(),
+            #[cfg(not(target_family = "wasm"))]
+            disk_cache,
+            built: Mutex::default(),
+        }
+    }
+
+    /// Builds the pipelines most windows need, before the first one asks for them.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn prewarm(&self) {
+        self.get(PipelineKey::new(
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+            false,
+        ));
+    }
+
+    /// The pipelines for `key`, built on first use. Windows that ask meanwhile wait for them.
+    fn get(&self, key: PipelineKey) -> Arc<WgpuPipelines> {
+        let mut built = self.built.lock();
+        if let Some(pipelines) = built.iter().find(|pipelines| pipelines.key == key) {
+            return Arc::clone(pipelines);
+        }
+        let subpixel_sprites = built
+            .iter()
+            .find(|pipelines| {
+                key == PipelineKey {
+                    alpha_mode: key.alpha_mode,
+                    ..pipelines.key
+                }
+            })
+            .map(|pipelines| Arc::clone(&pipelines.subpixel_sprites))
+            .unwrap_or_default();
+        let pipelines = Arc::new(self.create_pipelines(key, subpixel_sprites));
+        built.push(Arc::clone(&pipelines));
+        pipelines
+    }
+
+    fn disk_cache(&self) -> Option<&wgpu::PipelineCache> {
+        #[cfg(not(target_family = "wasm"))]
+        return self.disk_cache.as_deref().map(DiskPipelineCache::raw);
+        #[cfg(target_family = "wasm")]
+        None
+    }
+
+    fn shader(&self) -> &wgpu::ShaderModule {
+        self.shader.get_or_init(|| {
+            if self.uses_texture_instance_data {
+                self.device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("gpui_shaders"),
+                        source: wgpu::ShaderSource::Wgsl(WEBGL_SHADERS.into()),
+                    })
+            } else {
+                create_storage_shader_module(&self.device)
+            }
+        })
+    }
+
     fn create_bind_group_layouts(
         device: &wgpu::Device,
         uses_texture_instance_data: bool,
@@ -1066,6 +1143,19 @@ impl WgpuRendererCore {
             entries: &[instance_data_entry],
         });
 
+        let compact_sprites = (!uses_texture_instance_data).then(|| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("compact_sprites_layout"),
+                entries: &[
+                    instance_data_entry,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        ..instance_data_entry
+                    },
+                ],
+            })
+        });
+
         // Path tiles read their curves and paints too. The texture transport
         // reads all three from the one instance texture.
         let path_tiles = if uses_texture_instance_data {
@@ -1115,85 +1205,42 @@ impl WgpuRendererCore {
         WgpuBindGroupLayouts {
             globals,
             instances,
+            compact_sprites,
             path_tiles,
             texture,
         }
     }
 
-    fn create_instance_texture(
-        device: &wgpu::Device,
-        requested_capacity: u64,
-        max_texture_dimension: u32,
-    ) -> (InstanceData, u64) {
-        let texel_count = requested_capacity.div_ceil(INSTANCE_TEXTURE_TEXEL_SIZE);
-        let width = texel_count.min(u64::from(max_texture_dimension)).max(1) as u32;
-        let height = texel_count
-            .div_ceil(u64::from(width))
-            .min(u64::from(max_texture_dimension))
-            .max(1) as u32;
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("instance_texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let capacity = u64::from(width) * u64::from(height) * INSTANCE_TEXTURE_TEXEL_SIZE;
-        (
-            InstanceData::Texture {
-                texture,
-                view,
-                width,
-                height,
-            },
-            capacity,
-        )
-    }
-
     fn create_pipelines(
-        device: &wgpu::Device,
-        layouts: &WgpuBindGroupLayouts,
-        surface_format: wgpu::TextureFormat,
-        alpha_mode: wgpu::CompositeAlphaMode,
-        uses_texture_instance_data: bool,
-        depth_prepass: bool,
-        pipeline_cache: Option<&wgpu::PipelineCache>,
-        workers: usize,
-        precompiled_shader: Option<&wgpu::ShaderModule>,
+        &self,
+        key: PipelineKey,
+        subpixel_sprites: Arc<OnceLock<wgpu::RenderPipeline>>,
     ) -> WgpuPipelines {
-        let owned_shader = if precompiled_shader.is_some() && !uses_texture_instance_data {
-            None
-        } else if uses_texture_instance_data {
-            Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("gpui_shaders"),
-                source: wgpu::ShaderSource::Wgsl(WEBGL_SHADERS.into()),
-            }))
-        } else {
-            Some(create_storage_shader_module(device))
-        };
-        let shader_module = precompiled_shader
-            .filter(|_| !uses_texture_instance_data)
-            .or(owned_shader.as_ref())
-            .expect("shader module must exist");
+        let PipelineKey {
+            target_format,
+            alpha_mode,
+            depth_prepass,
+            ..
+        } = key;
+        let device = &*self.device;
+        let layouts = &self.layouts;
+        let shader_module = self.shader();
+        let pipeline_cache = self.disk_cache();
+        #[cfg(not(target_family = "wasm"))]
+        let variant = PipelineVariant::base(target_format, alpha_mode, depth_prepass);
+        #[cfg(not(target_family = "wasm"))]
+        let workers = pipeline_workers(self.disk_cache.as_deref(), variant);
+        #[cfg(target_family = "wasm")]
+        let workers = MAX_PIPELINE_WORKERS;
 
-        let premultiplied_alpha = alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
-        let blend_mode = if premultiplied_alpha {
+        let blend_mode = if alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied {
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
         } else {
             wgpu::BlendState::ALPHA_BLENDING
         };
 
         let color_target = wgpu::ColorTargetState {
-            format: surface_format,
+            format: target_format,
             blend: Some(blend_mode),
             write_mask: wgpu::ColorWrites::ALL,
         };
@@ -1298,6 +1345,24 @@ impl WgpuRendererCore {
                 )
             }),
         ];
+        if let Some(compact_sprites) = &layouts.compact_sprites {
+            jobs.push(Box::new(move || {
+                create_render_pipeline(
+                    device,
+                    "compact_mono_sprites",
+                    "vs_compact_mono_sprite",
+                    "fs_mono_sprite",
+                    &layouts.globals,
+                    compact_sprites,
+                    Some(&layouts.texture),
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(color_target.clone())],
+                    depth,
+                    shader_module,
+                    pipeline_cache,
+                )
+            }));
+        }
         if depth_prepass {
             jobs.push(Box::new(move || {
                 create_render_pipeline(
@@ -1310,7 +1375,7 @@ impl WgpuRendererCore {
                     None,
                     wgpu::PrimitiveTopology::TriangleStrip,
                     &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
+                        format: target_format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1328,19 +1393,127 @@ impl WgpuRendererCore {
         let underlines = next();
         let mono_sprites = next();
         let poly_sprites = next();
+        let compact_mono_sprites = layouts.compact_sprites.is_some().then(&mut next);
         let opaque_quads = depth_prepass.then(next);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cache) = &self.disk_cache {
+            cache.record(variant);
+        }
 
         WgpuPipelines {
+            key,
             quads,
             opaque_quads,
             shadows,
             path_tiles,
             underlines,
             mono_sprites,
-            subpixel_sprites: None,
+            compact_mono_sprites,
+            subpixel_sprites,
             poly_sprites,
-            premultiplied_alpha,
         }
+    }
+
+    /// Builds the pipeline for subpixel text into `pipelines`, unless a window already did.
+    fn ensure_subpixel_pipeline(&self, pipelines: &WgpuPipelines) {
+        pipelines
+            .subpixel_sprites
+            .get_or_init(|| self.create_subpixel_pipeline(pipelines.key));
+    }
+
+    fn create_subpixel_pipeline(&self, key: PipelineKey) -> wgpu::RenderPipeline {
+        let source = if self.uses_texture_instance_data {
+            SUBPIXEL_WEBGL_SHADERS
+        } else {
+            SUBPIXEL_STORAGE_BUFFER_SHADERS
+        };
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui_subpixel_shaders"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let subpixel_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Src1,
+                dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let layouts = &self.layouts;
+        let pipeline = create_render_pipeline(
+            &self.device,
+            "subpixel_sprites",
+            "vs_mono_sprite",
+            "fs_subpixel_sprite",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                format: key.target_format,
+                blend: Some(subpixel_blend),
+                write_mask: wgpu::ColorWrites::COLOR,
+            })],
+            key.depth_prepass.then_some(false),
+            &module,
+            self.disk_cache(),
+        );
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cache) = &self.disk_cache {
+            cache.record(PipelineVariant {
+                target_format: key.target_format,
+                depth_prepass: key.depth_prepass,
+                kind: PipelineKind::Subpixel,
+            });
+        }
+        pipeline
+    }
+}
+
+impl WgpuRendererCore {
+    fn create_instance_texture(
+        device: &wgpu::Device,
+        requested_capacity: u64,
+        max_texture_dimension: u32,
+    ) -> (InstanceData, u64) {
+        let texel_count = requested_capacity.div_ceil(INSTANCE_TEXTURE_TEXEL_SIZE);
+        let width = texel_count.min(u64::from(max_texture_dimension)).max(1) as u32;
+        let height = texel_count
+            .div_ceil(u64::from(width))
+            .min(u64::from(max_texture_dimension))
+            .max(1) as u32;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("instance_texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let capacity = u64::from(width) * u64::from(height) * INSTANCE_TEXTURE_TEXEL_SIZE;
+        (
+            InstanceData::Texture {
+                texture,
+                view,
+                width,
+                height,
+            },
+            capacity,
+        )
     }
 }
 
@@ -1395,6 +1568,7 @@ impl WgpuRenderer {
         let RendererState::Ready { surface, core } = &mut self.state else {
             return Err("the renderer has no surface".to_string());
         };
+        self.damage.invalidate();
         #[allow(unused_mut)]
         let mut result = configure_surface_checked(
             surface,
@@ -1427,7 +1601,7 @@ impl WgpuRenderer {
                     if view_format != core.target_format
                         || supported.alpha_mode != self.surface_config.alpha_mode
                     {
-                        core.rebuild_pipelines(view_format, supported.alpha_mode);
+                        core.switch_pipelines(view_format, supported.alpha_mode);
                     }
                     self.surface_config = supported;
                     self.transparent_alpha_mode = transparent_alpha_mode;
@@ -1469,6 +1643,7 @@ impl WgpuRenderer {
 
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
         self.is_bgr = is_bgr;
+        self.damage.invalidate();
         if let Some(core) = self.core_mut() {
             core.is_bgr = is_bgr;
         }
@@ -1489,7 +1664,7 @@ impl WgpuRenderer {
         let Some(core) = self.core_mut() else {
             return;
         };
-        core.rebuild_pipelines(format, new_alpha_mode);
+        core.switch_pipelines(format, new_alpha_mode);
         self.surface_configured = false;
         self.suboptimal.swapchain_replaced();
     }
@@ -1545,6 +1720,8 @@ impl WgpuRenderer {
             wgpu::Color::TRANSPARENT
         };
         let size = self.viewport_size();
+        // This uploads tiles that the next presented frame would otherwise count as changed.
+        self.damage.invalidate();
         let core = self
             .core_mut()
             .context("render_to_image unavailable without GPU resources")?;
@@ -1649,6 +1826,8 @@ impl WgpuRenderer {
             format: Some(core.target_format),
             ..Default::default()
         });
+        self.damage.record(scene, size, &core.atlas);
+        let damage = self.damage.rects();
         let rendered = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None);
         if let Err(error) = &rendered {
             log::error!("{error:#}");
@@ -1658,11 +1837,14 @@ impl WgpuRenderer {
         let presented = finish_frame(
             frame,
             rendered.is_ok(),
-            |frame| queue.present(frame),
+            |frame| queue.present_with_damage(frame, &damage),
             || device_errors.device_lost(),
         );
+        if presented {
+            self.damage.presented();
+        }
         #[cfg(not(target_family = "wasm"))]
-        if presented && let Some(cache) = &core.pipeline_cache {
+        if presented && let Some(cache) = &core.resources.shared_pipelines.disk_cache {
             cache.save_if_grown_async();
         }
         #[cfg(not(target_family = "wasm"))]
@@ -1806,6 +1988,33 @@ fn create_instance_bind_group(
     })
 }
 
+/// Absent without storage buffers.
+fn create_compact_sprite_bind_group(
+    device: &wgpu::Device,
+    layouts: &WgpuBindGroupLayouts,
+    instance_data: &InstanceData,
+) -> Option<wgpu::BindGroup> {
+    let (Some(layout), InstanceData::Storage(buffer)) = (&layouts.compact_sprites, instance_data)
+    else {
+        return None;
+    };
+    let resource = buffer.as_entire_binding();
+    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("compact_sprites_bind_group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: resource.clone(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource,
+            },
+        ],
+    }))
+}
+
 /// Whether `value` is already in the uniform buffer, so its upload can be skipped.
 fn uniform_written<T: Pod>(written: &Option<T>, value: &T) -> bool {
     written
@@ -1866,7 +2075,10 @@ fn create_render_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: SAMPLE_COUNT,
+            ..Default::default()
+        },
         multiview_mask: None,
         cache,
     })
@@ -1963,54 +2175,10 @@ impl WgpuRendererCore {
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
         let depth_prepass = wants_depth_prepass(context);
-        #[cfg(not(target_family = "wasm"))]
-        let prewarmed = context.take_prewarmed_pipelines(
-            target_format,
-            alpha_mode,
-            uses_texture_instance_data,
-            depth_prepass,
-        );
-        #[cfg(target_family = "wasm")]
-        let prewarmed: Option<()> = None;
-        let (bind_group_layouts, pipelines) = match prewarmed {
-            #[cfg(not(target_family = "wasm"))]
-            Some(ready) => (ready.bind_group_layouts, ready.pipelines),
-            _ => {
-                let bind_group_layouts =
-                    Self::create_bind_group_layouts(&device, uses_texture_instance_data);
-                #[cfg(not(target_family = "wasm"))]
-                let disk_cache = context.pipeline_cache_arc();
-                #[cfg(not(target_family = "wasm"))]
-                let variant = PipelineVariant::base(target_format, alpha_mode, depth_prepass);
-                #[cfg(not(target_family = "wasm"))]
-                let (pipeline_cache, workers) = (
-                    disk_cache.as_deref().map(DiskPipelineCache::raw),
-                    pipeline_workers(disk_cache.as_deref(), variant),
-                );
-                #[cfg(target_family = "wasm")]
-                let (pipeline_cache, workers) = (None, MAX_PIPELINE_WORKERS);
-                #[cfg(not(target_family = "wasm"))]
-                let precompiled_shader = context.storage_shader_module();
-                #[cfg(target_family = "wasm")]
-                let precompiled_shader = None;
-                let pipelines = Self::create_pipelines(
-                    &device,
-                    &bind_group_layouts,
-                    target_format,
-                    alpha_mode,
-                    uses_texture_instance_data,
-                    depth_prepass,
-                    pipeline_cache,
-                    workers,
-                    precompiled_shader,
-                );
-                #[cfg(not(target_family = "wasm"))]
-                if let Some(cache) = &disk_cache {
-                    cache.record(variant);
-                }
-                (bind_group_layouts, pipelines)
-            }
-        };
+        let shared_pipelines = Arc::clone(context.pipelines());
+        let pipelines =
+            shared_pipelines.get(PipelineKey::new(target_format, alpha_mode, depth_prepass));
+        let bind_group_layouts = &shared_pipelines.layouts;
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -2091,18 +2259,21 @@ impl WgpuRendererCore {
         let max_texture_size = device.limits().max_texture_dimension_2d;
         let instance_bind_group =
             create_instance_bind_group(&device, &bind_group_layouts.instances, &instance_data);
+        let compact_sprite_bind_group =
+            create_compact_sprite_bind_group(&device, bind_group_layouts, &instance_data);
 
         Self {
             resources: WgpuResources {
                 device,
                 queue,
                 pipelines,
-                bind_group_layouts,
+                shared_pipelines,
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
                 globals_buffer,
                 globals_bind_group,
                 instance_bind_group,
+                compact_sprite_bind_group,
                 instance_data,
                 written_globals: None,
                 written_gamma: None,
@@ -2128,10 +2299,7 @@ impl WgpuRendererCore {
             path_paints: Vec::new(),
             path_curves: Vec::new(),
             path_tiles: Vec::new(),
-            #[cfg(not(target_family = "wasm"))]
-            pipeline_cache: context.pipeline_cache_arc(),
-            #[cfg(not(target_family = "wasm"))]
-            storage_shader: context.storage_shader_arc(),
+            compact_sprites: CompactSprites::new(!uses_texture_instance_data),
         }
     }
 
@@ -2139,48 +2307,15 @@ impl WgpuRendererCore {
         &self.resources
     }
 
-    fn rebuild_pipelines(
+    /// Switches to the pipelines for another format or alpha mode.
+    fn switch_pipelines(
         &mut self,
-        surface_format: wgpu::TextureFormat,
+        target_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
-        // Subpixel text blends without the alpha mode, so a pipeline built already stays.
-        let subpixel_sprites = self
-            .resources
-            .pipelines
-            .subpixel_sprites
-            .take()
-            .filter(|_| surface_format == self.target_format);
-        self.target_format = surface_format;
-        #[cfg(not(target_family = "wasm"))]
-        let variant = PipelineVariant::base(surface_format, alpha_mode, self.depth_prepass());
-        #[cfg(not(target_family = "wasm"))]
-        let (pipeline_cache, workers) = (
-            self.pipeline_cache.as_deref().map(DiskPipelineCache::raw),
-            pipeline_workers(self.pipeline_cache.as_deref(), variant),
-        );
-        #[cfg(target_family = "wasm")]
-        let (pipeline_cache, workers) = (None, MAX_PIPELINE_WORKERS);
-        #[cfg(not(target_family = "wasm"))]
-        let precompiled_shader = self.storage_shader.as_deref();
-        #[cfg(target_family = "wasm")]
-        let precompiled_shader = None;
-        self.resources.pipelines = Self::create_pipelines(
-            &self.resources.device,
-            &self.resources.bind_group_layouts,
-            surface_format,
-            alpha_mode,
-            self.uses_texture_instance_data,
-            self.depth_prepass(),
-            pipeline_cache,
-            workers,
-            precompiled_shader,
-        );
-        self.resources.pipelines.subpixel_sprites = subpixel_sprites;
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(cache) = &self.pipeline_cache {
-            cache.record(variant);
-        }
+        self.target_format = target_format;
+        let key = PipelineKey::new(target_format, alpha_mode, self.depth_prepass());
+        self.resources.pipelines = self.resources.shared_pipelines.get(key);
     }
 
     /// Constant false where the prepass is not built, so its code compiles away.
@@ -2192,13 +2327,12 @@ impl WgpuRendererCore {
     fn force_depth_prepass(&mut self, depth_prepass: bool) {
         self.depth_prepass = depth_prepass;
         self.depth_texture = None;
-        self.resources.pipelines.subpixel_sprites = None;
-        self.rebuild_pipelines(self.target_format, wgpu::CompositeAlphaMode::Opaque);
+        self.switch_pipelines(self.target_format, wgpu::CompositeAlphaMode::Opaque);
     }
 
     /// Without dual-source blending, subpixel sprites keep drawing through the mono pipeline.
     fn ensure_subpixel_pipeline(&mut self) {
-        if !self.dual_source_blending || self.resources.pipelines.subpixel_sprites.is_some() {
+        if !self.dual_source_blending || self.resources.pipelines.subpixel_sprites.get().is_some() {
             return;
         }
         let device = &self.resources.device;
@@ -2218,59 +2352,9 @@ impl WgpuRendererCore {
             self.dual_source_blending = false;
             return;
         }
-        let source = if self.uses_texture_instance_data {
-            SUBPIXEL_WEBGL_SHADERS
-        } else {
-            SUBPIXEL_STORAGE_BUFFER_SHADERS
-        };
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpui_subpixel_shaders"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let subpixel_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Src1,
-                dst_factor: wgpu::BlendFactor::OneMinusSrc1,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let layouts = &self.resources.bind_group_layouts;
-        #[cfg(not(target_family = "wasm"))]
-        let pipeline_cache = self.pipeline_cache.as_deref().map(DiskPipelineCache::raw);
-        #[cfg(target_family = "wasm")]
-        let pipeline_cache = None;
-        let pipeline = create_render_pipeline(
-            device,
-            "subpixel_sprites",
-            "vs_mono_sprite",
-            "fs_subpixel_sprite",
-            &layouts.globals,
-            &layouts.instances,
-            Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(wgpu::ColorTargetState {
-                format: self.target_format,
-                blend: Some(subpixel_blend),
-                write_mask: wgpu::ColorWrites::COLOR,
-            })],
-            self.depth_prepass().then_some(false),
-            &module,
-            pipeline_cache,
-        );
-        self.resources.pipelines.subpixel_sprites = Some(pipeline);
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(cache) = &self.pipeline_cache {
-            cache.record(PipelineVariant {
-                target_format: self.target_format,
-                depth_prepass: self.depth_prepass(),
-                kind: PipelineKind::Subpixel,
-            });
-        }
+        self.resources
+            .shared_pipelines
+            .ensure_subpixel_pipeline(&self.resources.pipelines);
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -2357,7 +2441,8 @@ impl WgpuRendererCore {
             path_curve_base: instance_bindings.path_tiles.curve_base,
             depth_scale,
             quad_count: scene.quads.len() as u32,
-            premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
+            premultiplied_alpha: (self.resources().pipelines.key.alpha_mode
+                == wgpu::CompositeAlphaMode::PreMultiplied) as u32,
             opaque_pass: self.depth_prepass() as u32,
         };
         let resources = self.resources_mut();
@@ -2505,13 +2590,20 @@ impl WgpuRendererCore {
                         &mut bound,
                     ),
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                        let pipelines = &self.resources().pipelines;
+                        let (instances, is_compact) = self.compact_sprites.instances(range);
+                        let (binding, pipeline) = match (
+                            &instance_bindings.compact_sprites,
+                            &pipelines.compact_mono_sprites,
+                        ) {
+                            (Some(binding), Some(pipeline)) if is_compact => (binding, pipeline),
+                            _ => (
+                                &instance_bindings.monochrome_sprites,
+                                &pipelines.mono_sprites,
+                            ),
+                        };
                         self.draw_sprites(
-                            &instance_bindings.monochrome_sprites,
-                            texture_id,
-                            &self.resources().pipelines.mono_sprites,
-                            instance_range(range),
-                            &mut pass,
-                            &mut bound,
+                            binding, texture_id, pipeline, instances, &mut pass, &mut bound,
                         )?;
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
@@ -2522,7 +2614,7 @@ impl WgpuRendererCore {
                             resources
                                 .pipelines
                                 .subpixel_sprites
-                                .as_ref()
+                                .get()
                                 .unwrap_or(&resources.pipelines.mono_sprites),
                             instance_range(range),
                             &mut pass,
@@ -2626,13 +2718,28 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
+        let quads = self.write_instance_binding(instance_offset, &scene.quads)?;
+        let shadows = self.write_instance_binding(instance_offset, &scene.shadows)?;
+        let path_tiles = self.write_path_tiles(scene, instance_offset)?;
+        let underlines = self.write_instance_binding(instance_offset, &scene.underlines)?;
+        self.write_monochrome_sprites(scene, instance_offset)?;
         Ok(InstanceBindings {
-            quads: self.write_instance_binding(instance_offset, &scene.quads)?,
-            shadows: self.write_instance_binding(instance_offset, &scene.shadows)?,
-            path_tiles: self.write_path_tiles(scene, instance_offset)?,
-            underlines: self.write_instance_binding(instance_offset, &scene.underlines)?,
-            monochrome_sprites: self
-                .write_instance_binding(instance_offset, &scene.monochrome_sprites)?,
+            quads,
+            shadows,
+            path_tiles,
+            underlines,
+            monochrome_sprites: InstanceBinding {
+                bind_group: self.resources.instance_bind_group.clone(),
+                first_instance: 0,
+            },
+            compact_sprites: self
+                .resources
+                .compact_sprite_bind_group
+                .clone()
+                .map(|bind_group| InstanceBinding {
+                    bind_group,
+                    first_instance: 0,
+                }),
             subpixel_sprites: self
                 .write_instance_binding(instance_offset, &scene.subpixel_sprites)?,
             polychrome_sprites: self
@@ -2650,7 +2757,7 @@ impl WgpuRendererCore {
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
-                layout: &resources.bind_group_layouts.texture,
+                layout: &resources.shared_pipelines.layouts.texture,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -2761,15 +2868,6 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
-        unsafe {
-            std::slice::from_raw_parts(
-                instances.as_ptr() as *const u8,
-                std::mem::size_of_val(instances),
-            )
-        }
-    }
-
     /// Returns `(alignment, size)` for `byte_len` bytes of `stride`-sized records (whole-instance or offset-bound alignment).
     fn instance_allocation_layout(
         &self,
@@ -2822,7 +2920,7 @@ impl WgpuRendererCore {
         instances: &[T],
         offset_bound: bool,
     ) -> Result<InstanceAllocation> {
-        let data = unsafe { Self::instance_bytes(instances) };
+        let data = unsafe { instance_bytes(instances) };
         let stride = (std::mem::size_of::<T>() as u64).max(1);
         self.write_instance_bytes(instance_offset, data, stride, offset_bound)
     }
@@ -2905,6 +3003,49 @@ impl WgpuRendererCore {
         })
     }
 
+    /// Writes each run of sprites either compact or as it is, and tells the run where it starts.
+    fn write_monochrome_sprites(&mut self, scene: &Scene, instance_offset: &mut u64) -> Result<()> {
+        let mut compact = std::mem::take(&mut self.compact_sprites);
+        compact.pack(scene);
+        let written = self.write_sprite_runs(scene, &mut compact, instance_offset);
+        self.compact_sprites = compact;
+        written
+    }
+
+    fn write_sprite_runs(
+        &mut self,
+        scene: &Scene,
+        compact: &mut CompactSprites,
+        instance_offset: &mut u64,
+    ) -> Result<()> {
+        // Sprites and styles are bound together, so they must not be split by a grow partway
+        // through. Each array starts on a multiple of its stride.
+        let padding = size_of::<SpriteStyle>()
+            + size_of::<CompactMonoSprite>()
+            + size_of::<MonochromeSprite>();
+        let size = compact.byte_len();
+        if size > 0 {
+            self.reserve_instance_data(instance_offset, (size + padding) as u64)?;
+        }
+
+        let styles = self.write_instance_data(instance_offset, &compact.styles, false)?;
+        for sprite in &mut compact.sprites {
+            sprite.style += styles.first_instance;
+        }
+        let sprites = self.write_instance_data(instance_offset, &compact.sprites, false)?;
+        for run in &mut compact.runs {
+            run.first_instance = match run.first_compact {
+                Some(first) => sprites.first_instance + first,
+                None => {
+                    let instances = &scene.monochrome_sprites[run.sprites.clone()];
+                    self.write_instance_data(instance_offset, instances, false)?
+                        .first_instance
+                }
+            };
+        }
+        Ok(())
+    }
+
     fn write_path_tiles(
         &mut self,
         scene: &Scene,
@@ -2960,7 +3101,7 @@ impl WgpuRendererCore {
                 .device
                 .create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("path_tiles_bind_group"),
-                    layout: &resources.bind_group_layouts.path_tiles,
+                    layout: &resources.shared_pipelines.layouts.path_tiles,
                     entries: &[wgpu::BindGroupEntry {
                         binding: 0,
                         resource: self.instance_binding_resource(&tiles),
@@ -2971,7 +3112,7 @@ impl WgpuRendererCore {
                 .device
                 .create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("path_tiles_bind_group"),
-                    layout: &resources.bind_group_layouts.path_tiles,
+                    layout: &resources.shared_pipelines.layouts.path_tiles,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -3120,6 +3261,7 @@ impl WgpuRendererCore {
             let last_frame = used.len();
             trim_buffer(used, last_frame);
         }
+        self.compact_sprites.trim();
 
         let capacity = (needed as u64)
             .next_power_of_two()
@@ -3160,7 +3302,12 @@ impl WgpuRendererCore {
         let resources = &mut self.resources;
         resources.instance_bind_group = create_instance_bind_group(
             &resources.device,
-            &resources.bind_group_layouts.instances,
+            &resources.shared_pipelines.layouts.instances,
+            &resources.instance_data,
+        );
+        resources.compact_sprite_bind_group = create_compact_sprite_bind_group(
+            &resources.device,
+            &resources.shared_pipelines.layouts,
             &resources.instance_data,
         );
     }
@@ -3175,6 +3322,7 @@ impl WgpuRenderer {
         {
             core.trim_memory(level);
         }
+        self.damage.trim();
     }
 
     /// Mark the surface as unconfigured so rendering is skipped until a new
@@ -3252,9 +3400,10 @@ impl WgpuRenderer {
             }
         };
         if alpha_mode_changed {
-            core.rebuild_pipelines(configured_view_format(&self.surface_config), alpha_mode);
+            core.switch_pipelines(configured_view_format(&self.surface_config), alpha_mode);
         }
         surface.configure(&core.resources.device, &self.surface_config);
+        self.damage.invalidate();
         self.surface_configured = true;
         self.suboptimal.swapchain_replaced();
         self.state = RendererState::Ready { surface, core };
@@ -3842,6 +3991,13 @@ impl WgpuHeadlessRenderer {
     /// Creates a renderer on `backend`, whatever the environment names.
     pub fn with_backend(backend: HeadlessBackend) -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless(backend)?;
+        Self::from_context(context, target_format)
+    }
+
+    fn from_context(
+        context: WgpuContext,
+        target_format: wgpu::TextureFormat,
+    ) -> anyhow::Result<Self> {
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
         let observed_error_generation = context.errors().current_generation();
@@ -4009,6 +4165,17 @@ trait FrameQueries {
     fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>);
 }
 
+/// # Safety
+/// `T` must have no padding bytes.
+pub(crate) unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts(
+            instances.as_ptr() as *const u8,
+            std::mem::size_of_val(instances),
+        )
+    }
+}
+
 fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
@@ -4079,7 +4246,7 @@ mod tests {
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
 
     #[cfg(target_os = "linux")]
-    fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
+    pub(super) fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         Size {
             width: DevicePixels(width),
             height: DevicePixels(height),
@@ -4108,6 +4275,14 @@ mod tests {
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
         }
+    }
+
+    /// A renderer that no other test shares pipelines with, though they share the device.
+    #[cfg(target_os = "linux")]
+    pub(super) fn renderer_with_own_pipelines() -> anyhow::Result<WgpuHeadlessRenderer> {
+        let backend = HeadlessBackend::from_env()?.unwrap_or(HeadlessBackend::Auto);
+        let (context, target_format) = WgpuContext::new_headless(backend)?;
+        WgpuHeadlessRenderer::from_context(context.with_own_pipelines(), target_format)
     }
 
     /// Channels are compared with a small tolerance so the assertions hold across
@@ -4685,9 +4860,15 @@ mod tests {
     fn headless_renderer_builds_the_subpixel_pipeline_on_first_use() -> anyhow::Result<()> {
         use gpui::{AtlasKey, PlatformAtlas, RenderGlyphParams, TransformationMatrix};
 
-        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut renderer = renderer_with_own_pipelines()?;
         let built = |renderer: &WgpuHeadlessRenderer| {
-            renderer.core.resources.pipelines.subpixel_sprites.is_some()
+            renderer
+                .core
+                .resources
+                .pipelines
+                .subpixel_sprites
+                .get()
+                .is_some()
         };
         assert!(
             !built(&renderer),
@@ -5251,6 +5432,9 @@ mod tests {
             stride("b_poly_sprites"),
             std::mem::size_of::<PolychromeSprite>()
         );
+        assert_eq!(stride("b_compact_mono_sprites"), 24);
+        assert_eq!(size_of::<CompactMonoSprite>(), 24);
+        assert_eq!(stride("b_sprite_styles"), size_of::<SpriteStyle>());
     }
 
     #[cfg(target_os = "linux")]
@@ -5449,7 +5633,7 @@ mod tests {
             },
         };
 
-        let bytes = unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(&quad)) };
+        let bytes = unsafe { instance_bytes(std::slice::from_ref(&quad)) };
         let words: &[u32] = bytemuck::cast_slice(bytes);
         assert_eq!(
             words,
@@ -5498,6 +5682,13 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod compact_sprite_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod damage_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod shared_pipeline_tests;
 
 #[cfg(test)]
 mod frame_tests {

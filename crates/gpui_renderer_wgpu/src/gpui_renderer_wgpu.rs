@@ -1,4 +1,6 @@
+mod compact_sprites;
 mod cosmic_text_system;
+mod damage;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod fontconfig_on_demand;
 #[cfg(not(target_family = "wasm"))]
@@ -7,6 +9,8 @@ mod gpu_fence;
 mod headless_backend;
 #[cfg(not(target_family = "wasm"))]
 mod pipeline_cache;
+#[cfg(test)]
+mod test_allocator;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

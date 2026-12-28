@@ -1454,8 +1454,10 @@ struct MonoSpriteVarying {
 @vertex
 fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> MonoSpriteVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let sprite = load_mono_sprite(instance_id);
+    return mono_sprite_vertex(unit_vertex, load_mono_sprite(instance_id));
+}
 
+fn mono_sprite_vertex(unit_vertex: vec2<f32>, sprite: MonochromeSprite) -> MonoSpriteVarying {
     var out = MonoSpriteVarying();
     out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
 

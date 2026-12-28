@@ -126,6 +126,24 @@ impl WgpuAtlas {
         self.state.lock().backend.flush_uploads(encoder);
     }
 
+    /// Tells what became of tiles that a frame may still draw. Sets `uploads` to the area of each
+    /// texture that the next [`Self::before_frame`] writes, and returns a different value than
+    /// before if any glyph or texture is gone.
+    pub(crate) fn pending_changes(
+        &self,
+        uploads: &mut Vec<(AtlasTextureId, Bounds<DevicePixels>)>,
+    ) -> (u64, u64) {
+        let state = self.state.lock();
+        uploads.clear();
+        for ((id, _), upload) in &state.backend.pending_uploads {
+            match uploads.iter_mut().find(|(texture, _)| texture == id) {
+                Some((_, area)) => *area = area.union(&upload.bounds),
+                None => uploads.push((*id, upload.bounds)),
+            }
+        }
+        (state.generation(), state.backend.dropped_texture_count)
+    }
+
     pub fn take_dropped_textures(&self) -> bool {
         std::mem::take(&mut self.state.lock().backend.dropped_textures)
     }

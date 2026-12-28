@@ -1,0 +1,671 @@
+//! Every pixel that changes between two presents lies within the damage that is reported.
+
+use super::tests::{device_size, solid_quad};
+use super::*;
+use crate::test_allocator::{Allocated, allocated_by};
+use gpui::{
+    AtlasKey, AtlasTile, ContentMask, Corners, Edges, Hsla, ImageId, PathBuilder,
+    PlatformAtlas as _, PlatformHeadlessRenderer as _, Point, PolychromeSprite, Quad,
+    RenderGlyphParams, RenderImageParams, Shadow, SpriteAnimationId, TransformationMatrix,
+    Underline, hsla, point, px, radians,
+};
+use std::{borrow::Cow, ffi::OsStr};
+
+const SIZE: (i32, i32) = (320, 240);
+
+/// A grayscale glyph with a shape of its own.
+pub(super) fn mono_glyph(atlas: &WgpuAtlas, id: u32) -> AtlasTile {
+    let key = AtlasKey::Glyph(RenderGlyphParams {
+        font_id: gpui::FontId(1),
+        glyph_id: gpui::GlyphId(id),
+        font_size: px(14.),
+        subpixel_variant: Point::default(),
+        scale_factor: 1.,
+        is_emoji: false,
+        subpixel_rendering: false,
+        dilation: 0,
+    });
+    let size = device_size(6 + id as i32 % 3, 9 + id as i32 % 4);
+    let coverage = (0..size.width.0 * size.height.0)
+        .map(|texel| (texel as u32 * 37 + id * 91) as u8)
+        .collect::<Vec<_>>();
+    atlas
+        .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&coverage)))))
+        .expect("the atlas takes a small tile")
+        .expect("the builder always returns a tile")
+}
+
+fn image_key(id: usize) -> AtlasKey {
+    AtlasKey::Image(RenderImageParams {
+        image_id: ImageId(id),
+        frame_index: 0,
+    })
+}
+
+fn image_tile(atlas: &WgpuAtlas, id: usize) -> AtlasTile {
+    let pixels = [id as u8 * 60, 255 - id as u8 * 60, 90, 255].repeat(16 * 16);
+    let size = device_size(16, 16);
+    atlas
+        .get_or_insert_with(image_key(id), &mut || {
+            Ok(Some((size, Cow::Borrowed(&pixels))))
+        })
+        .expect("the atlas takes a small tile")
+        .expect("the builder always returns a tile")
+}
+
+/// Turns something in place.
+pub(super) fn turned(bounds: Bounds<ScaledPixels>, angle: f32) -> TransformationMatrix {
+    let center = bounds.center();
+    TransformationMatrix::unit()
+        .translate(center)
+        .rotate(radians(angle))
+        .translate(point(ScaledPixels(-center.x.0), ScaledPixels(-center.y.0)))
+}
+
+fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+    solid_quad(x, y, width, height, gpui::red()).bounds
+}
+
+/// What a small window shows: rows of text, a card with a shadow, an image, an icon and a curve.
+#[derive(Clone)]
+struct Ui {
+    scale: f32,
+    caret: bool,
+    hovered_row: Option<usize>,
+    words: [u32; 8],
+    underlined: Option<bool>,
+    blur: f32,
+    shadow_color: Hsla,
+    inset: bool,
+    card: (f32, f32),
+    card_clip: Option<(f32, f32)>,
+    card_radius: f32,
+    card_below_text: bool,
+    image: Option<AtlasTile>,
+    icon_angle: f32,
+    curve: f32,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            scale: 1.,
+            caret: true,
+            hovered_row: None,
+            words: [0, 1, 2, 3, 4, 5, 6, 7],
+            underlined: None,
+            blur: 6.,
+            shadow_color: hsla(0., 0., 0., 0.6),
+            inset: false,
+            card: (200., 120.),
+            card_clip: None,
+            card_radius: 5.,
+            card_below_text: false,
+            image: None,
+            icon_angle: 0.,
+            curve: 20.,
+        }
+    }
+}
+
+impl Ui {
+    fn scene(&self, atlas: &WgpuAtlas) -> Scene {
+        let mut scene = Scene::default();
+        let scale = self.scale;
+        let at = |x: f32, y: f32, width: f32, height: f32| {
+            bounds(x * scale, y * scale, width * scale, height * scale)
+        };
+        let quad = |bounds, color| Quad {
+            bounds,
+            content_mask: ContentMask {
+                bounds: at(0., 0., SIZE.0 as f32, SIZE.1 as f32),
+            },
+            ..solid_quad(0., 0., 1., 1., color)
+        };
+        let window = at(0., 0., SIZE.0 as f32, SIZE.1 as f32);
+        scene.insert_primitive(quad(window, hsla(0.6, 0.2, 0.15, 1.)));
+        if self.card_below_text {
+            self.paint_card(&mut scene, &at);
+        }
+        for (row, word) in self.words.into_iter().enumerate() {
+            let y = row as f32 * 18. + 8.;
+            if self.hovered_row == Some(row) {
+                scene.insert_primitive(Quad {
+                    corner_radii: Corners::all(ScaledPixels(3. * scale)),
+                    ..quad(at(4.5, y - 3.25, 150., 17.), hsla(0.6, 0.4, 0.4, 0.7))
+                });
+            }
+            for column in 0..12_u32 {
+                let tile = mono_glyph(atlas, (word * 5 + column * column) % 40);
+                let x = column as f32 * 9. + 10.;
+                let size = tile.bounds.size;
+                scene.insert_primitive(MonochromeSprite {
+                    order: 0,
+                    animation: SpriteAnimationId::NONE,
+                    tile,
+                    bounds: at(x, y, size.width.0 as f32, size.height.0 as f32),
+                    content_mask: ContentMask { bounds: window },
+                    color: hsla(0.1, 0.3, 0.9, 1.),
+                    transformation: TransformationMatrix::unit(),
+                });
+            }
+        }
+        if let Some(wavy) = self.underlined {
+            scene.insert_primitive(Underline {
+                order: 0,
+                pad: 0,
+                bounds: at(10., 55.5, 80., if wavy { 6. } else { 1. }),
+                content_mask: ContentMask { bounds: window },
+                color: hsla(0., 0.9, 0.6, 1.),
+                thickness: ScaledPixels(scale),
+                wavy: wavy.into(),
+            });
+        }
+        if self.caret {
+            scene.insert_primitive(quad(at(118., 26., 1.5, 13.), gpui::white()));
+        }
+        if !self.card_below_text {
+            self.paint_card(&mut scene, &at);
+        }
+        if let Some(tile) = self.image {
+            scene.insert_primitive(PolychromeSprite {
+                order: 0,
+                pad: 0,
+                tile,
+                grayscale: false.into(),
+                opacity: 1.,
+                bounds: at(280., 10., 16., 16.),
+                content_mask: ContentMask { bounds: window },
+                corner_radii: Corners::all(ScaledPixels(4.)),
+            });
+        }
+        let icon = at(170., 15., 24., 10.);
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: mono_glyph(atlas, 41),
+            bounds: icon,
+            content_mask: ContentMask { bounds: window },
+            color: hsla(0.3, 0.8, 0.6, 1.),
+            transformation: turned(icon, self.icon_angle),
+        });
+        let mut curve = PathBuilder::fill();
+        curve.move_to(point(px(20.), px(180.)));
+        curve.curve_to(
+            point(px(90.), px(200.)),
+            point(px(60.), px(180. - self.curve)),
+        );
+        curve.line_to(point(px(30.), px(220.)));
+        curve.close();
+        scene.insert_primitive(PaintedPath::new(
+            curve.build().expect("the curve is valid"),
+            scale,
+            ContentMask {
+                bounds: Bounds {
+                    origin: Point::default(),
+                    size: gpui::size(px(SIZE.0 as f32), px(SIZE.1 as f32)),
+                },
+            },
+            hsla(0.8, 0.6, 0.5, 0.8).into(),
+        ));
+        scene.finish();
+        scene
+    }
+
+    fn paint_card(
+        &self,
+        scene: &mut Scene,
+        at: &impl Fn(f32, f32, f32, f32) -> Bounds<ScaledPixels>,
+    ) {
+        let ((x, y), (width, height)) = (self.card, (70., 50.));
+        let clip = self.card_clip.map_or(
+            at(0., 0., SIZE.0 as f32, SIZE.1 as f32),
+            |(width, height)| at(x, y, width, height),
+        );
+        let radii = Corners::all(ScaledPixels(self.card_radius * self.scale));
+        let reach = if self.inset { 0. } else { 3. * self.blur };
+        let shadow = Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(self.blur * self.scale),
+            bounds: at(
+                x - reach,
+                y - reach,
+                width + 2. * reach,
+                height + 2. * reach,
+            ),
+            corner_radii: radii,
+            content_mask: ContentMask { bounds: clip },
+            color: self.shadow_color,
+            shape_bounds: at(x, y, width, height),
+            shape_corner_radii: radii,
+            inset: self.inset.into(),
+            pad: 0,
+        };
+        let card = Quad {
+            content_mask: ContentMask { bounds: clip },
+            corner_radii: radii,
+            border_widths: Edges::all(ScaledPixels(1.5)),
+            border_color: gpui::white(),
+            ..solid_quad(0., 0., 1., 1., hsla(0.6, 0.3, 0.3, 0.9))
+        };
+        let card = Quad {
+            bounds: at(x, y, width, height),
+            ..card
+        };
+        if self.inset {
+            scene.insert_primitive(card);
+            scene.insert_primitive(shadow);
+        } else {
+            scene.insert_primitive(shadow);
+            scene.insert_primitive(card);
+        }
+    }
+}
+
+/// A window whose presents are compared with one another.
+struct Screen {
+    renderer: WgpuHeadlessRenderer,
+    atlas: Arc<WgpuAtlas>,
+    damage: DamageTracker,
+    shown: Option<image::RgbaImage>,
+}
+
+/// How much of the window one present changed, and how much of it was reported.
+#[derive(Clone, Copy, Debug)]
+struct Coverage {
+    changed: usize,
+    reported: usize,
+    rects: usize,
+    everything: bool,
+}
+
+impl Screen {
+    fn new() -> anyhow::Result<Self> {
+        Self::with_kill_switch(None)
+    }
+
+    fn with_kill_switch(value: Option<&str>) -> anyhow::Result<Self> {
+        let renderer = WgpuHeadlessRenderer::new()?;
+        Ok(Self {
+            atlas: renderer.core.atlas.clone(),
+            renderer,
+            damage: DamageTracker::new(true, value.map(OsStr::new)),
+            shown: None,
+        })
+    }
+
+    fn present(&mut self, ui: &Ui) -> anyhow::Result<Coverage> {
+        self.draw(&ui.scene(&self.atlas), device_size(SIZE.0, SIZE.1), true)
+    }
+
+    /// Draws a frame as `WgpuRenderer::draw` does and compares it with what was presented last.
+    fn draw(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        presented: bool,
+    ) -> anyhow::Result<Coverage> {
+        self.damage.record(scene, size, &self.atlas);
+        let rects = self.damage.rects();
+        let image = self.renderer.render_scene_to_image(scene, size)?;
+        let shown = self.shown.as_ref();
+        let shown = shown.filter(|shown| shown.dimensions() == image.dimensions());
+        assert!(shown.is_some() || rects.is_empty(), "{rects:?}");
+        assert!(rects.len() <= 8, "{rects:?}");
+
+        let (width, height) = image.dimensions();
+        // Only the edge of the window may cut the margin around a change off.
+        let strictly_inside = |x: u32, y: u32| {
+            rects.iter().any(|rect| {
+                let (right, bottom) = (rect.x + rect.w, rect.y + rect.h);
+                (rect.x < x || x == 0)
+                    && (rect.y < y || y == 0)
+                    && (x + 1 < right || (x + 1 == width && x < right))
+                    && (y + 1 < bottom || (y + 1 == height && y < bottom))
+            })
+        };
+        let mut changed = 0;
+        for (x, y, pixel) in image.enumerate_pixels() {
+            if shown.is_none_or(|shown| shown.get_pixel(x, y) != pixel) {
+                changed += 1;
+                assert!(
+                    rects.is_empty() || strictly_inside(x, y),
+                    "pixel ({x}, {y}) changed outside of {rects:?}"
+                );
+            }
+        }
+        let area = |rect: &wgpu::wgt::Rect<u32>| (rect.w * rect.h) as usize;
+        let everything = rects.is_empty();
+        let coverage = Coverage {
+            changed,
+            reported: match everything {
+                true => (width * height) as usize,
+                false => rects.iter().map(area).sum(),
+            },
+            rects: rects.len(),
+            everything,
+        };
+        if presented {
+            self.damage.presented();
+            self.shown = Some(image);
+        }
+        Ok(coverage)
+    }
+}
+
+#[test]
+fn every_changed_pixel_is_reported() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let image = image_tile(&screen.atlas, 1);
+    let base = Ui {
+        image: Some(image),
+        ..Ui::default()
+    };
+    assert!(screen.present(&base)?.everything, "nothing was shown yet");
+    let same = screen.present(&base)?;
+    assert_eq!((same.changed, same.reported, same.rects), (0, 1, 1));
+
+    type Change = fn(&mut Ui);
+    let changes: [(&str, Change); 17] = [
+        ("caret blink", |ui| ui.caret = false),
+        ("hover below text", |ui| ui.hovered_row = Some(3)),
+        ("text change", |ui| ui.words[5] = 3),
+        ("underline", |ui| ui.underlined = Some(false)),
+        ("wavy underline", |ui| ui.underlined = Some(true)),
+        ("shadow blur", |ui| ui.blur = 9.),
+        ("shadow without blur", |ui| ui.blur = 0.),
+        ("shadow color", |ui| {
+            ui.shadow_color = hsla(0.9, 0.9, 0.5, 0.8)
+        }),
+        ("inset shadow", |ui| ui.inset = true),
+        ("moved card", |ui| ui.card = (180.5, 130.25)),
+        ("card moved out of the window", |ui| ui.card = (290., 215.)),
+        ("clipped card", |ui| ui.card_clip = Some((40.5, 20.))),
+        ("card corners", |ui| ui.card_radius = 12.),
+        ("image gone", |ui| ui.image = None),
+        ("turned icon", |ui| ui.icon_angle = 0.7),
+        ("curve", |ui| ui.curve = 45.),
+        ("everything at once", |ui| {
+            ui.caret = false;
+            ui.hovered_row = Some(0);
+            ui.words[7] = 2;
+            ui.icon_angle = 2.;
+        }),
+    ];
+    for (name, change) in changes {
+        let mut ui = base.clone();
+        change(&mut ui);
+        for (direction, ui) in [("to", &ui), ("back from", &base)] {
+            let coverage = screen.present(ui)?;
+            println!("{direction} {name}: {coverage:?}");
+            assert!(coverage.changed > 0, "{name} shows");
+            assert!(!coverage.everything, "{name} is only a part of the window");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn small_changes_are_reported_tightly() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let base = Ui::default();
+    screen.present(&base)?;
+    let caret = screen.present(&Ui {
+        caret: false,
+        ..base.clone()
+    })?;
+    // 1.5 by 13 pixels, which touch 2 by 13, and one more on each side.
+    assert_eq!((caret.reported, caret.rects), (4 * 15, 1));
+
+    screen.present(&base)?;
+    let hover = Ui {
+        hovered_row: Some(3),
+        ..base.clone()
+    };
+    // The text of the row is now drawn after that of the others, which stays as it is.
+    for ui in [&hover, &base] {
+        let coverage = screen.present(ui)?;
+        assert!(coverage.reported <= 154 * 21, "{coverage:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_drawing_order_is_reported() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let base = Ui {
+        card: (60., 40.),
+        ..Ui::default()
+    };
+    screen.present(&base)?;
+    for card_below_text in [true, false] {
+        let coverage = screen.present(&Ui {
+            card_below_text,
+            ..base.clone()
+        })?;
+        assert!(coverage.changed > 0 && !coverage.everything, "{coverage:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_size_or_scale_is_reported() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let ui = Ui::default();
+    screen.present(&ui)?;
+    let scene = ui.scene(&screen.atlas);
+    for size in [device_size(300, 260), device_size(SIZE.0, SIZE.1)] {
+        assert!(screen.draw(&scene, size, true)?.everything);
+        assert!(!screen.draw(&scene, size, true)?.everything);
+    }
+    let scaled = Ui {
+        scale: 1.25,
+        ..ui.clone()
+    };
+    for ui in [&scaled, &ui] {
+        assert!(screen.present(ui)?.everything, "most of the window moved");
+        assert_eq!(screen.present(ui)?.changed, 0);
+    }
+    screen.damage.invalidate();
+    assert!(
+        screen.present(&ui)?.everything,
+        "a surface that was replaced"
+    );
+    Ok(())
+}
+
+#[test]
+fn what_a_failed_present_would_have_shown_is_reported_later() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let base = Ui::default();
+    screen.present(&base)?;
+    let size = device_size(SIZE.0, SIZE.1);
+    let changes = [
+        Ui {
+            caret: false,
+            ..base.clone()
+        },
+        Ui {
+            words: [9; 8],
+            ..base.clone()
+        },
+        Ui {
+            icon_angle: 1.,
+            ..base.clone()
+        },
+    ];
+    for ui in &changes {
+        let scene = ui.scene(&screen.atlas);
+        screen.draw(&scene, size, false)?;
+    }
+    let last = screen.present(&changes[2])?;
+    assert!(last.changed > 0 && !last.everything, "{last:?}");
+    assert_eq!(screen.present(&changes[2])?.changed, 0);
+
+    // A first present that fails leaves everything to the next one.
+    let mut screen = Screen::new()?;
+    let scene = base.scene(&screen.atlas);
+    for presented in [false, false, true] {
+        assert!(screen.draw(&scene, size, presented)?.everything);
+    }
+    assert!(!screen.draw(&scene, size, true)?.everything);
+    Ok(())
+}
+
+#[test]
+fn atlas_changes_behind_the_same_scene_are_reported() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let size = device_size(SIZE.0, SIZE.1);
+    let atlas = screen.atlas.clone();
+    // Keeps the texture alive while the other image is gone.
+    image_tile(&atlas, 3);
+    let first = image_tile(&atlas, 1);
+    let ui = Ui {
+        image: Some(first),
+        ..Ui::default()
+    };
+    screen.present(&ui)?;
+
+    // Another image takes the place of the first one, so its sprite is the same.
+    atlas.remove(&image_key(1));
+    let second = image_tile(&atlas, 2);
+    assert_eq!(
+        (second.texture_id, second.bounds),
+        (first.texture_id, first.bounds),
+        "the atlas reuses the place"
+    );
+    let ui = Ui {
+        image: Some(AtlasTile {
+            tile_id: first.tile_id,
+            ..second
+        }),
+        ..ui
+    };
+    let replaced = screen.present(&ui)?;
+    assert!(replaced.changed > 0 && !replaced.everything, "{replaced:?}");
+    assert_eq!(screen.present(&ui)?.changed, 0);
+
+    // A sprite whose texture is released isn't drawn any more.
+    let stale = ui.scene(&atlas);
+    atlas.remove(&image_key(2));
+    atlas.remove(&image_key(3));
+    let released = screen.draw(&stale, size, true)?;
+    assert!(released.changed > 0 && released.everything, "{released:?}");
+
+    // Glyphs that are evicted may have others in their place.
+    let ui = Ui { image: None, ..ui };
+    screen.present(&ui)?;
+    assert!(!screen.present(&ui)?.everything);
+    let generation = atlas.generation();
+    atlas.evict_unused(2);
+    assert_ne!(atlas.generation(), generation);
+    let words = [30, 31, 32, 33, 34, 35, 36, 37];
+    assert!(screen.present(&Ui { words, ..ui })?.everything);
+    Ok(())
+}
+
+#[test]
+fn the_kill_switch_reports_everything() -> anyhow::Result<()> {
+    let mut screen = Screen::with_kill_switch(Some("1"))?;
+    let mut ui = Ui::default();
+    for _ in 0..4 {
+        ui.caret = !ui.caret;
+        assert!(screen.present(&ui)?.everything);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_vulkan_presents_in_parts() -> anyhow::Result<()> {
+    let renderer = WgpuHeadlessRenderer::new()?;
+    let backend = renderer.core.adapter_info.backend;
+    let supported = renderer.context.supports_partial_present();
+    println!("{backend:?} presents in parts: {supported}");
+    assert!(backend == wgpu::Backend::Vulkan || !supported);
+    assert!(!WgpuContext::new_noop()?.supports_partial_present());
+    Ok(())
+}
+
+#[test]
+fn random_changes_and_failed_presents_are_reported() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let atlas = screen.atlas.clone();
+    let images = [
+        None,
+        Some(image_tile(&atlas, 1)),
+        Some(image_tile(&atlas, 2)),
+    ];
+    // A linear congruential generator, so that every run is the same.
+    let mut state = 0x2545_f491_u64;
+    let mut random = |limit: u32| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as u32 % limit
+    };
+    let mut ui = Ui::default();
+    let (mut changed, mut partial) = (0, 0);
+    const FRAMES: usize = 400;
+    for _ in 0..FRAMES {
+        for _ in 0..random(3) {
+            match random(14) {
+                0 => ui.caret = !ui.caret,
+                1 => ui.hovered_row = Some(random(9) as usize).filter(|row| *row < 8),
+                2 => ui.words[random(8) as usize] = random(12),
+                3 => ui.words.swap(random(8) as usize, random(8) as usize),
+                4 => ui.underlined = [None, Some(false), Some(true)][random(3) as usize],
+                5 => ui.blur = random(20) as f32 / 2.,
+                6 => ui.shadow_color.a = random(10) as f32 / 10.,
+                7 => ui.inset = !ui.inset,
+                8 => {
+                    ui.card = (
+                        random(1400) as f32 / 4. - 40.,
+                        random(1000) as f32 / 4. - 30.,
+                    )
+                }
+                9 => {
+                    let clip = (random(300) as f32 / 4., random(200) as f32 / 4.);
+                    ui.card_clip = Some(clip).filter(|clip| clip.0 > 20.);
+                }
+                10 => ui.card_below_text = !ui.card_below_text,
+                11 => ui.image = images[random(3) as usize],
+                12 => ui.icon_angle = random(700) as f32 / 100.,
+                _ => ui.curve = random(80) as f32,
+            }
+        }
+        let scene = ui.scene(&atlas);
+        let presented = random(5) > 0;
+        let coverage = screen.draw(&scene, device_size(SIZE.0, SIZE.1), presented)?;
+        changed += usize::from(coverage.changed > 0);
+        partial += usize::from(!coverage.everything);
+    }
+    println!("{FRAMES} frames: {changed} changed something, {partial} were reported in parts");
+    assert!(changed > FRAMES / 3 && partial > FRAMES / 2);
+    Ok(())
+}
+
+#[test]
+fn a_steady_frame_is_compared_without_allocating() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let base = Ui::default();
+    let base_scene = base.scene(&screen.atlas);
+    let hover = Ui {
+        caret: false,
+        hovered_row: Some(1),
+        ..base
+    };
+    let scenes = [base_scene, hover.scene(&screen.atlas)];
+    let size = device_size(SIZE.0, SIZE.1);
+    for scene in scenes.iter().cycle().take(6) {
+        screen.draw(scene, size, true)?;
+    }
+    let allocated = allocated_by(|| {
+        for scene in scenes.iter().cycle().take(50) {
+            screen.damage.record(scene, size, &screen.atlas);
+            assert!(!screen.damage.rects().is_empty());
+            screen.damage.presented();
+        }
+    });
+    assert_eq!(allocated, Allocated::default());
+    Ok(())
+}

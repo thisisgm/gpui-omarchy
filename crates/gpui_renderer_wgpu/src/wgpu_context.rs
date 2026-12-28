@@ -2,6 +2,7 @@
 use crate::HeadlessBackend;
 #[cfg(not(target_family = "wasm"))]
 use crate::pipeline_cache::DiskPipelineCache;
+use crate::wgpu_renderer::SharedPipelines;
 #[cfg(not(target_family = "wasm"))]
 use crate::wgpu_renderer::configure_surface_checked;
 #[cfg(not(target_family = "wasm"))]
@@ -23,9 +24,7 @@ pub(crate) struct PrewarmedVulkanDevice {
     dual_source_blending: bool,
     color_texture_format: TextureFormat,
     errors: Arc<DeviceErrorState>,
-    pipeline_cache: Option<Arc<DiskPipelineCache>>,
-    storage_shader: Option<Arc<wgpu::ShaderModule>>,
-    prewarmed_pipelines: Option<crate::wgpu_renderer::PrewarmedPipelines>,
+    pipelines: Arc<SharedPipelines>,
     single_hardware_gpu: bool,
 }
 
@@ -55,12 +54,7 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
-    #[cfg(not(target_family = "wasm"))]
-    pipeline_cache: Option<Arc<DiskPipelineCache>>,
-    #[cfg(not(target_family = "wasm"))]
-    storage_shader: Option<Arc<wgpu::ShaderModule>>,
-    #[cfg(not(target_family = "wasm"))]
-    prewarmed_pipelines: Arc<Mutex<Option<crate::wgpu_renderer::PrewarmedPipelines>>>,
+    pipelines: Arc<SharedPipelines>,
 }
 
 /// Errors reported by wgpu's device-wide callbacks.
@@ -421,62 +415,58 @@ impl WgpuContext {
         let info = adapter.get_info();
         log::info!("Selected GPU adapter: {:?} ({:?})", info.name, info.backend);
         let backend = WgpuBackend::Native(info.backend);
-        let pipeline_cache = if !Self::requires_texture_instance_data(&adapter) {
+        let uses_texture = Self::requires_texture_instance_data(&adapter);
+        let pipeline_cache = if !uses_texture {
             DiskPipelineCache::load(&device, &info, crate::wgpu_renderer::STORAGE_BUFFER_SHADERS)
         } else {
             None
         };
+        let device = Arc::new(device);
+        let pipelines = Arc::new(SharedPipelines::new(
+            Arc::clone(&device),
+            uses_texture,
+            pipeline_cache,
+        ));
 
         Self {
             instance,
             adapter,
-            device: Arc::new(device),
+            device,
             queue: Arc::new(queue),
             backend,
             dual_source_blending,
             color_texture_format,
             errors,
-            pipeline_cache,
-            storage_shader: None,
-            prewarmed_pipelines: Arc::new(Mutex::new(None)),
+            pipelines,
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn pipeline_cache_arc(&self) -> Option<Arc<DiskPipelineCache>> {
-        self.pipeline_cache.clone()
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn storage_shader_module(&self) -> Option<&wgpu::ShaderModule> {
-        self.storage_shader.as_deref()
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn storage_shader_arc(&self) -> Option<Arc<wgpu::ShaderModule>> {
-        self.storage_shader.clone()
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn take_prewarmed_pipelines(
-        &self,
-        target_format: wgpu::TextureFormat,
-        alpha_mode: wgpu::CompositeAlphaMode,
-        uses_texture_instance_data: bool,
-        depth_prepass: bool,
-    ) -> Option<crate::wgpu_renderer::PrewarmedPipelines> {
-        if uses_texture_instance_data || depth_prepass {
-            return None;
+    /// The same device, with none of the pipelines that were built for it.
+    #[cfg(test)]
+    pub(crate) fn with_own_pipelines(&self) -> Self {
+        let uses_texture = Self::requires_texture_instance_data(&self.adapter);
+        let pipelines = SharedPipelines::new(Arc::clone(&self.device), uses_texture, None);
+        Self {
+            pipelines: Arc::new(pipelines),
+            ..self.clone()
         }
-        let mut slot = self.prewarmed_pipelines.lock();
-        if slot
-            .as_ref()
-            .is_some_and(|p| p.matches(target_format, alpha_mode))
-        {
-            slot.take()
-        } else {
-            None
+    }
+
+    /// The pipelines that every renderer on this device draws with.
+    pub(crate) fn pipelines(&self) -> &Arc<SharedPipelines> {
+        &self.pipelines
+    }
+
+    /// Whether a present can tell the compositor which parts of the window changed.
+    pub(crate) fn supports_partial_present(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        // SAFETY: the device is only asked for its extensions.
+        if let Some(device) = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() } {
+            return device
+                .enabled_device_extensions()
+                .contains(&c"VK_KHR_incremental_present");
         }
+        false
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -556,9 +546,7 @@ impl WgpuContext {
                 dual_source_blending: ready.dual_source_blending,
                 color_texture_format: ready.color_texture_format,
                 errors: ready.errors,
-                pipeline_cache: ready.pipeline_cache,
-                storage_shader: ready.storage_shader,
-                prewarmed_pipelines: Arc::new(Mutex::new(ready.prewarmed_pipelines)),
+                pipelines: ready.pipelines,
             },
             surface_cfg,
             configured_now,
@@ -683,15 +671,21 @@ impl WgpuContext {
             device.limits(),
         );
 
+        let device = Arc::new(device);
+        let pipelines = Arc::new(SharedPipelines::new(
+            Arc::clone(&device),
+            Self::requires_texture_instance_data(&adapter),
+        ));
         let context = Self {
             instance,
             adapter,
-            device: Arc::new(device),
+            device,
             queue: Arc::new(queue),
             backend,
             dual_source_blending,
             color_texture_format,
             errors,
+            pipelines,
         };
         Ok(PreparedWebGraphics { context, surface })
     }
@@ -828,27 +822,23 @@ impl WgpuContext {
                         )
                     })
                     .flatten();
-                let storage_shader = (!uses_texture)
-                    .then(|| Arc::new(crate::wgpu_renderer::create_storage_shader_module(&device)));
-                let prewarmed_pipelines = storage_shader.as_deref().map(|shader| {
-                    crate::wgpu_renderer::PrewarmedPipelines::build(
-                        &device,
-                        shader,
-                        pipeline_cache.as_deref(),
-                        wgpu::TextureFormat::Bgra8Unorm,
-                        wgpu::CompositeAlphaMode::PreMultiplied,
-                    )
-                });
+                let device = Arc::new(device);
+                let pipelines = Arc::new(SharedPipelines::new(
+                    Arc::clone(&device),
+                    uses_texture,
+                    pipeline_cache,
+                ));
+                if !uses_texture {
+                    pipelines.prewarm();
+                }
                 Some(PrewarmedVulkanDevice {
                     adapter,
-                    device: Arc::new(device),
+                    device,
                     queue: Arc::new(queue),
                     dual_source_blending,
                     color_texture_format,
                     errors,
-                    pipeline_cache,
-                    storage_shader,
-                    prewarmed_pipelines,
+                    pipelines,
                     single_hardware_gpu,
                 })
             });

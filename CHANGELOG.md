@@ -27,3 +27,6 @@
 - `App::on_memory_warning` works on Linux. It follows the kernel's pressure stall information for the system and for the app's own cgroup if that has a limit, or `MemAvailable` where the kernel has none. A cgroup that is removed doesn't count as low memory.
 - An app update no longer allocates when it ends, so an idle window allocates nothing.
 - `gpui_devtools::Host::set_visibility` hides a window or shows it again.
+- With Vulkan, a present tells the compositor which parts of the window changed, in up to 8 rectangles, if the driver has `VK_KHR_incremental_present`. `GPUI_DISABLE_PARTIAL_DAMAGE=1` turns this off.
+- Glyphs and icons take 24 bytes each on their way to the GPU instead of 112, unless they are transformed, have a fractional size, or share a batch with more than 64 combinations of color and content mask.
+- Windows of an app share their GPU pipelines, so only the first window of a kind compiles them.
