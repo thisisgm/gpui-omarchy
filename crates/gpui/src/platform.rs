@@ -1,4 +1,5 @@
 mod app_menu;
+mod headless;
 mod keyboard;
 mod keystroke;
 mod platform_info;
@@ -83,6 +84,7 @@ use strum::EnumIter;
 use uuid::Uuid;
 
 pub use app_menu::*;
+pub use headless::HeadlessWindows;
 pub use keyboard::*;
 pub use keystroke::*;
 
@@ -311,7 +313,7 @@ impl GraphicalEnvironment {
 /// A display mode for [`App::request_windowing`] to switch to.
 #[derive(Clone, Debug)]
 pub enum WindowingRequest {
-    /// No display server. Windows lay out and handle input but draw nothing.
+    /// No display server. Windows lay out and run frames but show nothing.
     Headless,
     /// Connected to the display server that the environment names.
     Windowed(GraphicalEnvironment),
@@ -386,7 +388,7 @@ bitflags::bitflags! {
         const WAYLAND = 1 << 0;
         /// Connected to an X server.
         const X11 = 1 << 1;
-        /// No display server. Windows lay out and handle input but draw nothing.
+        /// No display server. Windows lay out and run frames but show nothing.
         const HEADLESS = 1 << 2;
     }
 }

@@ -17,6 +17,10 @@ pub fn application() -> gpui::Application {
     gpui::Application::with_platform(current_platform(false))
 }
 
+/// Returns an app that runs without a display server.
+///
+/// Its windows lay out, shape text and run frames on a timer, but show nothing and receive no
+/// input from the system. Send them input with [`gpui::Window::dispatch_event`].
 pub fn headless() -> gpui::Application {
     gpui::Application::with_platform(current_platform(true))
 }

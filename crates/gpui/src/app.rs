@@ -1474,11 +1474,12 @@ impl App {
 
     /// Switches the platform between headless and windowed modes.
     ///
-    /// On Linux, headless means no display server: windows opened afterwards lay out and handle
-    /// input but draw nothing. Windowed, the platform connects to the display server the
-    /// environment names. On macOS, the modes set the [`ActivationPolicy`]: headless is
-    /// `Accessory` (no Dock icon or menu bar) and windowed is `Regular`. Switching to windowed
-    /// doesn't activate the app: call [`App::activate`] for that.
+    /// On Linux, headless means no display server: windows opened afterwards lay out and run
+    /// frames on a timer but show nothing and receive no input from the system. Use
+    /// [`Window::dispatch_event`] to send them input. Windowed, the platform connects to the
+    /// display server the environment names. On macOS, the modes set the [`ActivationPolicy`]:
+    /// headless is `Accessory` (no Dock icon or menu bar) and windowed is `Regular`. Switching to
+    /// windowed doesn't activate the app: call [`App::activate`] for that.
     ///
     /// The returned task resolves once the switch has been applied. It fails if the platform is
     /// already in the requested mode (switching to another display server means going headless

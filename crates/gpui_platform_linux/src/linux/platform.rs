@@ -33,15 +33,14 @@ use gpui_util::{ResultExt as _, collections::FxHashMap, new_std_command};
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
-    Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
-    select_backend,
+    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
 };
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, Keymap, Menu, MenuItem, OwnedMenu,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState,
+    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, px};
@@ -386,6 +385,14 @@ pub(crate) fn take_startup_environment_before_threads() {
     process_startup_environment();
 }
 
+fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
+    let common = common.borrow();
+    DisplayConnection::Headless(HeadlessWindows::new(
+        common.foreground_executor.clone(),
+        common.background_executor.clone(),
+    ))
+}
+
 impl LinuxPlatform {
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
@@ -397,6 +404,7 @@ impl LinuxPlatform {
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
         let common = Rc::new(RefCell::new(common));
+        let connection = headless_connection(&common);
         let loop_handle = event_loop.handle();
         LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
             .expect("failed to register Linux event sources");
@@ -404,7 +412,7 @@ impl LinuxPlatform {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
-            connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            connection: RefCell::new(connection),
             allowed_modes,
             initial_windowing: RefCell::new(None),
             startup_environment: RefCell::new(Some(startup)),
@@ -552,7 +560,7 @@ impl LinuxPlatform {
         } else {
             match mode {
                 WindowingRequest::Headless => {
-                    self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+                    self.replace_connection(headless_connection(&self.common));
                     Ok(())
                 }
                 WindowingRequest::Windowed(environment) => {
@@ -625,7 +633,7 @@ impl LinuxPlatform {
 
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
-        self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+        self.replace_connection(headless_connection(&self.common));
     }
 }
 
@@ -894,7 +902,10 @@ impl Platform for LinuxPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        self.connection.borrow().open_window(handle, options)
+        let appearance = self.window_appearance();
+        self.connection
+            .borrow()
+            .open_window(handle, options, appearance)
     }
 
     fn open_url(&self, url: &str) {
@@ -2651,9 +2662,13 @@ mod tests {
 mod display_mode_tests {
     use std::{cell::Cell, process::Command};
 
-    #[cfg(feature = "wayland")]
-    use gpui::{AppContext as _, Context, IntoElement, Render, Window, WindowOptions};
-    use gpui::{Application, AsyncApp, QuitMode};
+    use futures::{StreamExt as _, channel::mpsc};
+    use gpui::{
+        AppContext as _, Application, AsyncApp, Bounds, Context, IntoElement, QuitMode, Render,
+        Size, Window, WindowBounds, WindowOptions, point, size,
+    };
+    #[cfg(not(any(feature = "wayland", feature = "x11")))]
+    use gpui::{Pixels, px};
 
     use super::*;
 
@@ -2743,6 +2758,73 @@ mod display_mode_tests {
                         ))
                     });
                     assert_error_contains(attach.await, "failed to connect to Wayland compositor");
+                })
+            },
+        );
+    }
+
+    /// Reports the viewport size of every render.
+    struct SizeReporter(mpsc::UnboundedSender<Size<Pixels>>);
+
+    impl Render for SizeReporter {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.unbounded_send(window.viewport_size()).ok();
+            gpui::Empty
+        }
+    }
+
+    #[test]
+    fn headless_windows_run_frames_and_resize() {
+        run_scenario(
+            "headless_windows_run_frames_and_resize",
+            WindowingModes::HEADLESS,
+            |cx| {
+                Box::pin(async move {
+                    let initial = size(px(300.), px(200.));
+                    let bounds = Bounds::new(point(px(10.), px(20.)), initial);
+                    let (renders, mut rendered) = mpsc::unbounded();
+                    let window = cx
+                        .update(|cx| {
+                            let options = WindowOptions {
+                                window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                                ..Default::default()
+                            };
+                            cx.open_window(options, |_, cx| cx.new(|_| SizeReporter(renders)))
+                        })
+                        .await
+                        .expect("headless mode opens headless windows");
+                    assert_eq!(rendered.next().await, Some(initial));
+                    window
+                        .update(cx, |_, window, cx| {
+                            assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(bounds));
+                            assert_eq!(window.appearance(), cx.window_appearance());
+                        })
+                        .expect("the window is open");
+
+                    // A callback scheduled from a frame needs a frame of its own.
+                    let (send, second_frame) = oneshot::channel();
+                    window
+                        .update(cx, |_, window, _| {
+                            window.on_next_frame(move |window, _| {
+                                window.on_next_frame(move |_, _| {
+                                    send.send(()).ok();
+                                });
+                            });
+                        })
+                        .expect("the window is open");
+                    second_frame.await.expect("the second frame ran");
+
+                    while rendered.try_recv().is_ok() {}
+                    window
+                        .update(cx, |_, _, cx| cx.notify())
+                        .expect("the window is open");
+                    assert_eq!(rendered.next().await, Some(initial));
+
+                    let resized = size(px(500.), px(400.));
+                    window
+                        .update(cx, |_, window, _| window.resize(resized))
+                        .expect("the window is open");
+                    assert_eq!(rendered.next().await, Some(resized));
                 })
             },
         );
