@@ -425,7 +425,9 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - [#384](https://github.com/zed-industries/gpui/pull/384) by Punith Reddy and Lukas Wirth clamps a scroll offset when the
   scroll event arrives, so the next render reads a valid offset.
 - [#755](https://github.com/zed-industries/gpui/pull/755) by Fardad Mohammadi and Lukas Wirth applies a list's scroll
-  events in order between paints. `ScrollDelta::coalesce` is deprecated.
+  events in order between paints. `ScrollDelta::coalesce` is deprecated. The
+  fork ends the scroll handler's `visible_range` at the last painted row, so
+  padding, a short list, or an empty list never adds a row past the end.
 - [#811](https://github.com/zed-industries/gpui/pull/811) by Lukas Wirth takes scroll padding from the resolved layout, so
   percentage padding uses the width of the containing block. The fork records
   the element being prepainted in `Window::with_prepaint_layout`.
@@ -434,7 +436,7 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 
 ### Accessibility
 
-- [#321](https://github.com/zed-industries/gpui/pull/321) by 肆意妄为 adds `aria_disabled`.
+- [#321](https://github.com/zed-industries/gpui/pull/321) by @wangdiandao adds `aria_disabled`.
 - [#539](https://github.com/zed-industries/gpui/pull/539) by Alex Nikolaev converts the 1-based `aria_position_in_set` to
   AccessKit's 0-based index.
 - [#638](https://github.com/zed-industries/gpui/pull/638) by Koimsurai gives the root node the bounds of the window. The

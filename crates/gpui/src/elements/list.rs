@@ -888,13 +888,21 @@ impl StateInner {
     fn visible_range(
         items: &SumTree<ListItem>,
         height: Pixels,
+        padding: &Edges<Pixels>,
         scroll_top: &ListOffset,
     ) -> Range<usize> {
+        // Like `prepaint_items`, which paints no rows when the padding fills the list.
+        if height <= padding.top + padding.bottom {
+            return scroll_top.item_ix..scroll_top.item_ix;
+        }
         let mut cursor = items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
-        let start_y = cursor.start().height + scroll_top.offset_in_item;
-        cursor.seek_forward(&Height(start_y + height), Bias::Left);
-        scroll_top.item_ix..cursor.start().count + 1
+        // Rows start below the top padding.
+        let end_y = cursor.start().height + scroll_top.offset_in_item + height - padding.top;
+        cursor.seek_forward(&Height(end_y), Bias::Left);
+        // Past the last row there is no item, and the start already counts them all.
+        let last_row = usize::from(cursor.item().is_some());
+        scroll_top.item_ix..cursor.start().count + last_row
     }
 
     fn scroll(
@@ -929,7 +937,7 @@ impl StateInner {
         }
 
         if let Some(handler) = self.scroll_handler.as_mut() {
-            let visible_range = Self::visible_range(&self.items, height, scroll_top);
+            let visible_range = Self::visible_range(&self.items, height, &padding, scroll_top);
             handler(
                 &ListScrollEvent {
                     visible_range,
@@ -1750,6 +1758,7 @@ mod test {
 
     use gpui::{ScrollDelta, ScrollEvent};
     use std::cell::{Cell, RefCell};
+    use std::ops::Range;
     use std::rc::Rc;
 
     use crate::{
@@ -1930,6 +1939,42 @@ mod test {
                 assert_eq!(-state.scroll_px_offset_for_scrollbar().y, px(expected_top));
             }
         }
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_range_stops_at_last_row_above_bottom_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
+        let events = record_scroll_ranges(&state);
+        draw_painted_list(&state, [0., 20.], |_| 20., cx);
+        for (dy, expected) in [(-120., 6..10), (20., 5..10), (-20., 6..10)] {
+            simulate_scroll(dy, cx);
+            let (range, count) = events.take().unwrap();
+            assert_eq!(range, expected);
+            assert!(range.end <= count);
+        }
+        let painted = draw_painted_list(&state, [0., 20.], |_| 20., cx);
+        assert_eq!(painted_rows(&painted), [6, 7, 8, 9]);
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_range_matches_painted_rows(cx: &mut TestAppContext) {
+        assert_scroll_ranges_match_paint(10, &[[0., 0.], [20., 0.], [0., 20.], [20., 20.]], cx);
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_range_of_short_list(cx: &mut TestAppContext) {
+        assert_scroll_ranges_match_paint(2, &[[0., 0.], [20., 20.]], cx);
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_range_of_empty_list(cx: &mut TestAppContext) {
+        assert_scroll_ranges_match_paint(0, &[[0., 0.], [20., 20.]], cx);
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_range_is_empty_when_padding_fills_list(cx: &mut TestAppContext) {
+        assert_scroll_ranges_match_paint(10, &[[120., 0.], [50., 50.]], cx);
     }
 
     #[gpui::test]
@@ -4046,6 +4091,57 @@ mod test {
         assert!(!state.is_following_tail());
         draw(cx);
         assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+    }
+
+    /// Scrolls down and back up, and compares each reported range with the next paint.
+    fn assert_scroll_ranges_match_paint(
+        count: usize,
+        paddings: &[[f32; 2]],
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            for &padding in paddings {
+                let state = ListState::new(count, alignment, px(200.));
+                let events = record_scroll_ranges(&state);
+                draw_painted_list(&state, padding, |_| 20., cx);
+                state.scroll_to(list_offset(0, 0.));
+                draw_painted_list(&state, padding, |_| 20., cx);
+                for dy in [-20., -10., -300., 10., 300.] {
+                    simulate_scroll(dy, cx);
+                    let (range, event_count) = events.take().unwrap();
+                    let painted = draw_painted_list(&state, padding, |_| 20., cx);
+                    assert_eq!(event_count, count);
+                    assert_eq!(
+                        range.clone().collect::<Vec<_>>(),
+                        painted_rows(&painted),
+                        "{alignment:?}, padding {padding:?}, delta {dy}"
+                    );
+                    assert!(range.start <= range.end && range.end <= count);
+                }
+            }
+        }
+    }
+
+    fn record_scroll_ranges(state: &ListState) -> Rc<Cell<Option<(Range<usize>, usize)>>> {
+        let events = Rc::new(Cell::new(None));
+        state.set_scroll_handler({
+            let events = events.clone();
+            move |event, _, _| events.set(Some((event.visible_range.clone(), event.count)))
+        });
+        events
+    }
+
+    fn simulate_scroll(dy: f32, cx: &mut VisualTestContext) {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        });
+    }
+
+    fn painted_rows(painted: &[(usize, Pixels, Pixels)]) -> Vec<usize> {
+        painted.iter().map(|row| row.0).collect()
     }
 
     fn draw_painted_list(

@@ -735,14 +735,14 @@ mod tests {
         let mut active = checkout();
         let mut idle = checkout();
         for wrapper in [&mut active, &mut idle] {
-            wrapper.char_widths.other.insert('界', px(99.));
+            wrapper.char_widths.other.insert('\u{754c}', px(99.));
         }
         drop(idle);
-        assert_eq!(checkout().width_for_char('界'), px(99.));
+        assert_eq!(checkout().width_for_char('\u{754c}'), px(99.));
         system.add_fonts(Vec::new()).unwrap();
         assert!(system.wrapper_pool.lock().is_empty());
         let mut fresh = checkout();
-        assert_eq!(fresh.width_for_char('界'), px(6.));
+        assert_eq!(fresh.width_for_char('\u{754c}'), px(6.));
         drop(active);
         assert!(system.wrapper_pool.lock().is_empty());
     }
