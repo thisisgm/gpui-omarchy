@@ -28,7 +28,7 @@ run_gate() {
 # The slim build must not pull the portal stack back in through zbus 6.
 # shellcheck disable=SC2317 # invoked indirectly through run_gate
 check_slim_zbus() {
-    ! cargo tree --locked -p gpui_platform --no-default-features --features "$slim_features" -i zbus@6.6.0 >/dev/null 2>&1
+    ! cargo tree --locked -p gpui_platform --no-default-features --features "$slim_features" -i zbus@6 >/dev/null 2>&1
 }
 
 run_gate cargo fmt --check
@@ -45,8 +45,9 @@ run_gate cargo test --workspace --locked --features "$ci_features" --doc
 if command -v cargo-deny >/dev/null 2>&1; then
     printf 'LICENSE BASELINE: see ci/LICENSE-BASELINE.md.\n'
     run_gate cargo deny check licenses
+    run_gate cargo deny check advisories
 else
-    printf 'SKIP: cargo-deny is not installed; license check did not run.\n'
+    printf 'SKIP: cargo-deny is not installed; license and advisory checks did not run.\n'
 fi
 
 exit "$status"

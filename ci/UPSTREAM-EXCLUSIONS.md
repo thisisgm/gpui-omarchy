@@ -29,13 +29,15 @@ replacement named by `clippy.toml` cannot preserve. The child-process tests in
 `ci/check.sh` runs, in order: `cargo fmt --check`; workspace Clippy with all
 targets; Clippy on `gpui_platform` with `--no-default-features` and
 `wayland,x11,font-kit,multithreaded`; a check that this slim build does not
-resolve `zbus` 6.6.0; the fixed item size integration test; the workspace tests;
+resolve `zbus` 6.x; the fixed item size integration test; the workspace tests;
 the `gpui_platform_linux` library tests with `--no-default-features` and
 `wayland,x11,font-kit`; and the workspace doctests. Test gates export
 `GPUI_LEAK_DETECTION=1`, which `crates/gpui/build.rs` turns into
 `cfg(gpui_leak_detection)`.
 
-## License check
+## Dependency checks
+
+When `cargo-deny` is installed, `ci/check.sh` runs the license and advisory checks.
 
 `cargo deny check licenses` rejects 15 crates under `Unicode-3.0` that the 0.3.0
 import brings in through `icu_segmenter`: `icu_collections`, `icu_locale_core`,
