@@ -44,6 +44,7 @@ pub(crate) struct TestWindowState {
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
+    subpixel_rendering_supported: bool,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
@@ -159,6 +160,7 @@ impl TestWindow {
             hit_test_window_control_callback: None,
             input_callback: None,
             active_status_change_callback: None,
+            subpixel_rendering_supported: false,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
             hover_status_change_callback: None,
@@ -404,6 +406,12 @@ impl TestWindow {
             lock.bounds.size
         };
         self.simulate_resize(size);
+    }
+
+    /// Simulates a display whose subpixel layout the window knows, so text may be drawn with
+    /// subpixel antialiasing. Windows start without one, which keeps text grayscale.
+    pub fn simulate_subpixel_rendering_support(&self, supported: bool) {
+        self.0.lock().subpixel_rendering_supported = supported;
     }
 
     /// How many native views are attached to the window.
@@ -699,7 +707,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        false
+        self.0.lock().subpixel_rendering_supported
     }
 
     fn get_title(&self) -> String {

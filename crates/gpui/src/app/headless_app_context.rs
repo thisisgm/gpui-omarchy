@@ -138,6 +138,17 @@ impl HeadlessAppContext {
         test_window(&self.app, window).simulate_scale_factor_change(scale_factor);
     }
 
+    /// Simulates whether the window's display has a known subpixel layout, see
+    /// [`TestWindow::simulate_subpixel_rendering_support`](crate::TestWindow::simulate_subpixel_rendering_support).
+    /// Text already painted changes when the window is next refreshed.
+    pub fn simulate_window_subpixel_rendering_support(
+        &mut self,
+        window: AnyWindowHandle,
+        supported: bool,
+    ) {
+        test_window(&self.app, window).simulate_subpixel_rendering_support(supported);
+    }
+
     /// Advances the simulated clock.
     pub fn advance_clock(&self, duration: Duration) {
         self.dispatcher.advance_clock(duration);

@@ -2324,6 +2324,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_visual_tests"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "gpui_platform",
+ "gpui_renderer_wgpu",
+ "gpui_visual_tests",
+ "image",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
