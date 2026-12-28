@@ -671,3 +671,48 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   workflow of the visual tests, and their Arabic, Devanagari, CJK, and
   placeholder fonts. No scene shows joined Arabic letters, Devanagari clusters,
   or CJK text.
+
+## Wave 2B devtools
+
+`crates/gpui_devtools` is the fork's own, with no upstream counterpart. Nothing
+depends on it, and it adds only itself to `Cargo.lock`. Its
+[README](crates/gpui_devtools/README.md) describes the rules, flags, and
+methods. Without its `test-support` feature it depends on no GPUI crate.
+
+### Changes to `gpui`
+
+All of these need `test-support` or the `devtools` feature. A release build
+without either has neither the methods nor the state behind them.
+
+- `Window::rendered_texts` returns the text of the last frame: each shaped line
+  with its font size, the painted bounds of its rows, and its clip. It is
+  recorded only while `Window::set_a11y_inspected` is on.
+- `Scene::non_finite_bounds` lists primitives painted at a position or size that
+  is not finite. Most of them are culled, so the scene does not show them.
+- `Window::rendered_frame_id` identifies the last frame.
+- `Window::perform_a11y_action` acts on a node as assistive technology would.
+- `HeadlessAppContext::test_window`, with `test-support` only, returns the test
+  window behind a handle, to resize it or change its appearance.
+
+### What the crate does
+
+- `FrameLinter` has 15 rules over the accessibility tree, scene, hitboxes,
+  text, and pixels of a frame. `LowContrast` measures rendered pixels, not
+  declared colors. A rule that could not run is reported as skipped.
+- `FrameTape` and `CountingAlloc` hold frames to an allocation budget.
+- `FractionalTextSystem` measures text without fonts, in exact fractions.
+- `Harness` adds the `--gpui-*` flags to an app. It runs on `TestPlatform` with
+  a virtual clock, never changes the environment, and closes its windows on
+  success and on failure.
+- The inspector's socket gets mode 0600 before it is bound, so its file never
+  has another mode. Its path is opened with `RESOLVE_NO_SYMLINKS`, and only the
+  file that was bound is removed on exit.
+
+### Known limits
+
+- GPUI allocates once, 24 bytes, each time an app update clears the element
+  arena (`Arena::force_clear`). An idle window therefore cannot reach zero
+  allocations. The tests hold it to that one, and prove the zero budget by
+  replaying a real scene. This is older than the change and is not fixed here.
+- The tools drive windows of the test platform. They do not attach to a window
+  on a real display.
