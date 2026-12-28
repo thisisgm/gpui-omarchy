@@ -580,3 +580,79 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - [#914](https://github.com/zed-industries/gpui/pull/914) by zzwong is already covered. The fork records each Wayland drag
   position while the dropped data is still being read, and
   `pending_read_retains_latest_motion` tests it.
+
+## Wave 2A headless windows, visual tests, and frame inspection
+
+### Headless windows
+
+- [#960](https://github.com/zed-industries/gpui/pull/960) by Lukas Wirth gives headless Linux apps `HeadlessWindows`: windows
+  that tick frames on a coalesced 60 Hz timer, report resizes, keep their
+  window mode, and use the platform's appearance. They replace the fork's inert
+  headless window. Their scale factor is always 1.
+- [#998](https://github.com/zed-industries/gpui/pull/998) by Lukas Wirth adds two features.
+  `headless-renderer` gates offscreen drawing without `test-support` and is off
+  by default. `text-system` shapes text in headless apps without `wayland` or
+  `x11`, which already include it. The Linux platform crate now also builds
+  with no backend at all.
+- [#962](https://github.com/zed-industries/gpui/pull/962) by Lukas Wirth lets `VisualTestAppContext` and
+  `Window::render_to_image` work on Linux. Wayland and X11 windows and the
+  headless renderer share one offscreen readback path. The fork's
+  `visual_test_platform` draws offscreen when no display is named.
+- `GPUI_HEADLESS_BACKEND` is the fork's own. `software` accepts CPU adapters
+  only, `hardware` rejects them, and `auto` prefers hardware and falls back to
+  software. `noop` creates no wgpu instance, so no graphics driver is loaded,
+  while layout, scenes, hitboxes, and accessibility trees are still produced.
+  Another name is an error. Unset, headless apps draw nothing and
+  `current_headless_renderer` uses `auto`. Windows on a display ignore it.
+- Every headless backend uses one wgpu instance that is never dropped. The Vulkan
+  loader can crash a thread that creates a device while another one destroys an
+  instance.
+
+### Visual tests
+
+- `crates/gpui_visual_tests` comes from [#440](https://github.com/zed-industries/gpui/pull/440) by Lukas Wirth and its later
+  changes. `render_scenes` draws a catalog of scenes at several scale factors,
+  and `compare_scenes` compares two sets of images. Without its `test-support`
+  feature the crate has no GPUI dependency, and nothing depends on it.
+- The fork adds scenes for mirrored windows, wrapped bidirectional paragraphs,
+  hanging spaces, glyph runs kept between frames, and subpixel text. Test
+  windows report subpixel support only after
+  `simulate_window_subpixel_rendering_support`, so other captures stay
+  grayscale.
+- The scenes use only fonts in the repository. The one new font is Noto Sans
+  Hebrew, 27 KB.
+
+### Frame inspection
+
+- `Window::rendered_scene`, `rendered_hitboxes`, `rendered_debug_bounds`,
+  `frame_cache_stats`, and `last_a11y_update` read what the last frame
+  produced. They need `test-support` or the new `devtools` feature. A release
+  build without either has neither the methods nor the state behind them.
+- `Window::set_a11y_inspected` builds the accessibility tree without assistive
+  technology. Like assistive technology, it turns off view caching. The
+  platform receives no tree that it did not request.
+- `NodeDebugInfo` names the element, the view, and the source location behind
+  each accessibility node. The view name of an `Entity<T>` root is now the name
+  of `T`.
+
+### Tests
+
+- The `bench_metrics` page fault test maps its own pages with huge pages
+  turned off and expects one fault for each page. The old test touched a heap
+  buffer, which a few 2 MiB huge page faults could cover.
+
+### Known limit
+
+- cosmic-text 0.19 lays out no glyph for a number that starts a right-to-left
+  line, such as a file name that begins with a year and goes on in Hebrew. The
+  new scenes found it. It is older than this change and is not fixed here. The
+  ignored test `a_right_to_left_line_keeps_the_number_it_starts_with` in
+  `crates/gpui_visual_tests/tests/fonts.rs` shows it. A leading right-to-left
+  mark (U+200F) avoids it.
+
+### Not ported
+
+- The macOS and Windows parts of these changes, the GitHub Pages site and daily
+  workflow of the visual tests, and their Arabic, Devanagari, CJK, and
+  placeholder fonts. No scene shows joined Arabic letters, Devanagari clusters,
+  or CJK text.

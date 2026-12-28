@@ -15,6 +15,9 @@ development dependency of `gpui`. No source file is changed. `Cargo.lock` is the
 upstream lock with the packages of the removed crates pruned; no version changed.
 Every later commit is an Omarchy change on top of the import.
 
+`crates/gpui_visual_tests` was imported later, from upstream `main` at
+`dae5f999`, and adapted to this fork. The patch ledger lists what was left out.
+
 The previous base was the `gpui-pre` 0.3.9 crates on crates.io, snapshots of
 Zed's GPUI at `zed-industries/zed@93d7456`.
 

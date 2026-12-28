@@ -11,6 +11,11 @@ v0.3.0 import keeps only the Linux scope crates listed in
 their references are removed. The benchmark metrics crate is the v0.3.0
 `bench_metrics` workspace crate.
 
+`gpui_visual_tests` renders test scenes without a display. No other crate
+depends on it, and its own GPUI dependencies need its `test-support` feature.
+The `headless-renderer` and `devtools` features are off by default, so an
+application build contains neither unless it asks for them.
+
 Validate source scope with:
 
 ```sh
