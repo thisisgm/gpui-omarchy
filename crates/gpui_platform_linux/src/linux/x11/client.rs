@@ -335,13 +335,9 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
-        if state.xdnd_state.target == x_window
-            && let Some(window) = state.abandon_xdnd()
-        {
-            // The app is busy with the window that closes, so it hears of the end afterwards.
-            state
-                .loop_handle
-                .insert_idle(move |_| end_file_drag(&window));
+        if state.xdnd_state.target == x_window {
+            // GPUI forgets the files itself when it closes the window.
+            state.abandon_xdnd();
         }
     }
 
@@ -2275,8 +2271,7 @@ impl X11ClientState {
     }
 
     /// Ends the drag, if there is one, without a drop. A source that already dropped is told so.
-    /// Returns the window that must tell the app. If the target is gone, any other window can,
-    /// because the app has one drag for all its windows.
+    /// Returns the target, which must tell the app, unless it closed.
     fn abandon_xdnd(&mut self) -> Option<X11WindowStatePtr> {
         let drag = self.take_xdnd();
         if drag.source == x11rb::NONE {
@@ -2287,7 +2282,6 @@ impl X11ClientState {
         }
         self.windows
             .get(&drag.target)
-            .or_else(|| self.windows.values().next())
             .map(|window| window.window.clone())
     }
 

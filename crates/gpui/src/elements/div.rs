@@ -3114,6 +3114,7 @@ impl Interactivity {
                                 external_at_start: listener.external_at_start
                                     && external_payload_source.is_some(),
                                 external_payload_source,
+                                receiving_window: None,
                             });
                             pending_mouse_down.take();
                             window.refresh();

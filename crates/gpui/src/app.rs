@@ -3331,6 +3331,7 @@ impl App {
             cursor_style: None,
             external_payload_source: external_payload,
             external_at_start: false,
+            receiving_window: None,
         });
     }
 
@@ -3450,6 +3451,13 @@ impl App {
         self.platform_owned_drag = None;
         self.active_drag = None;
         true
+    }
+
+    /// Forgets the files that the platform dragged into a window that closes.
+    /// The window cannot hear of the end of that drag any more.
+    fn end_incoming_drag(&mut self, window: WindowId) {
+        self.active_drag
+            .take_if(|drag| drag.receiving_window == Some(window));
     }
 
     /// Sets the cursor style for the currently active drag operation.
@@ -3669,6 +3677,7 @@ impl App {
             fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
                 if window.removed {
                     cx.end_platform_drag(window_id);
+                    cx.end_incoming_drag(window_id);
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
@@ -3949,6 +3958,9 @@ pub struct AnyDrag {
 
     /// Offers the payload to the platform at the first drag move, not at viewport exit; one attempt.
     pub(crate) external_at_start: bool,
+
+    /// The window that the platform dragged these files into; `None` for a drag that began in the app.
+    pub(crate) receiving_window: Option<WindowId>,
 }
 
 /// Lazily resolves the payload handed to the platform when an internal drag is

@@ -484,14 +484,19 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   follows the delivery.
 - Fork: the data is requested once per drag, through a requestor window that
   lives as long as the read. A late answer to an earlier drag, a failure
-  included, goes to a window that is gone. The answer must have the requested
-  type (or a text encoding, for a text type) and is read whole, up to 64 MiB.
-  Data sent in parts (`INCR`) is refused. A source that does not answer in 2
-  seconds is refused.
+  included, goes to a window that is gone. A failure may leave out its target,
+  as Qt does, but it must name the right requestor and selection. Data must
+  have the requested type (or a text encoding, for a text type) and is read
+  whole, up to 64 MiB. Data sent in parts (`INCR`) is refused. A source that
+  does not answer in 2 seconds is refused.
 - Fork: a drag ends once, whoever ends it. If the source had dropped and the
   window closes, or a new drag arrives, or the data does not come, the source
   gets a negative `XdndFinished`. The app forgets the files even when a modal
   child blocks the window, so they cannot join the next drop.
+- Fork: `AnyDrag` records the window that dragged files entered. When that
+  window closes, GPUI forgets the files before the close observers run, so
+  they cannot reach a window that opens later. Closing another window leaves
+  the drag alone. This applies on every platform.
 - `App::on_native_drop` still decides drops on Wayland only.
 
 ### X11 windows

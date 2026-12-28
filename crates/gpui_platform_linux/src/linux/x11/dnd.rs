@@ -79,11 +79,14 @@ impl Xdnd {
 
     /// Whether a `SelectionNotify` answers this drag's request, with data or with a failure.
     /// Its time proves nothing, because owners may answer with `CURRENT_TIME`.
+    /// Qt leaves the target out of a failure, and the requestor window still names the read.
     pub(super) fn awaits(&self, event: &SelectionNotifyEvent, atoms: &XcbAtoms) -> bool {
         self.is_reading(event.requestor)
             && event.selection == atoms.XdndSelection
-            && event.target == self.drag_type
-            && (event.property == atoms.XDND_DATA || event.property == NONE)
+            && match event.property {
+                NONE => event.target == self.drag_type || event.target == NONE,
+                property => property == atoms.XDND_DATA && event.target == self.drag_type,
+            }
     }
 
     /// Ends a running read and returns its requestor window, which must be destroyed.
@@ -348,6 +351,38 @@ mod tests {
             SelectionNotifyEvent {
                 property: DATA + 1,
                 ..right
+            },
+        ] {
+            assert!(!drag.awaits(&wrong, &atoms()), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_may_leave_out_the_target() {
+        let drag = read(SECOND);
+        let failure = SelectionNotifyEvent {
+            target: NONE,
+            property: NONE,
+            ..answer(SECOND)
+        };
+        assert!(drag.awaits(&failure, &atoms()));
+        for wrong in [
+            SelectionNotifyEvent {
+                requestor: FIRST,
+                ..failure
+            },
+            SelectionNotifyEvent {
+                selection: SELECTION + 1,
+                ..failure
+            },
+            SelectionNotifyEvent {
+                target: TEXT,
+                ..failure
+            },
+            // Data still needs its type.
+            SelectionNotifyEvent {
+                property: DATA,
+                ..failure
             },
         ] {
             assert!(!drag.awaits(&wrong, &atoms()), "{wrong:?}");
