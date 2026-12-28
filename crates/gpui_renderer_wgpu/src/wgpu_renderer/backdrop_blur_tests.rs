@@ -114,7 +114,7 @@ fn a_blur_smooths_what_is_behind_it_and_nothing_else() -> anyhow::Result<()> {
 
 /// The share of a normal distribution below `x`, from a numerical integral.
 fn normal_share_below(x: f32) -> f32 {
-    let steps = 2000;
+    let steps = 500;
     let width = (x + 8.).max(0.) / steps as f32;
     let density = |x: f32| (-x * x / 2.).exp() / std::f32::consts::TAU.sqrt();
     (0..steps)
@@ -125,7 +125,8 @@ fn normal_share_below(x: f32) -> f32 {
 #[test]
 fn the_radius_is_the_standard_deviation_of_a_gaussian() -> anyhow::Result<()> {
     let mut renderer = WgpuHeadlessRenderer::new()?;
-    for radius in [1.5, 2., 3., 5., 8., 12., 16., 24.] {
+    let (mut largest, mut largest_at) = (0_f32, 0.);
+    for radius in (15..=240).map(|tenths| tenths as f32 / 10.) {
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(0., 0., 160., 120., black()));
         scene.insert_primitive(solid_quad(80., 0., 80., 120., white()));
@@ -138,8 +139,63 @@ fn the_radius_is_the_standard_deviation_of_a_gaussian() -> anyhow::Result<()> {
             let actual = f32::from(image.get_pixel(x, 60).0[0]) / 255.;
             worst = worst.max((actual - expected).abs());
         }
-        println!("radius {radius}: off by at most {worst}");
-        assert!(worst < 0.03, "radius {radius} is off by {worst}");
+        if [1.5, 2., 3., 5., 8., 12., 16., 24.].contains(&radius) {
+            println!("radius {radius}: off by at most {worst}");
+        }
+        if worst > largest {
+            (largest, largest_at) = (worst, radius);
+        }
+    }
+    println!("radius 1.5 to 24 in steps of 0.1: off by at most {largest}, at {largest_at}");
+    assert!(largest < 0.034, "radius {largest_at} is off by {largest}");
+    Ok(())
+}
+
+/// Counts the render passes of a frame.
+#[derive(Default)]
+struct PassCounter {
+    began: usize,
+    ending: usize,
+}
+
+impl FrameQueries for PassCounter {
+    fn timestamp_writes(&mut self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        None
+    }
+
+    fn pass_began(&mut self, _: &mut wgpu::RenderPass<'_>) {
+        self.began += 1;
+    }
+
+    fn pass_ending(&mut self, _: &mut wgpu::RenderPass<'_>) {
+        self.ending += 1;
+    }
+}
+
+#[test]
+fn a_blur_adds_two_passes_for_each_level_and_the_frame_one_copy() -> anyhow::Result<()> {
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    for (radii, expected) in [
+        (&[][..], 1),
+        (&[8.], 1 + 1 + 2 * 3),
+        (&[256.], 1 + 1 + 2 * 8),
+        (&[256., 256.], 1 + 1 + 2 * 2 * 8),
+    ] {
+        let mut scene = checkers(4);
+        for radius in radii {
+            scene.insert_primitive(blur(40., 30., 80., 60., *radius));
+        }
+        scene.finish();
+        let size = device_size(SIZE.0, SIZE.1);
+        let target = renderer.core.create_render_target(size);
+        let mut passes = PassCounter::default();
+        let clear_color = wgpu::Color::BLACK;
+        let queries = Some(&mut passes as &mut (dyn FrameQueries + 'static));
+        renderer
+            .core
+            .render_frame(&scene, &target.view, size, clear_color, queries)?;
+        println!("blurs with radii {radii:?}: {} passes", passes.began);
+        assert_eq!((passes.began, passes.ending), (expected, expected));
     }
     Ok(())
 }

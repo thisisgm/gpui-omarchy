@@ -8,6 +8,7 @@ use crate::pipeline_cache::{DiskPipelineCache, PipelineKind, PipelineVariant};
 use crate::wgpu_context::{BackendFailures, backend_attempts, opengl_forced, vulkan_drivers_named};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
+pub(crate) use backdrop_blur::shows_blur;
 use backdrop_blur::{BackdropBlurPipelines, BackdropBlurs};
 use bytemuck::{Pod, Zeroable};
 use gpui::{

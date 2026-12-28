@@ -4,12 +4,7 @@ use super::*;
 use futures::future::pending;
 use gpui::SystemNotificationAction;
 use parking_lot::Mutex;
-use std::{
-    collections::HashSet,
-    sync::{Arc, mpsc as std_mpsc},
-    thread::ThreadId,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, sync::mpsc as std_mpsc, thread::ThreadId};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -42,6 +37,8 @@ struct MockState {
     name: String,
     last_id: u32,
     events: Option<mpsc::UnboundedSender<ServerEvent>>,
+    /// What the server announces while it is asked to show the next notification.
+    during_notify: Vec<ServerEvent>,
     threads: HashSet<ThreadId>,
 }
 
@@ -52,15 +49,30 @@ struct MockServer {
 }
 
 impl MockServer {
-    async fn answer(&mut self, call: Call) -> anyhow::Result<()> {
-        let mood = {
+    /// Whether the bus has another server by now.
+    fn is_gone(&self, id: &ServerId) -> bool {
+        self.state.lock().name != id.server
+    }
+
+    /// Records the call and takes its answer. A test that hears of the call changes nothing about
+    /// the answer any more.
+    async fn answer<T>(
+        &mut self,
+        call: Call,
+        answer: impl FnOnce(&mut MockState, &mut mpsc::UnboundedReceiver<ServerEvent>) -> T,
+    ) -> anyhow::Result<T> {
+        let (mood, answer) = {
             let mut state = self.state.lock();
             state.threads.insert(std::thread::current().id());
+            let fine = state.mood == Mood::Fine && self.connected;
+            let answer = fine.then(|| answer(&mut state, &mut self.events));
             state.calls.send(call).ok();
-            state.mood
+            (state.mood, answer)
         };
+        if let Some(answer) = answer {
+            return Ok(answer);
+        }
         match mood {
-            Mood::Fine if self.connected => Ok(()),
             Mood::Silent => pending().await,
             Mood::HangsUp => {
                 self.connected = false;
@@ -73,22 +85,38 @@ impl MockServer {
 }
 
 impl NotificationServer for MockServer {
-    async fn notify(&mut self, replaces: u32, request: &Request) -> anyhow::Result<ServerId> {
+    async fn notify(
+        &mut self,
+        _generation: u64,
+        replaces: Option<&ServerId>,
+        request: &Request,
+    ) -> anyhow::Result<Option<Shown>> {
+        if replaces.is_some_and(|replaced| self.is_gone(replaced)) {
+            return Ok(None);
+        }
         let title = request.notification.title.to_string();
-        self.answer(Call::Notify { replaces, title }).await?;
-        let mut state = self.state.lock();
-        let id = if replaces == 0 {
-            state.last_id += 1;
-            state.last_id
-        } else {
-            replaces
-        };
-        let server = state.name.clone();
-        Ok(ServerId { server, id })
+        let replaces = replaces.map_or(0, |replaced| replaced.id);
+        let shown = self.answer(Call::Notify { replaces, title }, |state, events| {
+            let id = if replaces == 0 {
+                state.last_id += 1;
+                state.last_id
+            } else {
+                replaces
+            };
+            let server = state.name.clone();
+            let earlier = std::iter::from_fn(|| events.try_recv().ok());
+            let earlier = earlier.chain(state.during_notify.drain(..));
+            Shown {
+                id: ServerId { server, id },
+                earlier: earlier.collect(),
+            }
+        });
+        Ok(Some(shown.await?))
     }
 
-    async fn close(&mut self, id: u32) -> anyhow::Result<()> {
-        self.answer(Call::Close(id)).await
+    async fn close(&mut self, id: &ServerId) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.is_gone(id), "that server is gone");
+        self.answer(Call::Close(id.id), |_, _| ()).await
     }
 
     async fn next_event(&mut self) -> Option<ServerEvent> {
@@ -109,8 +137,18 @@ struct Rig {
     ended: std_mpsc::Receiver<()>,
 }
 
+/// Long enough for a busy machine. A test that waits for either of them fails.
+const LIMITS: Limits = Limits {
+    command: Duration::from_secs(60),
+    after_drop: Duration::from_secs(60),
+};
+
 impl Rig {
     fn new() -> Self {
+        Self::with_limits(LIMITS)
+    }
+
+    fn with_limits(limits: Limits) -> Self {
         let (calls_sender, calls) = std_mpsc::channel();
         let (alive, ended) = std_mpsc::channel::<()>();
         let (responses_sender, responses) = mpsc::unbounded();
@@ -120,6 +158,7 @@ impl Rig {
             name: ":1.7".to_string(),
             last_id: 0,
             events: None,
+            during_notify: Vec::new(),
             threads: HashSet::new(),
         }));
         let shared = state.clone();
@@ -144,7 +183,7 @@ impl Rig {
                 connected: true,
             })
         };
-        let worker = Worker::start(connect, responses_sender).expect("a thread starts");
+        let worker = Worker::start(connect, limits, responses_sender).expect("a thread starts");
         Self {
             worker: Some(worker),
             state,
@@ -317,6 +356,94 @@ fn a_new_server_is_not_asked_for_notifications_of_the_old_one() {
 }
 
 #[test]
+fn a_server_that_was_replaced_unnoticed_gets_no_id_of_the_old_one() {
+    let mut rig = Rig::new();
+    rig.show("a", "First");
+    rig.show("b", "Second");
+    rig.show("c", "Third");
+    rig.expect(Call::Connect);
+    for title in ["First", "Second", "Third"] {
+        rig.expect_notify(0, title);
+    }
+    // No event tells about it.
+    {
+        let mut state = rig.state.lock();
+        (state.name, state.last_id) = (":1.8".to_string(), 0);
+    }
+    rig.dismiss("a");
+    rig.show("b", "Fourth");
+    rig.expect_notify(0, "Fourth");
+    // Everything of the old server is forgotten by now.
+    rig.dismiss("c");
+    rig.show("c", "Fifth");
+    rig.expect_notify(0, "Fifth");
+    rig.show("b", "Sixth");
+    rig.expect_notify(1, "Sixth");
+}
+
+#[test]
+fn a_button_of_a_replaced_notification_never_stands_for_one_of_the_next() {
+    let mut rig = Rig::new();
+    rig.show_with_actions("a", "First", &["previous"]);
+    rig.expect(Call::Connect);
+    rig.expect_notify(0, "First");
+    rig.show_with_actions("a", "Second", &["updated"]);
+    rig.expect_notify(1, "Second");
+    // The first one isn't there any more.
+    rig.act(rig.id(1), "gpui-action-1-0");
+    rig.act(rig.id(1), "gpui-action-2-0");
+    rig.show("b", "Third");
+    rig.expect_notify(0, "Third");
+    let updated = SystemNotificationResponse {
+        tag: "a".into(),
+        action_id: Some("updated".into()),
+    };
+    assert_eq!(rig.stop_and_take_responses(), [updated]);
+}
+
+#[test]
+fn events_before_the_answer_are_about_the_notification_that_they_name() {
+    let mut rig = Rig::new();
+    let click = |id: u32, action: &str| ServerEvent::ActionInvoked {
+        id: ServerId {
+            server: ":1.7".to_string(),
+            id,
+        },
+        action: action.to_string(),
+    };
+    // This server announces a click before it even tells the number.
+    rig.state.lock().during_notify = vec![click(1, "gpui-action-1-0")];
+    rig.show_with_actions("a", "First", &["previous"]);
+    rig.expect(Call::Connect);
+    rig.expect_notify(0, "First");
+    // Here the first one is clicked and closed before the server hears of the second one.
+    rig.state.lock().during_notify = vec![
+        click(1, "gpui-action-1-0"),
+        ServerEvent::Closed(rig.id(1)),
+        click(1, "gpui-action-1-0"),
+        click(1, "gpui-action-2-0"),
+    ];
+    rig.show_with_actions("a", "Second", &["updated"]);
+    rig.expect_notify(1, "Second");
+    rig.show("a", "Third");
+    rig.expect_notify(1, "Third");
+    // This one is closed at once.
+    rig.state.lock().during_notify = vec![ServerEvent::Closed(rig.id(2))];
+    rig.show("b", "Fourth");
+    rig.expect_notify(0, "Fourth");
+    rig.show("b", "Fifth");
+    rig.expect_notify(0, "Fifth");
+    let actions = ["previous", "previous", "updated"];
+    assert_eq!(
+        rig.stop_and_take_responses(),
+        actions.map(|action_id| SystemNotificationResponse {
+            tag: "a".into(),
+            action_id: Some(action_id.into()),
+        })
+    );
+}
+
+#[test]
 fn an_action_is_answered_with_the_tag_and_the_id_of_the_application() {
     let mut rig = Rig::new();
     rig.show_with_actions("a", "First", &["default", "__closed"]);
@@ -330,9 +457,10 @@ fn an_action_is_answered_with_the_tag_and_the_id_of_the_application() {
     };
     rig.act(foreign, "default");
     rig.act(rig.id(77), "default");
-    rig.act(rig.id(1), "gpui-action-2");
-    rig.act(rig.id(1), "gpui-action-0");
-    rig.act(rig.id(1), "gpui-action-1");
+    rig.act(rig.id(1), "gpui-action-1-2");
+    rig.act(rig.id(1), "gpui-action-2-0");
+    rig.act(rig.id(1), "gpui-action-1-0");
+    rig.act(rig.id(1), "gpui-action-1-1");
     rig.act(rig.id(1), "default");
     rig.act(rig.id(2), "default");
     // Everything before this is handled first.
@@ -380,6 +508,7 @@ fn only_so_many_notifications_are_remembered() {
         tracked.insert(TrackedNotification {
             tag: format!("tag {id}").into(),
             id: rig.id(id),
+            generation: id.into(),
             action_ids: Vec::new(),
         });
     }
@@ -471,13 +600,53 @@ fn dropping_the_handle_ends_the_thread() {
 }
 
 #[test]
-fn dropping_the_handle_does_not_wait_for_a_bus_that_never_answers() {
-    let mut rig = Rig::new();
+fn dropping_the_handle_ends_the_thread_even_if_the_bus_never_answers() {
+    for connected in [false, true] {
+        let mut rig = Rig::with_limits(Limits {
+            after_drop: Duration::from_millis(50),
+            ..LIMITS
+        });
+        if connected {
+            rig.show("a", "Title");
+            rig.expect(Call::Connect);
+            rig.expect_notify(0, "Title");
+        }
+        rig.state.lock().mood = Mood::Silent;
+        for _ in 0..10 {
+            rig.show("b", "Title");
+        }
+        let start = Instant::now();
+        assert!(rig.stop() < Duration::from_secs(1), "nothing waits");
+        assert!(start.elapsed() < PATIENCE);
+    }
+}
+
+#[test]
+fn a_command_that_takes_too_long_is_given_up_with_its_connection() {
+    let mut rig = Rig::with_limits(Limits {
+        command: Duration::from_millis(50),
+        ..LIMITS
+    });
+    // Connecting counts too.
     rig.state.lock().mood = Mood::Silent;
-    rig.show("a", "Title");
+    rig.show("a", "First");
     rig.expect(Call::Connect);
-    rig.show("b", "Title");
-    assert!(rig.stop() < Duration::from_secs(1));
+    rig.show("a", "Second");
+    rig.expect(Call::Connect);
+    rig.show("a", "Third");
+    rig.expect(Call::Connect);
+    rig.state.lock().mood = Mood::Fine;
+    rig.show("a", "Fourth");
+    rig.expect(Call::Connect);
+    rig.expect_notify(0, "Fourth");
+
+    rig.state.lock().mood = Mood::Silent;
+    rig.show("a", "Fifth");
+    rig.expect_notify(1, "Fifth");
+    rig.dismiss("a");
+    rig.show("a", "Sixth");
+    rig.expect(Call::Connect);
+    assert!(!rig.worker().is_gone());
 }
 
 #[test]
@@ -501,16 +670,34 @@ fn a_stuck_server_blocks_neither_the_application_nor_grows_the_queue() {
     rig.expect(Call::Connect);
     rig.expect_notify(0, "Title");
     rig.state.lock().mood = Mood::Silent;
+    rig.show("a", "Title");
+    rig.expect_notify(1, "Title");
     let start = Instant::now();
     for _ in 0..10_000 {
         rig.show("a", "Title");
     }
     assert!(start.elapsed() < Duration::from_secs(5));
-    rig.expect_notify(1, "Title");
     assert!(
         rig.calls.try_recv().is_err(),
         "the thread waits for this one"
     );
     let error = rig.worker().commands.try_send(Command::Dismiss("a".into()));
     assert!(error.is_err_and(|error| error.is_full()));
+}
+
+#[test]
+fn exactly_as_many_commands_wait_as_the_limit_says() {
+    let mut rig = Rig::new();
+    rig.state.lock().mood = Mood::Silent;
+    rig.show("a", "Title");
+    // The thread took this one and is stuck with it.
+    rig.expect(Call::Connect);
+    let mut dismiss = || {
+        let commands = &mut rig.worker().commands;
+        commands.try_send(Command::Dismiss("a".into()))
+    };
+    for waiting in 1..=64 {
+        assert!(dismiss().is_ok(), "command {waiting}");
+    }
+    assert!(dismiss().is_err_and(|error| error.is_full()), "command 65");
 }

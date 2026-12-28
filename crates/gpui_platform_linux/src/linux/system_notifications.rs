@@ -13,7 +13,7 @@ use dbus::DbusServer;
 use std::cell::RefCell;
 use std::rc::Rc;
 #[cfg(feature = "notifications")]
-use worker::{Request, Worker};
+use worker::{Limits, Request, Worker};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -25,10 +25,11 @@ use gpui::{ForegroundExecutor, SystemNotification, SystemNotificationResponse, T
 const DEFAULT_ACTION: &str = "default";
 
 /// The XDG action key of the button at `index`. The application's own action ids stay out of the
-/// protocol, where one of them could be taken for [`DEFAULT_ACTION`].
+/// protocol, where one of them could be taken for [`DEFAULT_ACTION`]. A notification that replaces
+/// another has the same id, so `generation` tells whose button it is.
 #[cfg(feature = "notifications")]
-fn action_key(index: usize) -> String {
-    format!("gpui-action-{index}")
+fn action_key(generation: u64, index: usize) -> String {
+    format!("gpui-action-{generation}-{index}")
 }
 
 /// Who a notification comes from, for the server to show or to look up.
@@ -111,7 +112,7 @@ impl SystemNotificationState {
     ) {
         if self.worker.as_ref().is_none_or(Worker::is_gone) {
             let connect = async move || DbusServer::connect(address.as_deref()).await;
-            match Worker::start(connect, self.response_sender.clone()) {
+            match Worker::start(connect, Limits::default(), self.response_sender.clone()) {
                 Ok(worker) => self.worker = Some(worker),
                 Err(error) => {
                     log::warn!("failed to spawn system notification thread: {error}");

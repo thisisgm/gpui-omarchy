@@ -29,6 +29,18 @@ impl TestBus {
     }
 }
 
+#[cfg(feature = "notifications")]
+impl TestBus {
+    /// Stops the bus from doing anything, or lets it go on. Its sockets stay open.
+    pub(crate) fn set_paused(&self, paused: bool) -> anyhow::Result<()> {
+        let signal = if paused { libc::SIGSTOP } else { libc::SIGCONT };
+        // SAFETY: the child isn't reaped before this is dropped, so the id is still its own.
+        let result = unsafe { libc::kill(self.0.id() as libc::pid_t, signal) };
+        anyhow::ensure!(result == 0, std::io::Error::last_os_error());
+        Ok(())
+    }
+}
+
 impl Drop for TestBus {
     fn drop(&mut self) {
         if let Err(error) = self.0.kill() {

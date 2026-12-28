@@ -2,33 +2,31 @@
 
 use super::{
     DEFAULT_ACTION, action_key,
-    worker::{NotificationServer, Request, ServerEvent, ServerId},
+    worker::{NotificationServer, Request, ServerEvent, ServerId, Shown},
 };
 use anyhow::Context as _;
 use ashpd::zbus::{
     self, Connection, MatchRule, Message, MessageStream, connection, message::Type, zvariant::Value,
 };
 use futures::{
-    StreamExt as _,
+    FutureExt as _, StreamExt as _,
     future::{Either, select, try_join},
-    stream,
 };
-use std::{collections::HashMap, pin::pin, time::Duration};
+use std::{collections::HashMap, pin::pin};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const INTERFACE: &str = "org.freedesktop.Notifications";
 const BUS: &str = "org.freedesktop.DBus";
 
-/// How long the server may take to answer. The bus may have to start it first.
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Signals that can wait while a call is underway. No reply is read while there is no room.
 const MAX_WAITING_SIGNALS: usize = 256;
 
 pub(super) struct DbusServer {
     connection: Connection,
-    signals: stream::Select<MessageStream, MessageStream>,
+    /// Everything that arrives, replies too. A stream for a match rule would keep the connection
+    /// open: when it is dropped, it leaves a task to the connection that nothing runs any more.
+    messages: MessageStream,
 }
 
 impl DbusServer {
@@ -41,7 +39,7 @@ impl DbusServer {
         // An executor of its own would be one more thread. `drive` takes its place.
         let connection = builder?
             .internal_executor(false)
-            .method_timeout(CALL_TIMEOUT)
+            .max_queued(MAX_WAITING_SIGNALS)
             .build()
             .await
             .context("no connection to the session bus")?;
@@ -57,14 +55,31 @@ impl DbusServer {
             .member("NameOwnerChanged")?
             .arg(0, SERVICE)?
             .build();
-        let subscribe =
-            |rule| MessageStream::for_match_rule(rule, &connection, Some(MAX_WAITING_SIGNALS));
+        let messages = MessageStream::from(&connection);
+        let subscribe = async |rule: MatchRule<'_>| {
+            let rule = (rule.to_string(),);
+            let path = "/org/freedesktop/DBus";
+            let call = connection.call_method(Some(BUS), path, Some(BUS), "AddMatch", &rule);
+            call.await
+        };
         let subscribed = try_join(subscribe(from_server), subscribe(owner_changes));
-        let (from_server, owner_changes) = drive(&connection, subscribed).await?;
+        drive(&connection, subscribed).await?;
         Ok(Self {
-            signals: stream::select(from_server, owner_changes),
+            messages,
             connection,
         })
+    }
+
+    /// The events that arrived before `reply` did.
+    fn events_before(&mut self, reply: &Message) -> Vec<ServerEvent> {
+        let mut events = Vec::new();
+        // The reply is among the messages too, or will be, so this takes none that came after it.
+        while let Some(Some(Ok(message))) = self.messages.next().now_or_never()
+            && message.recv_position() < reply.recv_position()
+        {
+            events.extend(server_event(&message));
+        }
+        events
     }
 }
 
@@ -83,10 +98,15 @@ async fn drive<T>(connection: &Connection, future: impl Future<Output = T>) -> T
 }
 
 impl NotificationServer for DbusServer {
-    async fn notify(&mut self, replaces: u32, request: &Request) -> anyhow::Result<ServerId> {
+    async fn notify(
+        &mut self,
+        generation: u64,
+        replaces: Option<&ServerId>,
+        request: &Request,
+    ) -> anyhow::Result<Option<Shown>> {
         let notification = &request.notification;
         let keys = (0..notification.actions.len())
-            .map(action_key)
+            .map(|index| action_key(generation, index))
             .collect::<Vec<_>>();
         let mut actions = vec![DEFAULT_ACTION, DEFAULT_ACTION];
         for (key, action) in keys.iter().zip(&notification.actions) {
@@ -105,7 +125,7 @@ impl NotificationServer for DbusServer {
         let expires_in = -1_i32;
         let body = (
             request.app_name.as_str(),
-            replaces,
+            replaces.map_or(0, |replaced| replaced.id),
             icon,
             notification.title.as_ref(),
             notification.body.as_ref(),
@@ -114,30 +134,37 @@ impl NotificationServer for DbusServer {
             expires_in,
         );
         let connection = &self.connection;
-        let call = connection.call_method(Some(SERVICE), PATH, Some(INTERFACE), "Notify", &body);
-        let reply = drive(connection, call).await?;
+        // The name of the service may belong to another server by the time this arrives.
+        let server = replaces.map_or(SERVICE, |replaced| &replaced.server);
+        let call = connection.call_method(Some(server), PATH, Some(INTERFACE), "Notify", &body);
+        let reply = match drive(connection, call).await {
+            Err(error) if replaces.is_some() && is_gone(&error) => return Ok(None),
+            reply => reply?,
+        };
         let id = reply.body().deserialize()?;
         let server = sender(&reply).context("the reply has no sender")?;
-        Ok(ServerId { server, id })
+        Ok(Some(Shown {
+            id: ServerId { server, id },
+            earlier: self.events_before(&reply),
+        }))
     }
 
-    async fn close(&mut self, id: u32) -> anyhow::Result<()> {
+    async fn close(&mut self, id: &ServerId) -> anyhow::Result<()> {
         let connection = &self.connection;
-        let (method, body) = ("CloseNotification", (id,));
-        let call = connection.call_method(Some(SERVICE), PATH, Some(INTERFACE), method, &body);
+        let (server, body) = (Some(id.server.as_str()), (id.id,));
+        let method = "CloseNotification";
+        let call = connection.call_method(server, PATH, Some(INTERFACE), method, &body);
         drive(connection, call).await?;
         Ok(())
     }
 
     async fn next_event(&mut self) -> Option<ServerEvent> {
-        let signals = &mut self.signals;
+        let messages = &mut self.messages;
         let event = async {
             loop {
-                let signal = signals.next().await?.ok()?;
-                match server_event(&signal) {
-                    Ok(Some(event)) => return Some(event),
-                    Ok(None) => {}
-                    Err(error) => log::debug!("odd signal from the notification server: {error}"),
+                let message = messages.next().await?.ok()?;
+                if let Some(event) = server_event(&message) {
+                    return Some(event);
                 }
             }
         };
@@ -153,25 +180,49 @@ fn sender(message: &Message) -> Option<String> {
     Some(message.header().sender()?.to_string())
 }
 
-fn server_event(signal: &Message) -> zbus::Result<Option<ServerEvent>> {
-    let header = signal.header();
-    let (Some(member), Some(server)) = (header.member(), sender(signal)) else {
+/// Whether the bus answered that the server isn't there, or that it left without an answer.
+fn is_gone(error: &zbus::Error) -> bool {
+    let zbus::Error::MethodError(name, _, reply) = error else {
+        return false;
+    };
+    let name = name.as_str().strip_prefix("org.freedesktop.DBus.Error.");
+    matches!(name, Some("ServiceUnknown" | "NameHasNoOwner" | "NoReply"))
+        && sender(reply).is_some_and(|sender| sender == BUS)
+}
+
+/// What a message tells about the notifications of a server, if anything.
+fn server_event(message: &Message) -> Option<ServerEvent> {
+    parse_event(message).unwrap_or_else(|error| {
+        log::debug!("odd signal from the notification server: {error}");
+        None
+    })
+}
+
+fn parse_event(message: &Message) -> zbus::Result<Option<ServerEvent>> {
+    let header = message.header();
+    let (Type::Signal, Some(interface), Some(member), Some(server)) = (
+        message.message_type(),
+        header.interface(),
+        header.member(),
+        sender(message),
+    ) else {
         return Ok(None);
     };
-    let body = signal.body();
-    Ok(match member.as_str() {
-        "ActionInvoked" => {
+    let from_path = |path: &str| header.path().is_some_and(|from| from.as_str() == path);
+    let body = message.body();
+    Ok(match (interface.as_str(), member.as_str()) {
+        (INTERFACE, "ActionInvoked") if from_path(PATH) => {
             let (id, action) = body.deserialize()?;
             let id = ServerId { server, id };
             Some(ServerEvent::ActionInvoked { id, action })
         }
-        "NotificationClosed" => {
+        (INTERFACE, "NotificationClosed") if from_path(PATH) => {
             let (id, _reason): (u32, u32) = body.deserialize()?;
             Some(ServerEvent::Closed(ServerId { server, id }))
         }
-        "NameOwnerChanged" => {
-            let (_name, old, _new): (&str, String, &str) = body.deserialize()?;
-            (!old.is_empty()).then_some(ServerEvent::ServerGone(old))
+        (BUS, "NameOwnerChanged") if server == BUS => {
+            let (name, old, _new): (&str, String, &str) = body.deserialize()?;
+            (name == SERVICE && !old.is_empty()).then_some(ServerEvent::ServerGone(old))
         }
         _ => None,
     })

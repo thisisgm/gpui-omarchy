@@ -280,6 +280,11 @@ impl BlurPlan {
     }
 }
 
+/// Whether anything of a blur is drawn into a frame of this size.
+pub(crate) fn shows_blur(blur: &BackdropBlur, size: Size<DevicePixels>) -> bool {
+    BlurPlan::new(blur, size).is_some()
+}
+
 /// A texture that is drawn into and read.
 struct BlurTexture {
     view: wgpu::TextureView,
@@ -398,8 +403,11 @@ impl WgpuRendererCore {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Option<BackdropBlurs> {
-        let shows = |blur| BlurPlan::new(blur, size).is_some();
-        if !scene.backdrop_blurs.iter().any(shows) {
+        if !scene
+            .backdrop_blurs
+            .iter()
+            .any(|blur| shows_blur(blur, size))
+        {
             self.release_backdrop_blurs();
             return None;
         }

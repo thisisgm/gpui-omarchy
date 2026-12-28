@@ -924,17 +924,27 @@ them all:
   passes that id as `replaces_id`, and `dismiss` passes it to `CloseNotification`.
 - It forgets a notification when `NotificationClosed` arrives, when it is dismissed, when
   the server leaves the bus, and when 128 newer ones are known. An id only counts together
-  with the bus name of its server, since a restarted server gives out the same numbers.
+  with the unique bus name of its server, since a restarted server gives out the same
+  numbers. A call with an id goes to that name, so it never reaches another server. If the
+  server is gone, a notification is shown again as a new one, and a dismissal is dropped.
+- The key of a button has the number of the notification in it. A late click on a
+  notification that was replaced is never taken for a button of the new one.
 - The `desktop-entry` hint is the identifier from `App::set_app_identity`, without
   `.desktop`. The `activation-token` hint is the token the app was started with, until a
   window has used it. Both are left out if there is none.
-- The app never waits for the bus. Commands go through a channel with room for 64. If the
-  server is stuck and the channel is full, further ones are dropped with a warning.
-- A call fails after 10 seconds. If the connection is lost, the next notification makes a
-  new one. Without a bus, each notification logs a warning.
-- When the platform is dropped, the thread finishes what it was sent and ends. If a call
-  then fails, or if it still connects, it ends at once. Nothing joins it, so quitting never
-  waits for a bus that is dead.
+- The app never waits for the bus. Up to 64 commands wait in a channel. If the server is
+  stuck and the channel is full, further ones are dropped with a warning.
+- A command may take 10 seconds, with all that it needs: to connect, to subscribe, to send,
+  and to get the answer. After that the connection is closed, since a part of a message may
+  have been sent. The next notification makes a new one, as it does after the bus was lost.
+  What was shown over the old connection can't be replaced or dismissed any more. Without a
+  bus, each notification logs a warning.
+- When the platform is dropped, the thread has 1 second to finish what it was sent. Then it
+  ends, whatever the bus does. Nothing joins it, so quitting never waits for a bus.
+- The connection has one stream for everything that arrives, and asks for signals with
+  `AddMatch` itself. The `MessageStream::for_match_rule` of `zbus` 5.19 leaves a task to the
+  connection when it is dropped. Without an executor thread nothing runs that task, and it
+  would keep the socket open.
 
 It uses the `zbus` that `ashpd` brings. `notify-rust` opens a connection for each
 notification and panics if a connection breaks at the wrong time. Nothing uses it any
@@ -959,7 +969,8 @@ of the element, stays sharp on top. The radius is the standard deviation, and at
 `src/wgpu_renderer/backdrop_blur.rs` draws it with a dual filter. The area around the blur,
 clamped to the window, is halved in size once for each level with 13 samples a pixel, and
 doubled as often with 9. The largest difference from a true Gaussian at a sharp edge is
-0.021 of its height, for radii from 1.5 to 24 pixels.
+0.034 of its height, at a radius of 12.7. This was measured for radii from 1.5 to 24 pixels
+in steps of 0.1, and not for larger ones.
 
 - A pass cannot read what it draws into. A frame that shows a blur is therefore drawn into
   a texture that is copied to the window at the end. Each blur ends the pass, filters, and
@@ -978,12 +989,16 @@ doubled as often with 9. The largest difference from a true Gaussian at a sharp 
 Partial damage follows blurs. If something changes within reach of an unchanged blur that
 is drawn after it, the part of the blur that shows the change is damaged as well, and so on
 for a blur over that one. This covers new atlas uploads too. A change that is out of reach,
-or in front of the blur, does not damage it.
+or in front of the blur, does not damage it. The changes are followed once through the frame
+in drawing order, as at most 8 rectangles, so each blur takes the same small time however
+much changed and however many blurs there are. A blur that is not drawn takes none.
 
 ### Known limits
 
-- Each blur costs up to 15 filter passes, and the frame with any blur one full copy. This
-  was not measured on a hardware GPU.
+- Each blur adds 2 render passes for each of its levels, so at most 16: up to 15 that filter
+  and one that continues the frame. A frame with any blur also ends with one full copy. That
+  makes 1 pass without a blur, 18 with one of the largest radius, and 34 with two. This was
+  not measured on a hardware GPU.
 - The blur sees only this window. What is behind a window is up to the compositor, see
   `WindowBackgroundAppearance::Blurred`.
 - Only the wgpu renderer draws it. Others leave the content sharp.

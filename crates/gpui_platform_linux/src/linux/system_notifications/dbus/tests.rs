@@ -1,12 +1,24 @@
 //! The thread against a notification server on a bus of its own.
 
-use super::super::{NotificationSource, SystemNotificationState, worker::Worker};
+use super::super::{
+    NotificationSource, SystemNotificationState,
+    worker::{Limits, Worker},
+};
 use super::*;
 use crate::linux::test_bus::TestBus;
 use ashpd::zbus::{object_server::SignalEmitter, zvariant::OwnedValue};
 use futures::channel::mpsc;
 use gpui::{SystemNotification, SystemNotificationAction, SystemNotificationResponse};
-use std::{sync::mpsc as std_mpsc, time::Instant};
+use parking_lot::Mutex;
+use std::{
+    io::Read as _,
+    os::{
+        linux::net::SocketAddrExt as _,
+        unix::net::{SocketAddr, UnixListener},
+    },
+    sync::{Arc, mpsc as std_mpsc},
+    time::{Duration, Instant},
+};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -124,13 +136,16 @@ impl Daemon {
     }
 }
 
-fn worker(
+type Responses = mpsc::UnboundedReceiver<SystemNotificationResponse>;
+
+fn worker(address: &str) -> anyhow::Result<(Worker, Responses, std_mpsc::Receiver<()>)> {
+    worker_with_limits(address, Limits::default())
+}
+
+fn worker_with_limits(
     address: &str,
-) -> anyhow::Result<(
-    Worker,
-    mpsc::UnboundedReceiver<SystemNotificationResponse>,
-    std_mpsc::Receiver<()>,
-)> {
+    limits: Limits,
+) -> anyhow::Result<(Worker, Responses, std_mpsc::Receiver<()>)> {
     let (sender, responses) = mpsc::unbounded();
     let (alive, ended) = std_mpsc::channel::<()>();
     let address = address.to_string();
@@ -138,7 +153,77 @@ fn worker(
         let _alive = &alive;
         DbusServer::connect(Some(&address)).await
     };
-    Ok((Worker::start(connect, sender)?, responses, ended))
+    Ok((Worker::start(connect, limits, sender)?, responses, ended))
+}
+
+/// Where a test holds a call back: the thread has decided on it, and the bus hasn't got it.
+#[derive(Clone, Default)]
+struct Gate(Arc<Mutex<Option<(std_mpsc::Sender<()>, std_mpsc::Receiver<()>)>>>);
+
+impl Gate {
+    /// Holds the next call back. The receiver tells when it is there, and the sender lets it go.
+    fn close(&self) -> (std_mpsc::Receiver<()>, std_mpsc::Sender<()>) {
+        let (arrived, arrival) = std_mpsc::channel();
+        let (go, going) = std_mpsc::channel();
+        *self.0.lock() = Some((arrived, going));
+        (arrival, go)
+    }
+
+    fn pass(&self) {
+        let held = self.0.lock().take();
+        if let Some((arrived, going)) = held {
+            arrived.send(()).ok();
+            going.recv_timeout(PATIENCE).ok();
+        }
+    }
+}
+
+struct GatedServer {
+    server: DbusServer,
+    gate: Gate,
+}
+
+impl NotificationServer for GatedServer {
+    async fn notify(
+        &mut self,
+        generation: u64,
+        replaces: Option<&ServerId>,
+        request: &Request,
+    ) -> anyhow::Result<Option<Shown>> {
+        self.gate.pass();
+        self.server.notify(generation, replaces, request).await
+    }
+
+    async fn close(&mut self, id: &ServerId) -> anyhow::Result<()> {
+        self.gate.pass();
+        self.server.close(id).await
+    }
+
+    async fn next_event(&mut self) -> Option<ServerEvent> {
+        self.server.next_event().await
+    }
+
+    fn is_connected(&self) -> bool {
+        self.server.is_connected()
+    }
+}
+
+fn gated_worker(address: &str) -> anyhow::Result<(Worker, Responses, Gate)> {
+    let (sender, responses) = mpsc::unbounded();
+    let gate = Gate::default();
+    let (address, held) = (address.to_string(), gate.clone());
+    let connect = async move || {
+        Ok(GatedServer {
+            server: DbusServer::connect(Some(&address)).await?,
+            gate: held.clone(),
+        })
+    };
+    // The time at the gate counts.
+    let limits = Limits {
+        command: 2 * PATIENCE,
+        ..Limits::default()
+    };
+    Ok((Worker::start(connect, limits, sender)?, responses, gate))
 }
 
 fn request(tag: &str) -> Request {
@@ -188,7 +273,7 @@ fn a_notification_is_shown_replaced_answered_and_dismissed() -> anyhow::Result<(
         daemon.next_call()?,
         notify(
             0,
-            &["default", "default", "gpui-action-0", "Reply"],
+            &["default", "default", "gpui-action-1-0", "Reply"],
             vec![hint("activation-token", "token"), entry.clone()],
         )
     );
@@ -206,7 +291,7 @@ fn a_notification_is_shown_replaced_answered_and_dismissed() -> anyhow::Result<(
     ))?;
     let tag = "tag".to_string();
     assert_eq!(
-        answer(1, "gpui-action-0")?,
+        answer(1, "gpui-action-1-0")?,
         (tag.clone(), Some("default".into()))
     );
     assert_eq!(answer(1, "default")?, (tag, None));
@@ -333,5 +418,336 @@ fn a_bus_that_dies_or_was_never_there_ends_nothing_but_the_connection() -> anyho
         drop(worker);
         wait_for_end(&ended);
     }
+    Ok(())
+}
+
+/// Shows a notification from another application, which has nothing to do with the worker.
+fn show_foreign(address: &str) -> anyhow::Result<u32> {
+    let connection = zbus::block_on(connection::Builder::address(address)?.build())?;
+    let hints = HashMap::<&str, Value<'_>>::new();
+    let actions = Vec::<&str>::new();
+    let body = ("Other", 0_u32, "", "Other", "", actions, hints, -1_i32);
+    let call = connection.call_method(Some(SERVICE), PATH, Some(INTERFACE), "Notify", &body);
+    Ok(zbus::block_on(call)?.body().deserialize()?)
+}
+
+#[test]
+fn a_server_that_starts_during_a_call_gets_no_id_of_the_old_one() -> anyhow::Result<()> {
+    for dismiss in [true, false] {
+        let (_bus, address) = TestBus::start()?;
+        let daemon = Daemon::start(&address)?;
+        let (mut worker, _responses, gate) = gated_worker(&address)?;
+        worker.show(request("a"));
+        assert_eq!(daemon.next_replaced()?, 0);
+
+        let (arrival, go) = gate.close();
+        if dismiss {
+            worker.dismiss("a".into());
+        } else {
+            worker.show(request("a"));
+        }
+        arrival.recv_timeout(PATIENCE)?;
+        zbus::block_on(daemon.connection.close())?;
+        let daemon = Daemon::start(&address)?;
+        assert_eq!(show_foreign(&address)?, 1, "the number is given out again");
+        assert_eq!(daemon.next_replaced()?, 0);
+        go.send(())?;
+
+        // Neither closed nor replaced: what comes next is a new notification.
+        worker.show(request("b"));
+        assert_eq!(daemon.next_replaced()?, 0, "dismissed: {dismiss}");
+        if !dismiss {
+            assert_eq!(daemon.next_replaced()?, 0, "the one after it");
+            worker.show(request("a"));
+            assert_eq!(daemon.next_replaced()?, 2, "it was shown again");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_click_during_a_replacement_is_answered_with_the_button_that_was_clicked() -> anyhow::Result<()>
+{
+    let (_bus, address) = TestBus::start()?;
+    let daemon = Daemon::start(&address)?;
+    let (mut worker, mut responses, gate) = gated_worker(&address)?;
+    let with_button = |id: &str| {
+        let mut request = request("a");
+        request.notification.actions = vec![SystemNotificationAction {
+            id: id.to_string().into(),
+            label: "Label".into(),
+        }];
+        request
+    };
+    // The key of the first button, as the server got it.
+    let next_key = || match daemon.next_call()? {
+        Call::Notify { actions, .. } => Ok(actions[2].clone()),
+        call => Err(anyhow::anyhow!("{call:?}")),
+    };
+    let click = |key: &str| -> anyhow::Result<()> {
+        let emitter = daemon.emitter()?;
+        Ok(zbus::block_on(MockDaemon::action_invoked(
+            &emitter, 1, key,
+        ))?)
+    };
+
+    worker.show(with_button("previous"));
+    let previous = next_key()?;
+    let (arrival, go) = gate.close();
+    worker.show(with_button("updated"));
+    arrival.recv_timeout(PATIENCE)?;
+    click(&previous)?;
+    go.send(())?;
+    let updated = next_key()?;
+    // The daemon has answered before it gets this one.
+    worker.show(request("b"));
+    assert_eq!(daemon.next_replaced()?, 0);
+    // The old button isn't there any more, so this click means nothing.
+    click(&previous)?;
+    click(&updated)?;
+    let mut next_action = || {
+        let response = zbus::block_on(responses.next()).context("the thread is gone")?;
+        response.action_id.context("a button was clicked")
+    };
+    assert_eq!(next_action()?, "previous");
+    assert_eq!(next_action()?, "updated");
+    drop(worker);
+    assert_eq!(zbus::block_on(responses.next()), None);
+    Ok(())
+}
+
+#[test]
+fn a_notification_that_closed_during_its_replacement_leaves_the_new_one_known() -> anyhow::Result<()>
+{
+    let (_bus, address) = TestBus::start()?;
+    let daemon = Daemon::start(&address)?;
+    let (mut worker, _responses, gate) = gated_worker(&address)?;
+    worker.show(request("a"));
+    assert_eq!(daemon.next_replaced()?, 0);
+    let (arrival, go) = gate.close();
+    worker.show(request("a"));
+    arrival.recv_timeout(PATIENCE)?;
+    zbus::block_on(MockDaemon::notification_closed(&daemon.emitter()?, 1, 1))?;
+    go.send(())?;
+    // The server gives the new one the number that was asked for.
+    assert_eq!(daemon.next_replaced()?, 1);
+    worker.dismiss("a".into());
+    assert_eq!(daemon.next_call()?, Call::Close(1));
+    Ok(())
+}
+
+#[test]
+fn only_signals_of_the_server_and_the_bus_are_events() -> anyhow::Result<()> {
+    let event = |sender: &str, interface: &str, path: &str, member: &str, serial: bool| {
+        let builder = Message::signal(path, interface, member)?.sender(sender)?;
+        let message = if serial {
+            builder.build(&(1_u32, "default"))?
+        } else {
+            builder.build(&(SERVICE, ":1.7", ""))?
+        };
+        anyhow::Ok(server_event(&message))
+    };
+    let clicked = |sender, interface, path| event(sender, interface, path, "ActionInvoked", true);
+    let id = ServerId {
+        server: ":1.7".to_string(),
+        id: 1,
+    };
+    let action = "default".to_string();
+    assert_eq!(
+        clicked(":1.7", INTERFACE, PATH)?,
+        Some(ServerEvent::ActionInvoked { id, action })
+    );
+    assert_eq!(clicked(":1.7", "org.example.Other", PATH)?, None);
+    assert_eq!(clicked(":1.7", INTERFACE, "/org/example")?, None);
+
+    let changed = |sender, interface| event(sender, interface, "/", "NameOwnerChanged", false);
+    let gone = Some(ServerEvent::ServerGone(":1.7".to_string()));
+    assert_eq!(changed(BUS, BUS)?, gone);
+    assert_eq!(changed(":1.9", BUS)?, None);
+    assert_eq!(changed(BUS, INTERFACE)?, None);
+
+    let call = Message::method_call(PATH, "ActionInvoked")?
+        .sender(":1.7")?
+        .interface(INTERFACE)?
+        .build(&(1_u32, "default"))?;
+    assert_eq!(server_event(&call), None, "a call isn't a signal");
+    Ok(())
+}
+
+/// Runs a test in a process of its own, where no other test opens sockets.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this test owns and reaps its own process"
+)]
+fn alone(name: &str, test: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    const VARIABLE: &str = "GPUI_TEST_ALONE";
+    if std::env::var_os(VARIABLE).is_some() {
+        return test();
+    }
+    let module = module_path!().split_once("::").context("no crate name")?.1;
+    let output = gpui_util::new_std_command(std::env::current_exe()?)
+        .args([&format!("{module}::{name}"), "--exact", "--nocapture"])
+        .env(VARIABLE, "1")
+        .output()?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    print!("{printed}{}", String::from_utf8_lossy(&output.stderr));
+    anyhow::ensure!(output.status.success() && printed.contains("1 passed"));
+    Ok(())
+}
+
+fn open_sockets() -> anyhow::Result<usize> {
+    let mut sockets = 0;
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        // The directory itself is closed by the time it is looked at.
+        let target = std::fs::read_link(entry?.path()).unwrap_or_default();
+        sockets += usize::from(target.to_string_lossy().starts_with("socket:"));
+    }
+    Ok(sockets)
+}
+
+/// Waits until `count` is back at `expected`. The thread and the bus take a moment to let go.
+#[track_caller]
+fn settles(what: &str, expected: usize, count: impl Fn() -> anyhow::Result<usize>) {
+    let start = Instant::now();
+    loop {
+        let counted = count().expect("it can be counted");
+        if counted <= expected {
+            return;
+        }
+        let waited = start.elapsed();
+        assert!(
+            waited < Duration::from_secs(5),
+            "{counted} {what} are left of {expected}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_thread_that_ended_leaves_no_connection_behind() -> anyhow::Result<()> {
+    alone("a_thread_that_ended_leaves_no_connection_behind", || {
+        let (_bus, address) = TestBus::start()?;
+        let daemon = Daemon::start(&address)?;
+        let bus_names = || {
+            let call = daemon
+                .connection
+                .call_method(Some(BUS), "/", Some(BUS), "ListNames", &());
+            let names: Vec<String> = zbus::block_on(call)?.body().deserialize()?;
+            Ok(names.iter().filter(|name| name.starts_with(':')).count())
+        };
+        let (names, sockets) = (bus_names()?, open_sockets()?);
+        for _ in 0..20 {
+            let (mut worker, _responses, ended) = worker(&address)?;
+            worker.show(request("a"));
+            assert_eq!(daemon.next_replaced()?, 0);
+            assert_eq!((bus_names()?, open_sockets()?), (names + 1, sockets + 1));
+            drop(worker);
+            wait_for_end(&ended);
+            settles("names on the bus", names, &bus_names);
+            settles("open sockets", sockets, open_sockets);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_connection_that_is_lost_or_given_up_is_closed() -> anyhow::Result<()> {
+    alone("a_connection_that_is_lost_or_given_up_is_closed", || {
+        let address = Arc::new(Mutex::new(String::new()));
+        let current = address.clone();
+        let connect = async move || {
+            let address = current.lock().clone();
+            DbusServer::connect(Some(&address)).await
+        };
+        let (sender, _responses) = mpsc::unbounded();
+        let mut worker = Worker::start(connect, Limits::default(), sender)?;
+        let sockets = open_sockets()?;
+        for _ in 0..10 {
+            let (bus, new_address) = TestBus::start()?;
+            *address.lock() = new_address.clone();
+            let daemon = Daemon::start(&new_address)?;
+            worker.show(request("a"));
+            assert_eq!(daemon.next_replaced()?, 0);
+            zbus::block_on(daemon.connection.close())?;
+            drop(bus);
+            settles("open sockets", sockets, open_sockets);
+        }
+        Ok(())
+    })
+}
+
+/// More than fits into the buffers of a socket.
+fn large_request() -> Request {
+    let mut request = request("large");
+    request.notification.body = "x".repeat(2 << 20).into();
+    request
+}
+
+#[test]
+fn a_bus_that_stops_reading_is_given_up_and_used_again_later() -> anyhow::Result<()> {
+    let (bus, address) = TestBus::start()?;
+    let daemon = Daemon::start(&address)?;
+    let limits = Limits {
+        command: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let (mut worker, _responses, _ended) = worker_with_limits(&address, limits)?;
+    worker.show(request("a"));
+    assert_eq!(daemon.next_replaced()?, 0);
+    bus.set_paused(true)?;
+    worker.show(large_request());
+    // Both are given up, the second one while it connects.
+    worker.show(large_request());
+    std::thread::sleep(3 * limits.command);
+    bus.set_paused(false)?;
+    let start = Instant::now();
+    loop {
+        worker.show(request("b"));
+        match daemon.calls.recv_timeout(limits.command) {
+            Ok(Call::Notify { replaces, text, .. }) => {
+                assert_eq!((replaces, text[1].len()), (0, "Body".len()));
+                return Ok(());
+            }
+            other => assert!(start.elapsed() < PATIENCE, "{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn dropping_the_handle_ends_a_thread_that_is_stuck_in_a_write() -> anyhow::Result<()> {
+    let (bus, address) = TestBus::start()?;
+    let daemon = Daemon::start(&address)?;
+    let (mut worker, _responses, ended) = worker(&address)?;
+    worker.show(request("a"));
+    assert_eq!(daemon.next_replaced()?, 0);
+    bus.set_paused(true)?;
+    worker.show(large_request());
+    let start = Instant::now();
+    drop(worker);
+    wait_for_end(&ended);
+    let took = start.elapsed();
+    assert!(took < Limits::default().command / 2, "it took {took:?}");
+    Ok(())
+}
+
+#[test]
+fn a_bus_that_accepts_and_says_nothing_is_given_up() -> anyhow::Result<()> {
+    let name = format!("gpui-silent-bus-{}", std::process::id());
+    let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
+    let limits = Limits {
+        command: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let (mut worker, _responses, ended) =
+        worker_with_limits(&format!("unix:abstract={name}"), limits)?;
+    for _ in 0..2 {
+        worker.show(request("a"));
+        let (mut connection, _) = listener.accept()?;
+        connection.set_read_timeout(Some(Limits::default().command / 2))?;
+        // This is over once the thread closes its end.
+        connection.read_to_end(&mut Vec::new())?;
+    }
+    drop(worker);
+    wait_for_end(&ended);
     Ok(())
 }
