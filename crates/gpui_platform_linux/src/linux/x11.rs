@@ -1,5 +1,6 @@
 mod client;
 mod display;
+mod dnd;
 mod event;
 mod key_repeat;
 mod selection;
