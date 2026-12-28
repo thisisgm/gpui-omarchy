@@ -45,7 +45,7 @@ use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
-    dnd::{Xdnd, dropped_paths},
+    dnd::{Xdnd, answered_paths},
     get_reply, get_valuator_axis_index, handle_connection_error,
     key_repeat::KeyRepeat,
     modifiers_from_state, pressed_button_from_mask,
@@ -62,15 +62,16 @@ use crate::linux::{
     log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     prefers_character_input, reveal_path_internal,
+    transfer::{BYTE_LIMIT, TRANSFER_TIMEOUT},
 };
 use crate::linux::{LinuxCommon, X11Window, modifiers_from_xinput_info};
 #[cfg(feature = "xdg-portal")]
 use gpui::WindowButtonLayout;
 use gpui::{
-    AnyWindowHandle, Bounds, CursorStyle, FileDropEvent, FrameRequestSource, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta,
-    Size, TouchPhase, WindowParams, WindowVisibility, point, px,
+    AnyWindowHandle, Bounds, CursorStyle, ExternalPaths, FileDropEvent, FrameRequestSource,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
+    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowParams, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -334,6 +335,14 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        if state.xdnd_state.target == x_window
+            && let Some(window) = state.abandon_xdnd()
+        {
+            // The app is busy with the window that closes, so it hears of the end afterwards.
+            state
+                .loop_handle
+                .insert_idle(move |_| end_file_drag(&window));
+        }
     }
 
     pub fn schedule_frame(&self, x_window: xproto::Window) {
@@ -963,16 +972,61 @@ impl X11Client {
 
     /// Delivers a drop whose data has been read, then tells the source how it ended.
     fn finish_xdnd_drop(&self, window: &X11WindowStatePtr) {
-        let drag = std::mem::take(&mut self.0.borrow_mut().xdnd_state);
+        let mut state = self.0.borrow_mut();
+        if !state.xdnd_state.dropped {
+            // The window closed while it took the files, which already ended the drag.
+            return;
+        }
+        let drag = state.take_xdnd();
+        drop(state);
         let position = drag.position;
         let accepted = drag.accepts() && !window.is_blocked();
-        window.handle_input(PlatformInput::FileDrop(if accepted {
-            FileDropEvent::Submit { position }
+        if accepted {
+            window.handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
         } else {
-            FileDropEvent::Exited
-        }));
+            end_file_drag(window);
+        }
         let state = self.0.borrow();
         xdnd_send(&state.xcb_connection, drag.finished(&state.atoms, accepted));
+    }
+
+    /// Ends the read of the dragged data, and with it a drop that waited for the data.
+    fn finish_xdnd_read(&self, paths: ExternalPaths) {
+        let mut state = self.0.borrow_mut();
+        let Some(window) = state
+            .windows
+            .get(&state.xdnd_state.target)
+            .map(|window| window.window.clone())
+        else {
+            return;
+        };
+        let accepted = !paths.paths().is_empty() && !window.is_blocked();
+        state.end_xdnd_read(accepted);
+        let position = state.xdnd_state.position;
+        let dropped = state.xdnd_state.dropped;
+        if !accepted && !dropped {
+            // The last status promised the source that a drop would be taken.
+            let status = state.xdnd_state.status(&state.atoms, false);
+            xdnd_send(&state.xcb_connection, status);
+        }
+        drop(state);
+        if accepted {
+            window.handle_input(PlatformInput::FileDrop(FileDropEvent::Entered {
+                position,
+                paths,
+            }));
+        }
+        if dropped {
+            self.finish_xdnd_drop(&window);
+        }
+    }
+
+    /// Ends a drag that left its target, or that a new drag replaces.
+    fn abandon_xdnd(&self) {
+        let window = self.0.borrow_mut().abandon_xdnd();
+        if let Some(window) = window {
+            end_file_drag(&window);
+        }
     }
 
     fn handle_event(&self, event: Event, is_held: bool) -> Option<()> {
@@ -1033,6 +1087,9 @@ impl X11Client {
                 }
 
                 if event.type_ == state.atoms.XdndEnter {
+                    drop(state);
+                    self.abandon_xdnd();
+                    state = self.0.borrow_mut();
                     let atoms = &state.atoms;
                     let supported_text = [
                         atoms.TEXT_PLAIN_UTF8,
@@ -1061,11 +1118,11 @@ impl X11Client {
                     if !state.xdnd_state.is_from(atom, event.window) {
                         return Some(());
                     }
-                    let position = std::mem::take(&mut state.xdnd_state).position;
+                    let position = state.xdnd_state.position;
                     drop(state);
                     window
                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
-                    window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited {}));
+                    self.abandon_xdnd();
                 } else if event.type_ == state.atoms.XdndPosition {
                     if !state.xdnd_state.is_from(atom, event.window) {
                         return Some(());
@@ -1118,52 +1175,18 @@ impl X11Client {
                 }
             }
             Event::SelectionNotify(event) => {
-                let window = self.get_window(event.requestor)?;
-                let mut state = self.0.borrow_mut();
-                if event.selection != state.atoms.XdndSelection
-                    || !state.xdnd_state.awaits(event.requestor, event.time)
-                {
+                let state = self.0.borrow();
+                if !state.xdnd_state.awaits(&event, &state.atoms) {
                     return Some(());
                 }
-                let reply = if event.property == x11rb::NONE {
-                    // The source could not convert its data.
-                    None
+                // Without a property the source could not convert its data.
+                let paths = if event.property == x11rb::NONE {
+                    ExternalPaths::default()
                 } else {
-                    get_reply(
-                        || "Failed to get XDND_DATA",
-                        state.xcb_connection.get_property(
-                            false,
-                            event.requestor,
-                            state.atoms.XDND_DATA,
-                            AtomEnum::ANY,
-                            0,
-                            u32::MAX,
-                        ),
-                    )
-                    .log_err()
+                    state.xdnd_paths(event.requestor)
                 };
-                let paths = reply
-                    .map(|reply| dropped_paths(&reply.value))
-                    .unwrap_or_default();
-                let accepted = !paths.paths().is_empty() && !window.is_blocked();
-                state.xdnd_state.receive(accepted);
-                let position = state.xdnd_state.position;
-                let dropped = state.xdnd_state.dropped;
-                if !accepted && !dropped {
-                    // The last status promised the source that a drop would be taken.
-                    let status = state.xdnd_state.status(&state.atoms, false);
-                    xdnd_send(&state.xcb_connection, status);
-                }
                 drop(state);
-                if accepted {
-                    window.handle_input(PlatformInput::FileDrop(FileDropEvent::Entered {
-                        position,
-                        paths,
-                    }));
-                }
-                if dropped {
-                    self.finish_xdnd_drop(&window);
-                }
+                self.finish_xdnd_read(paths);
             }
             Event::ConfigureNotify(event) => {
                 let bounds = Bounds {
@@ -2163,22 +2186,109 @@ impl X11Client {
 impl X11ClientState {
     /// Asks the source for the dragged data unless this drag already did.
     fn request_xdnd_data(&mut self, time: xproto::Timestamp) {
-        if !self.xdnd_state.request(time) {
-            return;
+        if self.xdnd_state.is_unrequested() {
+            let requestor = self.start_xdnd_read(time).log_err();
+            self.xdnd_state.request(requestor);
         }
-        let converted = check_reply(
+    }
+
+    /// Converts the dragged data into a property of a new window and returns that window.
+    fn start_xdnd_read(&self, time: xproto::Timestamp) -> anyhow::Result<xproto::Window> {
+        let xcb = &self.xcb_connection;
+        let requestor = xcb.generate_id()?;
+        let this = self.this.clone();
+        // The window names the read, so this timer cannot end a later one.
+        self.loop_handle
+            .insert_source(
+                calloop::timer::Timer::from_duration(TRANSFER_TIMEOUT),
+                move |_, _, _| {
+                    if let Some(client) = this.get_client()
+                        && client.0.borrow().xdnd_state.is_reading(requestor)
+                    {
+                        log::warn!("the XDnD source did not send its data in time");
+                        client.finish_xdnd_read(ExternalPaths::default());
+                        // The answer to the source can read events that no longer wake the loop.
+                        let xcb = client.0.borrow().xcb_connection.clone();
+                        client.process_x11_events(&xcb).log_err();
+                    }
+                    calloop::timer::TimeoutAction::Drop
+                },
+            )
+            .map_err(|error| anyhow!("Failed to time the XDnD read: {error}"))?;
+        xcb.create_window(
+            0,
+            requestor,
+            xcb.setup().roots[self.x_root_index].root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            xproto::WindowClass::INPUT_ONLY,
+            0,
+            &xproto::CreateWindowAux::new(),
+        )?
+        .ignore_error();
+        check_reply(
             || "Failed to convert selection for drag and drop",
-            self.xcb_connection.convert_selection(
-                self.xdnd_state.target,
+            xcb.convert_selection(
+                requestor,
                 self.atoms.XdndSelection,
                 self.xdnd_state.drag_type,
                 self.atoms.XDND_DATA,
                 time,
             ),
-        );
-        if converted.log_err().is_none() {
-            self.xdnd_state.receive(false);
+        )
+        .inspect_err(|_| destroy_requestor(xcb, requestor))?;
+        Ok(requestor)
+    }
+
+    /// The local files that the source stored on `requestor`.
+    fn xdnd_paths(&self, requestor: xproto::Window) -> ExternalPaths {
+        get_reply(
+            || "Failed to get XDND_DATA",
+            self.xcb_connection.get_property(
+                false,
+                requestor,
+                self.atoms.XDND_DATA,
+                AtomEnum::ANY,
+                0,
+                (BYTE_LIMIT / 4) as u32,
+            ),
+        )
+        .log_err()
+        .map(|reply| answered_paths(&reply, self.xdnd_state.drag_type, &self.atoms))
+        .unwrap_or_default()
+    }
+
+    /// Ends the read of the dragged data if it is running. Its window goes, and with it whatever
+    /// the source stored or still sends.
+    fn end_xdnd_read(&mut self, has_paths: bool) {
+        if let Some(requestor) = self.xdnd_state.end_read(has_paths) {
+            destroy_requestor(&self.xcb_connection, requestor);
         }
+    }
+
+    fn take_xdnd(&mut self) -> Xdnd {
+        self.end_xdnd_read(false);
+        std::mem::take(&mut self.xdnd_state)
+    }
+
+    /// Ends the drag, if there is one, without a drop. A source that already dropped is told so.
+    /// Returns the window that must tell the app. If the target is gone, any other window can,
+    /// because the app has one drag for all its windows.
+    fn abandon_xdnd(&mut self) -> Option<X11WindowStatePtr> {
+        let drag = self.take_xdnd();
+        if drag.source == x11rb::NONE {
+            return None;
+        }
+        if drag.dropped {
+            xdnd_send(&self.xcb_connection, drag.finished(&self.atoms, false));
+        }
+        self.windows
+            .get(&drag.target)
+            .or_else(|| self.windows.values().next())
+            .map(|window| window.window.clone())
     }
 
     fn has_xim(&self) -> bool {
@@ -2707,6 +2817,18 @@ fn xdnd_preferred_atom(
         }
     }
     fallback.unwrap_or(x11rb::NONE)
+}
+
+/// Makes the app forget the dragged files.
+fn end_file_drag(window: &X11WindowStatePtr) {
+    window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited));
+}
+
+fn destroy_requestor(xcb_connection: &XCBConnection, requestor: xproto::Window) {
+    if let Some(cookie) = xcb_connection.destroy_window(requestor).log_err() {
+        cookie.ignore_error();
+    }
+    xcb_flush(xcb_connection);
 }
 
 fn xdnd_send(xcb_connection: &XCBConnection, message: ClientMessageEvent) {

@@ -3,12 +3,12 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::{X11ClientStatePtr, apply_xim_preedit};
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
-    Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, FileDropEvent, ForegroundExecutor,
+    GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    ResizeEdge, ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -55,6 +55,7 @@ x11rb::atom_manager! {
         TEXT_PLAIN_UTF8: b"text/plain;charset=utf-8",
         TEXT_PLAIN: b"text/plain",
         XDND_DATA,
+        INCR,
         WM_PROTOCOLS,
         WM_DELETE_WINDOW,
         WM_CHANGE_STATE,
@@ -96,6 +97,12 @@ fn query_render_extent(
         width: DevicePixels(reply.width as i32),
         height: DevicePixels(reply.height as i32),
     })
+}
+
+/// Whether a window gets this input while a modal child blocks it. A drag that ends must still be
+/// forgotten, or the app would hand its files to the next drop.
+fn reaches_blocked_window(input: &PlatformInput) -> bool {
+    matches!(input, PlatformInput::FileDrop(FileDropEvent::Exited))
 }
 
 // WM_NORMAL_HINTS are in device pixels, while `window_min_size` is logical.
@@ -1231,7 +1238,7 @@ impl X11WindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
-        if self.is_blocked() {
+        if self.is_blocked() && !reaches_blocked_window(&input) {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();
@@ -2299,7 +2306,20 @@ mod draw_recovery_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::size;
+    use gpui::{ExternalPaths, Point, size};
+
+    #[test]
+    fn a_blocked_window_still_hears_that_a_drag_ended() {
+        let position = Point::default();
+        let reaches = |event| reaches_blocked_window(&PlatformInput::FileDrop(event));
+        assert!(reaches(FileDropEvent::Exited));
+        assert!(!reaches(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths::default(),
+        }));
+        assert!(!reaches(FileDropEvent::Pending { position }));
+        assert!(!reaches(FileDropEvent::Submit { position }));
+    }
 
     #[test]
     fn min_size_hint_is_in_device_pixels() {

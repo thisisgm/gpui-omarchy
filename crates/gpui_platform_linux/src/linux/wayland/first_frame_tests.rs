@@ -389,18 +389,18 @@ fn leaving_maximized_takes_the_size_the_compositor_gives(cx: &mut TestAppContext
     assert_eq!(bounds(), size(px(1020.0), px(720.0)));
 }
 
-#[gpui::test]
-fn an_inactive_window_asks_for_attention_without_a_serial(cx: &mut TestAppContext) {
-    const GET_ACTIVATION_TOKEN: u16 = 1;
-    const TOKEN_SET_APP_ID: u16 = 1;
-    const TOKEN_SET_SURFACE: u16 = 2;
-    const TOKEN_COMMIT: u16 = 3;
+const TOKEN_SET_APP_ID: u16 = 1;
+const TOKEN_SET_SURFACE: u16 = 2;
+const TOKEN_COMMIT: u16 = 3;
 
-    let mut opened = open(
-        cx,
-        params(WindowKind::Normal, WindowDecorations::Server),
-        true,
-    );
+/// The requests an inactive window makes on its activation token to ask for attention. An active
+/// window must make none.
+fn attention_requests(cx: &mut TestAppContext, app_id: Option<&str>) -> Vec<u16> {
+    const GET_ACTIVATION_TOKEN: u16 = 1;
+
+    let mut params = params(WindowKind::Normal, WindowDecorations::Server);
+    params.app_id = app_id.map(Into::into);
+    let mut opened = open(cx, params, true);
     let registry = wl_registry_for(&opened.connection);
     let activation = {
         let mut state = opened.window.0.state.borrow_mut();
@@ -425,9 +425,28 @@ fn an_inactive_window_asks_for_attention_without_a_serial(cx: &mut TestAppContex
     assert_eq!(*object, activation);
     let token = u32::from_ne_bytes(token[..4].try_into().unwrap());
     assert!(on_token.iter().all(|(object, ..)| *object == token));
-    let opcodes: Vec<_> = on_token.iter().map(|(_, opcode, _)| *opcode).collect();
-    assert_eq!(opcodes, [TOKEN_SET_APP_ID, TOKEN_SET_SURFACE, TOKEN_COMMIT]);
-    assert_eq!(on_token[1].2, surface.to_ne_bytes());
+    let set_surface = on_token
+        .iter()
+        .find(|(_, opcode, _)| *opcode == TOKEN_SET_SURFACE)
+        .expect("the token names no surface");
+    assert_eq!(set_surface.2, surface.to_ne_bytes());
+    on_token.iter().map(|(_, opcode, _)| *opcode).collect()
+}
+
+#[gpui::test]
+fn an_inactive_window_asks_for_attention_without_a_serial(cx: &mut TestAppContext) {
+    assert_eq!(
+        attention_requests(cx, Some("first.frame")),
+        [TOKEN_SET_APP_ID, TOKEN_SET_SURFACE, TOKEN_COMMIT]
+    );
+}
+
+#[gpui::test]
+fn a_window_without_an_app_id_asks_for_attention_too(cx: &mut TestAppContext) {
+    assert_eq!(
+        attention_requests(cx, None),
+        [TOKEN_SET_SURFACE, TOKEN_COMMIT]
+    );
 }
 
 #[gpui::test]

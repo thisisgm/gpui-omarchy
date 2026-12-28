@@ -476,13 +476,22 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - Fork: `x11/dnd.rs` holds the state of the drag over a window and builds the
   replies to its source. `XdndStatus` and `XdndFinished` now say whether the
   drop is taken. A drag is rejected, with no action, when it offers no readable
-  type, when its source cannot convert the data, when the data holds no local
-  file, or when a modal child blocks the window. An accepted drop is always a
+  type, when its source cannot convert the data, when the data holds no `file:`
+  URL, or when a modal child blocks the window. An accepted drop is always a
   copy, because dropped files are only read. While the data is still on its way
   the status accepts, and a second status takes that back if the read finds no
   file. A drop that arrives before its data waits for it, and `XdndFinished`
-  follows the delivery. Messages and data of an earlier drag are ignored. The
-  data is requested once per drag and read whole.
+  follows the delivery.
+- Fork: the data is requested once per drag, through a requestor window that
+  lives as long as the read. A late answer to an earlier drag, a failure
+  included, goes to a window that is gone. The answer must have the requested
+  type (or a text encoding, for a text type) and is read whole, up to 64 MiB.
+  Data sent in parts (`INCR`) is refused. A source that does not answer in 2
+  seconds is refused.
+- Fork: a drag ends once, whoever ends it. If the source had dropped and the
+  window closes, or a new drag arrives, or the data does not come, the source
+  gets a negative `XdndFinished`. The app forgets the files even when a modal
+  child blocks the window, so they cannot join the next drop.
 - `App::on_native_drop` still decides drops on Wayland only.
 
 ### X11 windows
@@ -503,8 +512,9 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
 - [#508](https://github.com/zed-industries/gpui/pull/508) by Lemmy takes the compositor's size when a window leaves the
   maximized state. The saved size is used only when the compositor sends none.
 - [#307](https://github.com/zed-industries/gpui/pull/307) by sanford implements `Window::request_attention` through
-  xdg-activation, with no input serial, so the window is marked and not
-  focused.
+  xdg-activation, with no input serial and with the app ID if the window has
+  one. An active window asks for nothing. The compositor decides what the
+  request does: it may mark the window, focus it, or ignore it.
 - Fork: a pressed key repeats only if the keymap says that it repeats. A key
   that does not repeat leaves the repeat of another held key alone. A repeat
   rate of zero starts no timer.

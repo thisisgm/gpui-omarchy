@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- X11 drop targets answer drag sources with their real result: `XdndStatus` and `XdndFinished` reject a drag that has no local files, and an accepted drop is reported as a copy after it is delivered.
+- X11 drop targets answer drag sources with their real result: `XdndStatus` and `XdndFinished` reject a drag that has no local files, and an accepted drop is reported as a copy after it is delivered. A source that sends no data within 2 seconds is rejected, and a drag that ends cannot leave its files to the next one.
 - X11 file drops prefer `text/uri-list` and land at the position the source sent.
-- `Window::set_input_region` works on X11 through the SHAPE extension, and `Window::request_attention` works on Wayland through xdg-activation.
+- `Window::set_input_region` works on X11 through the SHAPE extension, and `Window::request_attention` works on Wayland through xdg-activation, where the compositor decides how to show it.
 - `Window::window_title` returns the title on X11 and Wayland, and in headless and test windows.
 - X11 windows open at the requested position, honor `window_min_size` in device pixels, stay maximized when minimized, and report themselves hidden when the window manager minimizes them without unmapping.
 - On Wayland, a window that leaves the maximized state takes the compositor's size at once, and keys that the keymap does not repeat no longer repeat.
