@@ -2116,16 +2116,61 @@ mod tests {
         assert_eq!(formatter.scale_for_machines(&mut values), "cycles");
     }
 
+    /// Maps fresh memory and touches `pages` pages of it, each of which faults on its own.
+    ///
+    /// An ordinary allocation can't promise that: with transparent huge pages, one fault maps
+    /// 2 MiB, so how often a buffer faults depends on where the allocator puts it.
+    #[cfg(unix)]
+    fn fault_in_base_pages(pages: usize) {
+        // SAFETY: `sysconf` has no preconditions.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = usize::try_from(page_size).expect("the page size is known");
+        let length = pages * page_size;
+        // SAFETY: this creates a private mapping at an address the kernel chooses.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(
+            mapping,
+            libc::MAP_FAILED,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        // This fails only on kernels built without huge pages, which need no advice.
+        // SAFETY: the range is the mapping created above.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::madvise(mapping, length, libc::MADV_NOHUGEPAGE)
+        };
+        for page in 0..pages {
+            // SAFETY: the offset is inside the mapping, which is writable and unshared.
+            unsafe { mapping.cast::<u8>().add(page * page_size).write_volatile(1) };
+        }
+        // SAFETY: nothing refers to the mapping any more.
+        let unmapped = unsafe { libc::munmap(mapping, length) };
+        assert_eq!(unmapped, 0, "{}", std::io::Error::last_os_error());
+    }
+
     #[cfg(unix)]
     #[test]
     fn resource_counter_counts_page_faults_and_context_switches() {
         let faults = ResourceCounter::new(ResourceMetric::MinorPageFaults, MetricScope::Process)
             .expect("RUSAGE_SELF is always available");
+        const PAGES: usize = 256;
         let start = faults.start();
-        // Touch fresh pages: a 4 MiB allocation faults in ~1000 pages.
-        let buffer = vec![1_u8; 4 << 20];
-        std::hint::black_box(&buffer);
-        assert!(faults.end(start) > 100.0);
+        fault_in_base_pages(PAGES);
+        let counted = faults.end(start);
+        assert!(
+            counted >= PAGES as f64,
+            "touching {PAGES} fresh pages should count at least as many faults: {counted}"
+        );
 
         #[cfg(target_os = "linux")]
         {
