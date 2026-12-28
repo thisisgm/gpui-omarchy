@@ -428,7 +428,8 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   events in order between paints. `ScrollDelta::coalesce` is deprecated. The
   fork ends the scroll handler's `visible_range` at the last painted row, so
   padding, a short list, or an empty list never adds a row past the end. It
-  sums row heights in `f64`, so the range stays exact far down a long list.
+  sums row heights in `f64`, so scrolling and the range stay exact far down a
+  long list, including at its bottom.
 - [#811](https://github.com/zed-industries/gpui/pull/811) by Lukas Wirth takes scroll padding from the resolved layout, so
   percentage padding uses the width of the containing block. The fork records
   the element being prepainted in `Window::with_prepaint_layout`.
