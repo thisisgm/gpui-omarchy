@@ -59,7 +59,7 @@ use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::{Cell, Ref, RefCell},
     cmp,
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
@@ -234,9 +234,13 @@ impl WindowInvalidator {
         self.inner.borrow().dirty
     }
 
+    fn pending_views(&self) -> Ref<'_, FxHashSet<EntityId>> {
+        Ref::map(self.inner.borrow(), |inner| &inner.dirty_views)
+    }
+
     pub(crate) fn any_pending(&self, view: EntityId, entities: &FxHashSet<EntityId>) -> bool {
-        let inner = self.inner.borrow();
-        inner.dirty_views.contains(&view) || !inner.dirty_views.is_disjoint(entities)
+        let pending = self.pending_views();
+        pending.contains(&view) || !pending.is_disjoint(entities)
     }
 
     pub fn set_dirty(&self, dirty: bool) {
@@ -6071,12 +6075,14 @@ impl Window {
     }
 
     pub(crate) fn deferred_draws_are_dirty(&self, range: &Range<PrepaintStateIndex>) -> bool {
-        !self.directly_notified.is_empty()
+        let pending = self.invalidator.pending_views();
+        (!self.directly_notified.is_empty() || !pending.is_empty())
             && self.rendered_frame.deferred_draws
                 [range.start.deferred_draws_index..range.end.deferred_draws_index]
                 .iter()
                 .any(|draw| {
                     !draw.accessed_entities.is_disjoint(&self.directly_notified)
+                        || !draw.accessed_entities.is_disjoint(&pending)
                         || self.deferred_draws_are_dirty(&draw.prepaint_range)
                 })
     }

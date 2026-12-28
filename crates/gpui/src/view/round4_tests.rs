@@ -208,6 +208,141 @@ fn round4_nested_cached_view_sees_notify_during_parent_render(cx: &mut TestAppCo
     .unwrap();
 }
 
+#[derive(Clone, Copy)]
+enum DeferredContent {
+    CachedChild,
+    PaintOnly,
+}
+
+struct DeferredNotificationWrapper {
+    child: Entity<NotifiedChild>,
+    content: DeferredContent,
+}
+
+impl Render for DeferredNotificationWrapper {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let content = match self.content {
+            DeferredContent::CachedChild => crate::deferred(cached(&self.child)).into_any_element(),
+            DeferredContent::PaintOnly => {
+                let child = self.child.clone();
+                let canvas = crate::canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, cx| {
+                        let color = if child.read(cx).light {
+                            white()
+                        } else {
+                            black()
+                        };
+                        window.paint_quad(crate::fill(bounds, color));
+                    },
+                )
+                .size_full();
+                // Only the inner deferred draw reads the child, and only in paint.
+                crate::deferred(div().size_full().child(crate::deferred(canvas))).into_any_element()
+            }
+        };
+        div().size_full().child(content)
+    }
+}
+
+struct DeferredNotifyingParent {
+    child: Entity<NotifiedChild>,
+    wrapper: Entity<DeferredNotificationWrapper>,
+    sibling: Entity<DeferredNotificationWrapper>,
+    light: Rc<Cell<bool>>,
+    notify_parent: bool,
+}
+
+impl Render for DeferredNotifyingParent {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.light.replace(false) {
+            assert_eq!(window.directly_notified.is_empty(), !self.notify_parent);
+            self.child.update(cx, |child, cx| {
+                child.light = true;
+                cx.notify();
+            });
+        }
+        div()
+            .size_full()
+            .flex()
+            .child(cached(&self.wrapper))
+            .child(cached(&self.sibling))
+    }
+}
+
+fn deferred_notification_during_render(
+    cx: &mut TestAppContext,
+    content: DeferredContent,
+    notify_parent: bool,
+) {
+    let light = Rc::new(Cell::new(false));
+    let handle = cx.add_window(|_, cx| {
+        let child = cx.new(|_| NotifiedChild { light: false });
+        let unrelated = cx.new(|_| NotifiedChild { light: false });
+        DeferredNotifyingParent {
+            wrapper: cx.new(|_| DeferredNotificationWrapper {
+                child: child.clone(),
+                content,
+            }),
+            sibling: cx.new(|_| DeferredNotificationWrapper {
+                child: unrelated,
+                content,
+            }),
+            child,
+            light: light.clone(),
+            notify_parent,
+        }
+    });
+    cx.update_window(handle.into(), |root, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        assert!(!white_at_pointer(window));
+
+        if notify_parent {
+            cx.notify(root.entity_id());
+        }
+        window.draw(cx).clear(cx);
+        assert_eq!(
+            window.frame_cache_stats().hits,
+            2,
+            "both clean wrappers must replay"
+        );
+
+        light.set(true);
+        if notify_parent {
+            cx.notify(root.entity_id());
+        }
+        window.draw(cx).clear(cx);
+        assert!(
+            white_at_pointer(window),
+            "deferred paint must see the notification on the same draw"
+        );
+        assert_eq!(
+            window.frame_cache_stats().hits,
+            1,
+            "only the unrelated deferred wrapper must replay"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn round5_deferred_cached_child_sees_pending_notify(cx: &mut TestAppContext) {
+    deferred_notification_during_render(cx, DeferredContent::CachedChild, true);
+}
+
+#[gpui::test]
+fn round5_deferred_cached_child_sees_pending_notify_without_draw_start_ids(
+    cx: &mut TestAppContext,
+) {
+    deferred_notification_during_render(cx, DeferredContent::CachedChild, false);
+}
+
+#[gpui::test]
+fn round5_nested_deferred_canvas_sees_pending_paint_only_notify(cx: &mut TestAppContext) {
+    deferred_notification_during_render(cx, DeferredContent::PaintOnly, false);
+}
+
 struct LayoutHover {
     group: bool,
 }
