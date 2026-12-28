@@ -261,6 +261,41 @@ fn windows_that_hide_one_after_another_share_a_pass(cx: &mut TestAppContext) {
     }
 }
 
+/// Each window that is shown again after 10 seconds without a frame is due at once, while the timer
+/// waits for the hidden ones.
+#[gpui::test]
+fn staggered_reveal_after_idle_deadline(cx: &mut TestAppContext) {
+    let ms = Duration::from_millis;
+    let flushes = |cx: &TestAppContext| cx.read(|cx| cx.effect_flushes());
+    let mut counts = Vec::new();
+    for count in [1, 8, 32] {
+        let mut cx = cx.new_app();
+        let windows: Vec<_> = (0..count).map(|_| cx.add_window(|_, _| Quads(1))).collect();
+        pass(&cx, ms(9500));
+        for window in &windows {
+            cx.test_window((*window).into())
+                .simulate_visibility_change(WindowVisibility::Hidden);
+        }
+        pass(&cx, ms(700));
+        // Leaves out the updates of the visibility callbacks themselves.
+        let mut timer_updates = 0;
+        for window in &windows {
+            cx.test_window((*window).into())
+                .simulate_visibility_change(WindowVisibility::Visible);
+            let before = flushes(&cx);
+            pass(&cx, ms(1));
+            timer_updates += flushes(&cx) - before;
+        }
+        let before = flushes(&cx);
+        pass(&cx, ms(200));
+        timer_updates += flushes(&cx) - before;
+        counts.push((count, timer_updates));
+        cx.quit();
+    }
+    println!("reveals as (windows, updates of the timer): {counts:?}");
+    assert_eq!(counts, [(1, 1), (8, 2), (32, 2)]);
+}
+
 #[gpui::test]
 fn a_window_at_rest_leaves_no_timer_behind(cx: &mut TestAppContext) {
     spike(cx);

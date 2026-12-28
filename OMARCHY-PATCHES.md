@@ -772,8 +772,9 @@ a window, and an app whose windows all rest has none.
   after its last one. A full trim removes all that are not on screen. If a glyph
   goes, the atlas generation changes, so cached glyph runs and replayed views are
   built again. Images stay, because the window already limits those.
-- The heap of glibc, with `malloc_trim(0)` on a background thread, no sooner than
-  2 seconds after a trim. One job covers all trims until it runs, and it checks
+- The heap of glibc, with `malloc_trim(0)` on a background thread, 2 seconds after
+  the job is queued. A warning queues it before the windows trim, so it can run 1
+  second after their trims. One job covers all trims until it runs, and it checks
   when it runs that the last one started at least 30 seconds ago. Other
   allocators are left alone.
 

@@ -19,17 +19,29 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 pub(super) struct TrimTimer {
     /// When it next runs, or `None` while no window has anything to trim.
     wake: Option<Instant>,
+    /// When it last passed over the windows.
+    last_pass: Option<Instant>,
     task: Option<Task<()>>,
 }
 
+impl TrimTimer {
+    /// Returns `at`, or the end of [`PASS_INTERVAL`] if that is later.
+    fn after_interval(&self, at: Instant) -> Instant {
+        self.last_pass
+            .map_or(at, |last| at.max(last + PASS_INTERVAL))
+    }
+}
+
 impl App {
-    /// Makes sure that the timer runs no later than `deadline`, when a window next has something to
-    /// trim. If it runs too early it goes back to sleep, so a window that draws all the time never
-    /// replaces it.
+    /// Makes sure that the timer runs by `deadline`, when a window next has something to trim, or as
+    /// soon after it as [`PASS_INTERVAL`] allows. If it runs too early it goes back to sleep, so a
+    /// window that draws all the time never replaces it.
     pub(crate) fn schedule_trim(&mut self, deadline: Option<Instant>) {
         let Some(deadline) = deadline.filter(|_| self.reclaims_memory) else {
             return;
         };
+        // A window that is shown again can be due at a time that has passed already.
+        let deadline = self.trim_timer.after_interval(deadline);
         if self.trim_timer.wake.is_some_and(|wake| wake <= deadline) {
             return;
         }
@@ -69,7 +81,10 @@ impl App {
             self.event_arena.trim(level);
             self.schedule_heap_trim();
         }
-        self.trim_timer.wake = self.next_trim().map(|at| at.max(now + PASS_INTERVAL));
+        self.trim_timer.last_pass = Some(now);
+        self.trim_timer.wake = self
+            .next_trim()
+            .map(|at| self.trim_timer.after_interval(at));
         self.trim_timer.wake
     }
 
