@@ -615,7 +615,10 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   while another one destroys an instance. With OpenGL, each enumeration wraps the
   instance's one EGL context in a lock of its own, so devices from separate
   enumerations fail with `BadAccess` when two threads draw. A device that replaces
-  a lost one comes from the same list.
+  a lost one comes from the same list. The process keeps a lost device until its
+  adapter has a newer one: OpenGL devices of one adapter share a context, and
+  dropping the newest device unbinds the vertex array that the others draw with, so
+  their frames stay black.
 
 ### Visual tests
 

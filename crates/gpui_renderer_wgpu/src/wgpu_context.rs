@@ -277,14 +277,17 @@ impl WgpuContext {
         static HEADLESS: Mutex<Vec<(HeadlessBackend, WgpuContext, wgpu::TextureFormat)>> =
             Mutex::new(Vec::new());
         let mut headless = HEADLESS.lock();
-        headless.retain(|(_, context, _)| !context.device_lost());
         if let Some((_, context, format)) = headless
             .iter()
-            .find(|(backend, ..)| *backend == headless_backend)
+            .find(|(backend, context, _)| *backend == headless_backend && !context.device_lost())
         {
             return Ok((context.clone(), *format));
         }
         let (context, format) = Self::create_headless(headless_backend)?;
+        // Drop a lost device only once its adapter has a newer one. OpenGL devices of one adapter
+        // share a context, where the newest device's vertex array stays bound. Dropping that
+        // device unbinds it, and the draws of the others then fail without an error.
+        headless.retain(|(_, old, _)| !old.device_lost() || old.adapter != context.adapter);
         headless.push((headless_backend, context.clone(), format));
         Ok((context, format))
     }

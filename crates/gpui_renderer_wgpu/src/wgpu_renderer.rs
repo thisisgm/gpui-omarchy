@@ -4532,16 +4532,20 @@ mod tests {
             return Ok(());
         }
 
-        let draw = |backend| -> anyhow::Result<()> {
+        let draw_red = |renderer: &mut WgpuHeadlessRenderer| -> anyhow::Result<()> {
             let mut scene = Scene::default();
             scene.insert_primitive(solid_quad(0.0, 0.0, 8.0, 8.0, gpui::red()));
             scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(8, 8))?;
+            assert_pixel(&image, 4, 4, RED);
+            Ok(())
+        };
+        let draw = |backend| -> anyhow::Result<()> {
             for _ in 0..4 {
                 let mut renderer = WgpuHeadlessRenderer::with_backend(backend)?;
                 assert_eq!(renderer.adapter_info().backend, wgpu::Backend::Gl);
                 for _ in 0..8 {
-                    let image = renderer.render_scene_to_image(&scene, device_size(8, 8))?;
-                    assert_pixel(&image, 4, 4, RED);
+                    draw_red(&mut renderer)?;
                 }
                 // The next renderer gets a new device while the other thread draws.
                 renderer.context.errors().mark_lost();
@@ -4549,11 +4553,19 @@ mod tests {
             Ok(())
         };
         // `auto` draws on the one OpenGL adapter, and so does the backend that names its type.
-        let auto = WgpuHeadlessRenderer::with_backend(HeadlessBackend::Auto)?;
+        let mut auto = WgpuHeadlessRenderer::with_backend(HeadlessBackend::Auto)?;
         let named = match auto.adapter_info().device_type {
             wgpu::DeviceType::Cpu => HeadlessBackend::Software,
             _ => HeadlessBackend::Hardware,
         };
+        // An older device still draws after the newest one is lost and another renderer is created.
+        WgpuHeadlessRenderer::with_backend(named)?
+            .context
+            .errors()
+            .mark_lost();
+        WgpuHeadlessRenderer::with_backend(HeadlessBackend::Auto)?;
+        draw_red(&mut auto)?;
+
         std::thread::scope(|scope| {
             let threads =
                 [HeadlessBackend::Auto, named].map(|backend| scope.spawn(move || draw(backend)));
