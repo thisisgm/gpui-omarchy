@@ -28,6 +28,7 @@ struct Painted {
     underlines: Vec<crate::Underline>,
     monochrome_sprites: Vec<crate::MonochromeSprite>,
     subpixel_sprites: Vec<crate::SubpixelSprite>,
+    backdrop_blurs: Vec<crate::BackdropBlur>,
 }
 
 /// Draws `paint` plain and mirrored at `scale`: what each frame painted and the device viewport width.
@@ -51,6 +52,7 @@ fn frames(
                 underlines: scene.underlines.clone(),
                 monochrome_sprites: scene.monochrome_sprites.clone(),
                 subpixel_sprites: scene.subpixel_sprites.clone(),
+                backdrop_blurs: scene.backdrop_blurs.clone(),
             });
         })
         .unwrap();
@@ -88,6 +90,30 @@ fn a_mirrored_quad_reflects_its_box_and_swaps_its_sides(cx: &mut TestAppContext)
         assert_eq!(mirrored.border_widths.right, plain.border_widths.left);
         assert_eq!(mirrored.border_widths.left.0, 0.);
     }
+}
+
+#[gpui::test]
+fn a_mirrored_backdrop_blur_reflects_its_box_and_mask(cx: &mut TestAppContext) {
+    let (plain, mirrored, width) = frames(cx, 1.5, |window, _| {
+        let mask = ContentMask {
+            bounds: bounds(0., 0., 40., 300.),
+        };
+        window.with_content_mask(Some(mask), |window| {
+            let corner_radii = Corners {
+                top_left: px(4.),
+                ..Corners::default()
+            };
+            window.paint_backdrop_blur(bounds(10., 20., 50., 30.), corner_radii, px(6.));
+        });
+    });
+    let (plain, mirrored) = (&plain.backdrop_blurs[0], &mirrored.backdrop_blurs[0]);
+    assert_eq!((plain.radius.0, mirrored.radius.0), (9., 9.));
+    assert_eq!(mirrored.bounds.size, plain.bounds.size);
+    assert_eq!(mirrored.bounds.origin.x.0, width - plain.bounds.right().0);
+    assert_eq!(mirrored.corner_radii.top_right, plain.corner_radii.top_left);
+    assert_eq!(mirrored.corner_radii.top_left.0, 0.);
+    let mask = mirrored.content_mask.bounds;
+    assert_eq!((mask.origin.x.0, mask.size.width.0), (width - 60., 60.));
 }
 
 #[gpui::test]

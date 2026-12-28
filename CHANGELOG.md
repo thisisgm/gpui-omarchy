@@ -30,3 +30,5 @@
 - With Vulkan, a present tells the compositor which parts of the window changed, in up to 8 rectangles, if the driver has `VK_KHR_incremental_present`. `GPUI_DISABLE_PARTIAL_DAMAGE=1` turns this off.
 - Glyphs and icons take 24 bytes each on their way to the GPU instead of 112, unless they are transformed, have a fractional size, or share a batch with more than 64 combinations of color and content mask.
 - Windows of an app share their GPU pipelines, so only the first window of a kind compiles them.
+- On Linux, `App::dismiss_system_notification` closes the notification, and showing a tag again replaces its notification. One thread with one D-Bus connection serves all notifications, instead of a thread and a connection for each. It starts with the first one. Notifications also name the app's desktop entry.
+- `Styled::backdrop_blur` and `Window::paint_backdrop_blur` blur what is painted behind an element, within its rounded corners. The wgpu renderer draws this. An app that doesn't use it has no textures or pipelines for it.

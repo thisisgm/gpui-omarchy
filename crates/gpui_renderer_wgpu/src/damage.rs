@@ -4,9 +4,9 @@
 use crate::WgpuAtlas;
 use crate::wgpu_renderer::instance_bytes;
 use gpui::{
-    AtlasTextureId, AtlasTile, Bounds, DevicePixels, PaintedPath, PathCurve, PathPaint, PathTile,
-    Primitive, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, TransformationMatrix,
-    TrimBuffer, Underline, trim_buffer,
+    AtlasTextureId, AtlasTile, BackdropBlur, Bounds, DevicePixels, PaintedPath, PathCurve,
+    PathPaint, PathTile, Primitive, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size,
+    TransformationMatrix, TrimBuffer, Underline, trim_buffer,
 };
 use gpui_util::collections::{FxHashMap, FxHasher};
 use smallvec::SmallVec;
@@ -86,6 +86,17 @@ impl DamageRect {
         i64::from(self.right - self.left) * i64::from(self.bottom - self.top)
     }
 
+    /// The part of a blur that shows something from within this area, given the area it is drawn in
+    /// and how far it reads.
+    fn blurred_into(&self, blur: &Self, reach: i32) -> Self {
+        Self {
+            left: (self.left - reach).max(blur.left),
+            top: (self.top - reach).max(blur.top),
+            right: (self.right + reach).min(blur.right),
+            bottom: (self.bottom + reach).min(blur.bottom),
+        }
+    }
+
     fn union(&self, other: &Self) -> Self {
         Self {
             left: self.left.min(other.left),
@@ -132,6 +143,8 @@ impl Damage {
 struct Painted {
     rect: DamageRect,
     hash: u64,
+    /// How far around its bounds a blur reads what was drawn before it. 0 for everything else.
+    reach: i32,
 }
 
 /// The part of each atlas texture that the next frame uploads. Adding an upload and looking up a
@@ -185,6 +198,8 @@ pub(crate) struct DamageTracker {
     pub(crate) uploads: UploadedAreas,
     path: PathData,
     common: CommonOrder,
+    /// Where the frame shows new uploads, while blurs that may be drawn over them are looked for.
+    uploaded: Vec<DamageRect>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,8 +244,8 @@ impl DamageTracker {
 
         if !everything {
             self.common
-                .each_change(&self.previous, &self.current, |painted| {
-                    self.pending.add(painted.rect);
+                .each_change(&self.previous, &self.current, |rect| {
+                    self.pending.add(rect);
                 });
         }
         let area: i64 = self.pending.rects.iter().map(DamageRect::area).sum();
@@ -270,7 +285,7 @@ impl DamageTracker {
 
     /// Gives back what the last frame didn't need.
     pub(crate) fn trim(&mut self) {
-        let buffers: [&mut dyn TrimBuffer; 10] = [
+        let buffers: [&mut dyn TrimBuffer; 12] = [
             &mut self.previous,
             &mut self.current,
             &mut self.uploads.areas,
@@ -281,6 +296,8 @@ impl DamageTracker {
             &mut self.common.later,
             &mut self.common.matches,
             &mut self.common.ends,
+            &mut self.common.blurs_above,
+            &mut self.uploaded,
         ];
         for buffer in buffers {
             let used = buffer.len();
@@ -291,6 +308,8 @@ impl DamageTracker {
     /// Lists the primitives of `scene`. The list says in which order they are drawn, so their
     /// order numbers, which shift when anything is added below them, are left out of the hashes.
     fn paint(&mut self, scene: &Scene, size: Size<DevicePixels>) {
+        self.uploaded.clear();
+        let has_blurs = !scene.backdrop_blurs.is_empty();
         for batch in scene.batches() {
             match batch {
                 PrimitiveBatch::Shadows(range) => {
@@ -325,7 +344,7 @@ impl DamageTracker {
                         let hash = hash_from(4, sprite, offset_of!(gpui::MonochromeSprite, tile));
                         let bounds = transformed(sprite.bounds, sprite.transformation);
                         let rect = self.push(bounds, sprite.content_mask.bounds, hash, size);
-                        self.damage_uploaded(&sprite.tile, rect);
+                        self.damage_uploaded(&sprite.tile, rect, has_blurs);
                     }
                 }
                 PrimitiveBatch::SubpixelSprites { range, .. } => {
@@ -333,7 +352,7 @@ impl DamageTracker {
                         let hash = hash_from(5, sprite, offset_of!(gpui::SubpixelSprite, tile));
                         let bounds = transformed(sprite.bounds, sprite.transformation);
                         let rect = self.push(bounds, sprite.content_mask.bounds, hash, size);
-                        self.damage_uploaded(&sprite.tile, rect);
+                        self.damage_uploaded(&sprite.tile, rect, has_blurs);
                     }
                 }
                 PrimitiveBatch::PolychromeSprites { range, .. } => {
@@ -341,11 +360,21 @@ impl DamageTracker {
                         let hash = hash_from(6, sprite, offset_of!(gpui::PolychromeSprite, tile));
                         let mask = sprite.content_mask.bounds;
                         let rect = self.push(sprite.bounds, mask, hash, size);
-                        self.damage_uploaded(&sprite.tile, rect);
+                        self.damage_uploaded(&sprite.tile, rect, has_blurs);
                     }
                 }
                 // This renderer draws neither.
                 PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
+                PrimitiveBatch::BackdropBlurs(range) => {
+                    for blur in &scene.backdrop_blurs[range] {
+                        let hash = hash_from(7, blur, offset_of!(BackdropBlur, radius));
+                        let rect =
+                            DamageRect::covering(blur.bounds, blur.content_mask.bounds, size);
+                        let reach = blur.kernel().reach() as i32;
+                        self.push_painted(Painted { rect, hash, reach });
+                        self.damage_blurred_uploads(rect, reach);
+                    }
+                }
             }
         }
     }
@@ -362,17 +391,40 @@ impl DamageTracker {
             Some(bounds) => DamageRect::covering(bounds, mask, size),
             None => DamageRect::window(size),
         };
-        if !rect.is_empty() {
-            self.current.push(Painted { rect, hash });
-        }
+        let reach = 0;
+        self.push_painted(Painted { rect, hash, reach });
         rect
+    }
+
+    fn push_painted(&mut self, painted: Painted) {
+        if !painted.rect.is_empty() {
+            self.current.push(painted);
+        }
     }
 
     /// The atlas may give the place of a removed image to a new one, whose sprite then looks the
     /// same from here.
-    fn damage_uploaded(&mut self, tile: &AtlasTile, rect: DamageRect) {
+    fn damage_uploaded(&mut self, tile: &AtlasTile, rect: DamageRect, has_blurs: bool) {
         if self.uploads.contain_part_of(tile) {
             self.pending.add(rect);
+            if has_blurs && !rect.is_empty() {
+                self.uploaded.push(rect);
+            }
+        }
+    }
+
+    /// Damages the part of a blur that shows new uploads drawn before it. A blur drawn later may
+    /// read that in turn. It is kept as one area, or each blur on a stack would double the list.
+    fn damage_blurred_uploads(&mut self, blur: DamageRect, reach: i32) {
+        let blurred = self
+            .uploaded
+            .iter()
+            .map(|uploaded| uploaded.blurred_into(&blur, reach))
+            .filter(|blurred| !blurred.is_empty())
+            .reduce(|all, blurred| all.union(&blurred));
+        if let Some(blurred) = blurred {
+            self.pending.add(blurred);
+            self.uploaded.push(blurred);
         }
     }
 }
@@ -459,6 +511,8 @@ struct CommonOrder {
     /// For each length, the match that ends an order of that many matches and comes first in the
     /// old frame.
     ends: Vec<usize>,
+    /// The unchanged blurs that are drawn after the primitive being looked at, from last to first.
+    blurs_above: Vec<Painted>,
 }
 
 /// A primitive of the new frame, and the one of the old frame that it is paired with.
@@ -470,27 +524,45 @@ struct Match {
 }
 
 impl CommonOrder {
-    /// Calls `change` with every primitive that is only in one of the frames, or that moved in
-    /// front of or behind another. What the others draw outside of these is the same.
-    fn each_change(&mut self, old: &[Painted], new: &[Painted], mut change: impl FnMut(&Painted)) {
+    /// Calls `change` with the area of every primitive that is only in one of the frames, or that
+    /// moved in front of or behind another, and with where the blurs drawn after it show it. What
+    /// the others draw outside of these is the same.
+    fn each_change(
+        &mut self,
+        old: &[Painted],
+        new: &[Painted],
+        mut change: impl FnMut(DamageRect),
+    ) {
         let same = |(old, new): &(&Painted, &Painted)| old == new;
         let start = old.iter().zip(new).take_while(same).count();
         let (old, new) = (&old[start..], &new[start..]);
         let end = old.iter().rev().zip(new.iter().rev());
         let end = end.take_while(same).count();
-        let (old, new) = (&old[..old.len() - end], &new[..new.len() - end]);
+        let (old, above) = old.split_at(old.len() - end);
+        let new = &new[..new.len() - end];
 
+        let is_blur = |painted: &&Painted| painted.reach > 0;
+        self.blurs_above.clear();
+        self.blurs_above
+            .extend(above.iter().rev().filter(is_blur).copied());
         let (mut old_end, mut new_end) = (old.len(), new.len());
         let mut last = self.longest(old, new);
         while let Some(index) = last {
             let common = &self.matches[index];
-            old[common.old + 1..old_end].iter().for_each(&mut change);
-            new[common.new + 1..new_end].iter().for_each(&mut change);
+            for painted in old[common.old + 1..old_end]
+                .iter()
+                .chain(&new[common.new + 1..new_end])
+            {
+                blur_change(painted.rect, &self.blurs_above, &mut change);
+            }
             (old_end, new_end) = (common.old, common.new);
             last = common.before;
+            self.blurs_above
+                .extend(new.get(common.new).filter(is_blur).copied());
         }
-        old[..old_end].iter().for_each(&mut change);
-        new[..new_end].iter().for_each(&mut change);
+        for painted in old[..old_end].iter().chain(&new[..new_end]) {
+            blur_change(painted.rect, &self.blurs_above, &mut change);
+        }
     }
 
     /// Pairs each new primitive with the first equal one of the old frame that is still free, and
@@ -527,6 +599,20 @@ impl CommonOrder {
     }
 }
 
+/// Calls `change` with an area that changed and with each part of the blurs above it that reads
+/// from there, or from a part of another blur that does.
+fn blur_change(changed: DamageRect, blurs_above: &[Painted], change: &mut impl FnMut(DamageRect)) {
+    change(changed);
+    let mut read = changed;
+    for blur in blurs_above.iter().rev() {
+        let blurred = read.blurred_into(&blur.rect, blur.reach);
+        if !blurred.is_empty() {
+            change(blurred);
+            read = read.union(&blurred);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,14 +632,16 @@ mod tests {
             let hashes = frame.bytes().map(u64::from);
             hashes
                 .map(|hash| Painted {
-                    rect: DamageRect::default(),
+                    // The place of a primitive tells which one it is.
+                    rect: rect(hash as i32, 0, hash as i32 + 1, 1),
                     hash,
+                    reach: 0,
                 })
                 .collect()
         };
         let mut changed = Vec::new();
-        CommonOrder::default().each_change(&painted(old), &painted(new), |painted| {
-            changed.push(painted.hash as u8);
+        CommonOrder::default().each_change(&painted(old), &painted(new), |rect| {
+            changed.push(rect.left as u8);
         });
         changed.sort_unstable();
         String::from_utf8(changed).expect("the letters are ASCII")

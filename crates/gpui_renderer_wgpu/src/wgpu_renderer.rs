@@ -8,6 +8,7 @@ use crate::pipeline_cache::{DiskPipelineCache, PipelineKind, PipelineVariant};
 use crate::wgpu_context::{BackendFailures, backend_attempts, opengl_forced, vulkan_drivers_named};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
+use backdrop_blur::{BackdropBlurPipelines, BackdropBlurs};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuSpecs, HighWater, MonochromeSprite, PaintedPath,
@@ -55,9 +56,17 @@ impl FrameInstances {
 }
 
 /// Shader variant for backends with storage buffer support.
-pub(crate) const STORAGE_BUFFER_SHADERS: &str = concat!(
+const STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
     include_str!("shaders_storage.wgsl"),
+);
+
+/// What the pipelines in the disk cache are compiled from, which names its file.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const CACHED_SHADERS: &str = concat!(
+    include_str!("shaders.wgsl"),
+    include_str!("shaders_storage.wgsl"),
+    include_str!("shaders_backdrop_blur.wgsl"),
 );
 
 fn create_storage_shader_module(device: &wgpu::Device) -> wgpu::ShaderModule {
@@ -330,6 +339,8 @@ pub(crate) struct SharedPipelines {
     #[cfg(not(target_family = "wasm"))]
     disk_cache: Option<Arc<DiskPipelineCache>>,
     built: Mutex<Vec<Arc<WgpuPipelines>>>,
+    /// Built by the first frame that draws a backdrop blur, for each target format.
+    backdrop_blurs: Mutex<Vec<Arc<BackdropBlurPipelines>>>,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -454,6 +465,8 @@ struct WgpuRendererCore {
     depth_prepass: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
+    /// Held while the frames that are drawn have a backdrop blur.
+    backdrop_blurs: Option<BackdropBlurs>,
     /// The format pipelines draw into: the headless render target, and lazily built pipelines.
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
@@ -1029,6 +1042,7 @@ impl SharedPipelines {
             #[cfg(not(target_family = "wasm"))]
             disk_cache,
             built: Mutex::default(),
+            backdrop_blurs: Mutex::default(),
         }
     }
 
@@ -2306,6 +2320,7 @@ impl WgpuRendererCore {
             depth_prepass,
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
+            backdrop_blurs: None,
             target_format,
             max_texture_size,
             instance_staging: Vec::new(),
@@ -2395,6 +2410,42 @@ impl WgpuRendererCore {
             self.max_texture_size
         );
 
+        let backdrop_blurs = self.prepare_backdrop_blurs(scene, size);
+        // The depth target is not kept between passes, and each blur starts a new one.
+        let depth_prepass = self.depth_prepass();
+        if depth_prepass && backdrop_blurs.is_some() {
+            self.set_depth_prepass(false);
+        }
+        let result = self.render_passes(
+            scene,
+            target_view,
+            size,
+            clear_color,
+            backdrop_blurs.as_ref(),
+            queries,
+        );
+        if depth_prepass && backdrop_blurs.is_some() {
+            self.set_depth_prepass(true);
+        }
+        self.backdrop_blurs = backdrop_blurs;
+        result
+    }
+
+    fn set_depth_prepass(&mut self, depth_prepass: bool) {
+        self.depth_prepass = depth_prepass;
+        let alpha_mode = self.resources.pipelines.key.alpha_mode;
+        self.switch_pipelines(self.target_format, alpha_mode);
+    }
+
+    fn render_passes(
+        &mut self,
+        scene: &Scene,
+        target_view: &wgpu::TextureView,
+        size: Size<DevicePixels>,
+        clear_color: wgpu::Color,
+        backdrop_blurs: Option<&BackdropBlurs>,
+        queries: Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<()> {
         if !scene.subpixel_sprites.is_empty() {
             self.ensure_subpixel_pipeline();
         }
@@ -2416,11 +2467,18 @@ impl WgpuRendererCore {
             resources.written_gamma = Some(gamma_params);
         }
 
-        self.record_frame(scene, target_view, size, clear_color, queries)
-            .inspect_err(|_| {
-                // Queue writes are staged before encoding; flush them even if the frame fails.
-                self.resources.queue.submit(std::iter::empty());
-            })
+        self.record_frame(
+            scene,
+            target_view,
+            size,
+            clear_color,
+            backdrop_blurs,
+            queries,
+        )
+        .inspect_err(|_| {
+            // Queue writes are staged before encoding; flush them even if the frame fails.
+            self.resources.queue.submit(std::iter::empty());
+        })
     }
 
     fn record_frame(
@@ -2429,6 +2487,7 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
+        backdrop_blurs: Option<&BackdropBlurs>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         let mut instance_offset = 0;
@@ -2496,35 +2555,16 @@ impl WgpuRendererCore {
         self.atlas.before_frame(&mut encoder);
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
-                timestamp_writes: queries
-                    .as_deref_mut()
-                    .and_then(|queries| queries.timestamp_writes()),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: depth_view.map(|view| {
-                    wgpu::RenderPassDepthStencilAttachment {
-                        view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    }
-                }),
-                ..Default::default()
-            });
-            if let Some(queries) = queries.as_deref_mut() {
-                queries.pass_began(&mut pass);
-            }
+            // A pass can't read what it draws into, so blurs need the frame in a texture first.
+            let main_view = backdrop_blurs.map_or(frame_view, BackdropBlurs::frame_view);
+            let mut pass = begin_pass(
+                &mut encoder,
+                "main_pass",
+                main_view,
+                wgpu::LoadOp::Clear(clear_color),
+                depth_view,
+                &mut queries,
+            );
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
             let mut bound = BoundPassState::default();
 
@@ -2651,11 +2691,37 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
+                    PrimitiveBatch::BackdropBlurs(range) => {
+                        let Some(blurs) = backdrop_blurs else {
+                            continue;
+                        };
+                        for index in range.filter(|index| blurs.shows(*index)) {
+                            if let Some(queries) = queries.as_deref_mut() {
+                                queries.pass_ending(&mut pass);
+                            }
+                            drop(pass);
+                            blurs.filter(index, &mut encoder, &mut queries);
+                            pass = begin_pass(
+                                &mut encoder,
+                                "main_pass_after_backdrop_blur",
+                                main_view,
+                                wgpu::LoadOp::Load,
+                                None,
+                                &mut queries,
+                            );
+                            blurs.composite(index, &mut pass);
+                            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+                            bound = BoundPassState::default();
+                        }
+                    }
                 }
             }
-            if let Some(queries) = queries {
+            if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_ending(&mut pass);
             }
+        }
+        if let Some(blurs) = backdrop_blurs {
+            blurs.copy_frame(&mut encoder, frame_view, &mut queries);
         }
 
         self.resources()
@@ -3266,6 +3332,7 @@ impl WgpuRendererCore {
     /// Gives back memory that recent frames didn't need. A frame grows the instance data again if
     /// it has to, so what is drawn stays the same.
     fn trim_memory(&mut self, level: TrimLevel) {
+        self.release_backdrop_blurs();
         let needed = self.instance_bytes.target(level);
         trim_buffer(&mut self.instance_staging, needed);
         for used in [
@@ -4166,6 +4233,45 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         self.check_gpu_errors()?;
         Ok(stats)
     }
+}
+
+/// Begins a render pass of a frame that draws into all of `view`.
+fn begin_pass<'encoder>(
+    encoder: &'encoder mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+    depth_view: Option<&wgpu::TextureView>,
+    queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
+) -> wgpu::RenderPass<'encoder> {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        timestamp_writes: queries
+            .as_deref_mut()
+            .and_then(|queries| queries.timestamp_writes()),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: depth_view.map(|view| wgpu::RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    if let Some(queries) = queries.as_deref_mut() {
+        queries.pass_began(&mut pass);
+    }
+    pass
 }
 
 /// GPU queries a benchmark records around each render pass of a frame.
@@ -5698,6 +5804,9 @@ mod tests {
     }
 }
 
+mod backdrop_blur;
+#[cfg(all(test, target_os = "linux"))]
+mod backdrop_blur_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod compact_sprite_tests;
 #[cfg(all(test, target_os = "linux"))]

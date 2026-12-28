@@ -169,6 +169,15 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.is_cursor_visible(), headless => true)
     }
 
+    /// The activation token that the application was started with, while no window has used it.
+    pub(crate) fn startup_activation_token(&self) -> Option<String> {
+        #[cfg(feature = "wayland")]
+        if let Self::Wayland(connection) = self {
+            return connection.startup_activation_token();
+        }
+        None
+    }
+
     pub(crate) fn open_uri(&self, uri: &str) {
         dispatch!(self, connection => connection.open_uri(uri), headless => ())
     }

@@ -1,25 +1,35 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/shaders.wgsl");
     println!("cargo:rerun-if-changed=src/shaders_storage.wgsl");
+    println!("cargo:rerun-if-changed=src/shaders_backdrop_blur.wgsl");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "linux" && target_os != "freebsd" {
         return;
     }
 
-    let source = format!(
-        "{}{}",
-        include_str!("src/shaders.wgsl"),
-        include_str!("src/shaders_storage.wgsl")
+    compile(
+        &format!(
+            "{}{}",
+            include_str!("src/shaders.wgsl"),
+            include_str!("src/shaders_storage.wgsl")
+        ),
+        "storage_shaders.spv",
     );
-    let module =
-        naga::front::wgsl::parse_str(&source).expect("gpui storage shader WGSL should parse");
+    compile(
+        include_str!("src/shaders_backdrop_blur.wgsl"),
+        "backdrop_blur_shaders.spv",
+    );
+}
+
+fn compile(source: &str, output: &str) {
+    let module = naga::front::wgsl::parse_str(source).expect("gpui shader WGSL should parse");
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
     )
     .validate(&module)
-    .expect("gpui storage shader WGSL should validate");
+    .expect("gpui shader WGSL should validate");
 
     let mut capabilities = naga::FastHashSet::default();
     capabilities.extend([
@@ -47,7 +57,7 @@ fn main() {
         ray_query_initialization_tracking: true,
         use_storage_input_output_16: false,
         // Relies on every GPUI bind group layout declaring contiguous bindings starting at 0
-        // (globals 0..=1, instances 0, path tiles 0..=2, texture 0..=1) so wgpu-hal's renumbering
+        // (globals 0..=1, instances 0, path tiles 0..=2, texture 0..=1, blur parameters 0) so wgpu-hal's renumbering
         // matches these identity bindings. Any sparse binding gap would break passthrough silently.
         fake_missing_bindings: true,
         binding_map: Default::default(),
@@ -59,12 +69,11 @@ fn main() {
     };
 
     let words = naga::back::spv::write_vec(&module, &info, &options, None)
-        .expect("gpui storage shader SPIR-V emission should succeed");
+        .expect("gpui shader SPIR-V emission should succeed");
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for word in words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
-    std::fs::write(out_dir.join("storage_shaders.spv"), &bytes)
-        .expect("write precompiled storage_shaders.spv");
+    std::fs::write(out_dir.join(output), &bytes).expect("write precompiled shader");
 }

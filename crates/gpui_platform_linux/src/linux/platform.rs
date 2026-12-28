@@ -123,6 +123,7 @@ pub(crate) struct LinuxCommon {
     pub(crate) signal: LoopSignal,
     pub(crate) menus: Vec<OwnedMenu>,
     app_name: Option<String>,
+    app_id: Option<String>,
     system_notifications: crate::linux::system_notifications::SystemNotificationState,
     #[cfg_attr(
         not(all(
@@ -186,6 +187,7 @@ impl LinuxCommon {
             signal,
             menus: Vec::new(),
             app_name: None,
+            app_id: None,
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
             ),
             power_sender,
@@ -1186,15 +1188,22 @@ impl Platform for LinuxPlatform {
         });
     }
 
-    fn set_app_identity(&self, _identifier: &str, name: &str) {
-        self.with_common(|common| common.app_name = Some(name.to_string()));
+    fn set_app_identity(&self, identifier: &str, name: &str) {
+        self.with_common(|common| {
+            common.app_id = Some(identifier.to_string());
+            common.app_name = Some(name.to_string());
+        });
     }
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
+        let activation_token = self.connection.borrow().startup_activation_token();
         self.with_common(|common| {
-            common
-                .system_notifications
-                .show(common.app_name.as_deref(), notification)
+            let source = crate::linux::system_notifications::NotificationSource {
+                app_name: common.app_name.clone(),
+                app_id: common.app_id.clone(),
+                activation_token,
+            };
+            common.system_notifications.show(source, notification)
         });
     }
 

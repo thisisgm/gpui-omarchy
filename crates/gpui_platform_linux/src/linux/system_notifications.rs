@@ -1,21 +1,69 @@
-//! System notifications over the XDG notifications D-Bus interface, via
-//! `notify-rust`.
+//! System notifications over the XDG notifications D-Bus interface.
+//!
+//! One thread talks to the notification server. It is started by the first notification, and it
+//! remembers which notification of the server belongs to which tag, to replace or dismiss it.
 
 #[cfg(feature = "notifications")]
-use gpui_util::collections::FxHashMap;
+mod dbus;
+#[cfg(feature = "notifications")]
+mod worker;
+
+#[cfg(feature = "notifications")]
+use dbus::DbusServer;
 use std::cell::RefCell;
 use std::rc::Rc;
+#[cfg(feature = "notifications")]
+use worker::{Request, Worker};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-#[cfg(feature = "notifications")]
-use gpui::SharedString;
 use gpui::{ForegroundExecutor, SystemNotification, SystemNotificationResponse, Task};
 
 /// The XDG action key invoked when the user activates the notification body
 /// rather than a specific action button.
 #[cfg(feature = "notifications")]
 const DEFAULT_ACTION: &str = "default";
+
+/// The XDG action key of the button at `index`. The application's own action ids stay out of the
+/// protocol, where one of them could be taken for [`DEFAULT_ACTION`].
+#[cfg(feature = "notifications")]
+fn action_key(index: usize) -> String {
+    format!("gpui-action-{index}")
+}
+
+/// Who a notification comes from, for the server to show or to look up.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NotificationSource {
+    pub(crate) app_name: Option<String>,
+    /// The application id that was set, which names the desktop entry.
+    pub(crate) app_id: Option<String>,
+    /// A token that the application was started with and hasn't used yet.
+    pub(crate) activation_token: Option<String>,
+}
+
+#[cfg(feature = "notifications")]
+impl NotificationSource {
+    fn request(self, notification: SystemNotification) -> Request {
+        let app_name = self.app_name.or_else(executable_name).unwrap_or_default();
+        // The hint is the name of the desktop file without its extension.
+        let desktop_entry = self.app_id.map(|app_id| {
+            let name = app_id.strip_suffix(".desktop");
+            name.map_or(app_id.clone(), str::to_string)
+        });
+        Request {
+            app_name,
+            desktop_entry: desktop_entry.filter(|name| !name.is_empty()),
+            activation_token: self.activation_token.filter(|token| !token.is_empty()),
+            notification,
+        }
+    }
+}
+
+#[cfg(feature = "notifications")]
+fn executable_name() -> Option<String> {
+    let path = std::env::current_exe().ok()?;
+    Some(path.file_name()?.to_string_lossy().into_owned())
+}
 
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
 
@@ -24,6 +72,8 @@ pub(crate) struct SystemNotificationState {
     response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
     callback: ResponseCallback,
     _response_task: Option<Task<()>>,
+    #[cfg(feature = "notifications")]
+    worker: Option<Worker>,
 }
 
 impl SystemNotificationState {
@@ -34,71 +84,56 @@ impl SystemNotificationState {
             response_receiver: Some(response_receiver),
             callback: Rc::new(RefCell::new(None)),
             _response_task: None,
+            #[cfg(feature = "notifications")]
+            worker: None,
         }
     }
 
     #[cfg(not(feature = "notifications"))]
-    pub(crate) fn show(&self, _app_name: Option<&str>, _notification: SystemNotification) {
+    pub(crate) fn show(&mut self, _source: NotificationSource, _notification: SystemNotification) {
         log::debug!("system notifications require the notifications feature");
         let _ = &self.response_sender;
     }
 
     #[cfg(feature = "notifications")]
-    pub(crate) fn show(&self, app_name: Option<&str>, notification: SystemNotification) {
-        let mut builder = notify_rust::Notification::new();
-        if let Some(app_name) = app_name {
-            builder.appname(app_name);
-        }
-        builder
-            .summary(&notification.title)
-            .body(&notification.body)
-            .action(DEFAULT_ACTION, DEFAULT_ACTION);
-        let mut action_ids = FxHashMap::default();
-        for (index, action) in notification.actions.iter().enumerate() {
-            let transport_id = format!("gpui-action-{index}");
-            builder.action(&transport_id, &action.label);
-            action_ids.insert(transport_id, action.id.clone());
-        }
-        let built = builder.finalize();
+    pub(crate) fn show(&mut self, source: NotificationSource, notification: SystemNotification) {
+        self.show_on(None, source, notification);
+    }
 
-        let sender = self.response_sender.clone();
-        let tag = notification.tag.clone();
-        // `show` connects to the session bus and `wait_for_action` blocks
-        // until the notification closes, so both run off the UI thread.
-        let spawn_result = std::thread::Builder::new()
-            .name("system-notification".to_string())
-            .spawn(move || match built.show() {
-                Ok(handle) => handle.wait_for_action(|action| {
-                    let action_id = match action {
-                        // Sent by `notify-rust` when the notification closes
-                        // without being activated.
-                        "__closed" => return,
-                        transport_id => {
-                            let Some(action_id) = response_action_id(transport_id, &action_ids)
-                            else {
-                                log::warn!(
-                                    "system notification returned unknown action {transport_id:?}"
-                                );
-                                return;
-                            };
-                            action_id
-                        }
-                    };
-                    sender
-                        .unbounded_send(SystemNotificationResponse { tag, action_id })
-                        .ok();
-                }),
-                Err(error) => log::warn!("failed to show system notification: {error}"),
-            });
-        if let Err(error) = spawn_result {
-            log::warn!("failed to spawn system notification thread: {error}");
+    /// Shows a notification on the bus at `address`, or on the session bus. The thread stays with
+    /// the bus that it was started for.
+    #[cfg(feature = "notifications")]
+    fn show_on(
+        &mut self,
+        address: Option<String>,
+        source: NotificationSource,
+        notification: SystemNotification,
+    ) {
+        if self.worker.as_ref().is_none_or(Worker::is_gone) {
+            let connect = async move || DbusServer::connect(address.as_deref()).await;
+            match Worker::start(connect, self.response_sender.clone()) {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => {
+                    log::warn!("failed to spawn system notification thread: {error}");
+                    return;
+                }
+            }
+        }
+        if let Some(worker) = &mut self.worker {
+            worker.show(source.request(notification));
         }
     }
 
-    pub(crate) fn dismiss(&self, _tag: &str) {
-        // The XDG notifications protocol only allows closing via the
-        // server-assigned id on a live handle, which `wait_for_action`
-        // consumes; stale notifications simply age out of the shade.
+    #[cfg(not(feature = "notifications"))]
+    pub(crate) fn dismiss(&mut self, _tag: &str) {}
+
+    /// Closes the notification that was last shown with `tag`, if it is still there.
+    #[cfg(feature = "notifications")]
+    pub(crate) fn dismiss(&mut self, tag: &str) {
+        // Without a thread, nothing was shown.
+        if let Some(worker) = &mut self.worker {
+            worker.dismiss(tag.to_string().into());
+        }
     }
 
     pub(crate) fn on_response(
@@ -108,7 +143,7 @@ impl SystemNotificationState {
     ) {
         *self.callback.borrow_mut() = Some(callback);
 
-        // Responses arrive from per-notification threads; this task hands
+        // Responses arrive from the notification thread; this task hands
         // them to the registered callback on the main thread.
         if let Some(mut receiver) = self.response_receiver.take() {
             let callback = self.callback.clone();
@@ -127,38 +162,54 @@ impl SystemNotificationState {
     }
 }
 
-#[cfg(feature = "notifications")]
-fn response_action_id(
-    transport_id: &str,
-    action_ids: &FxHashMap<String, SharedString>,
-) -> Option<Option<SharedString>> {
-    if transport_id == DEFAULT_ACTION {
-        Some(None)
-    } else {
-        action_ids.get(transport_id).cloned().map(Some)
-    }
-}
-
 #[cfg(all(test, feature = "notifications"))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn caller_action_ids_do_not_collide_with_transport_action_ids() {
-        let action_ids = FxHashMap::from_iter([
-            ("gpui-action-0".to_string(), SharedString::from("default")),
-            ("gpui-action-1".to_string(), SharedString::from("__closed")),
-        ]);
+    fn request(source: NotificationSource) -> Request {
+        source.request(SystemNotification {
+            tag: "tag".into(),
+            title: "Title".into(),
+            body: "Body".into(),
+            actions: Vec::new(),
+        })
+    }
 
-        assert_eq!(response_action_id(DEFAULT_ACTION, &action_ids), Some(None));
-        assert_eq!(
-            response_action_id("gpui-action-0", &action_ids),
-            Some(Some("default".into()))
-        );
-        assert_eq!(
-            response_action_id("gpui-action-1", &action_ids),
-            Some(Some("__closed".into()))
-        );
-        assert_eq!(response_action_id("unknown", &action_ids), None);
+    #[test]
+    fn the_desktop_entry_is_the_application_id_without_an_extension() {
+        for (app_id, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some(".desktop"), None),
+            (Some("dev.example.App"), Some("dev.example.App")),
+            (Some("dev.example.App.desktop"), Some("dev.example.App")),
+        ] {
+            let request = request(NotificationSource {
+                app_id: app_id.map(str::to_string),
+                ..NotificationSource::default()
+            });
+            assert_eq!(request.desktop_entry.as_deref(), expected, "{app_id:?}");
+        }
+    }
+
+    #[test]
+    fn an_application_without_a_name_goes_by_its_executable() {
+        let unnamed = request(NotificationSource::default());
+        assert!(unnamed.app_name.contains("gpui_platform_linux"));
+        assert_eq!(unnamed.activation_token, None);
+        let named = request(NotificationSource {
+            app_name: Some("Example".to_string()),
+            activation_token: Some("token".to_string()),
+            ..NotificationSource::default()
+        });
+        assert_eq!(named.app_name, "Example");
+        assert_eq!(named.activation_token.as_deref(), Some("token"));
+    }
+
+    #[test]
+    fn the_thread_is_started_by_the_first_notification() {
+        let mut state = SystemNotificationState::new();
+        state.dismiss("tag");
+        assert!(state.worker.is_none());
     }
 }

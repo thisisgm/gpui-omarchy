@@ -417,7 +417,7 @@ impl WgpuContext {
         let backend = WgpuBackend::Native(info.backend);
         let uses_texture = Self::requires_texture_instance_data(&adapter);
         let pipeline_cache = if !uses_texture {
-            DiskPipelineCache::load(&device, &info, crate::wgpu_renderer::STORAGE_BUFFER_SHADERS)
+            DiskPipelineCache::load(&device, &info, crate::wgpu_renderer::CACHED_SHADERS)
         } else {
             None
         };
@@ -818,7 +818,7 @@ impl WgpuContext {
                         DiskPipelineCache::load(
                             &device,
                             &info,
-                            crate::wgpu_renderer::STORAGE_BUFFER_SHADERS,
+                            crate::wgpu_renderer::CACHED_SHADERS,
                         )
                     })
                     .flatten();

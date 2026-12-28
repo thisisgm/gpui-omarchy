@@ -74,6 +74,8 @@ pub(crate) enum PipelineKind {
     Base { premultiplied_alpha: bool },
     /// Subpixel text, which is built when a scene first draws it.
     Subpixel,
+    /// Backdrop blurs, which are built when a scene first draws one.
+    BackdropBlur,
 }
 
 impl PipelineVariant {
@@ -106,6 +108,7 @@ impl PipelineVariant {
                 premultiplied_alpha: true,
             } => 1,
             PipelineKind::Subpixel => 2,
+            PipelineKind::BackdropBlur => 3,
         };
         Some(1 << (kind * 4 + format * 2 + u32::from(self.depth_prepass)))
     }
@@ -613,6 +616,7 @@ mod tests {
                         premultiplied_alpha: true,
                     },
                     PipelineKind::Subpixel,
+                    PipelineKind::BackdropBlur,
                 ] {
                     let variant = PipelineVariant {
                         target_format,

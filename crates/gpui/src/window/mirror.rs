@@ -219,6 +219,13 @@ impl Mirror {
                 native_view.bounds.origin.x += self.scaled_shift(&native_view.bounds);
                 native_view.content_mask = mask;
             }
+            Primitive::BackdropBlur(blur) => {
+                blur.bounds.origin.x += self.scaled_shift(&blur.bounds);
+                if reflect {
+                    blur.corner_radii = swap_corners(blur.corner_radii);
+                }
+                blur.content_mask = mask;
+            }
         }
     }
 

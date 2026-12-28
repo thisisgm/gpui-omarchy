@@ -7,6 +7,8 @@ mod platform;
 #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 mod power;
 mod system_notifications;
+#[cfg(all(test, any(feature = "notifications", feature = "xdg-portal")))]
+mod test_bus;
 #[cfg(feature = "text-system")]
 mod text_system;
 #[cfg(any(feature = "wayland", feature = "x11"))]

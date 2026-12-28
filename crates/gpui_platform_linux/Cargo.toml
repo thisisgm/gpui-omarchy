@@ -19,8 +19,9 @@ default = ["wayland", "x11", "credentials", "font-kit", "notifications", "xdg-po
 # Secret Service credential storage through oo7.
 credentials = ["dep:oo7"]
 font-kit = ["gpui_renderer_wgpu?/font-kit"]
-# Desktop notifications through notify-rust.
-notifications = ["dep:notify-rust"]
+# Desktop notifications, over the D-Bus connection that ashpd brings. Nothing uses notify-rust any
+# more. It stays until a release that may change Cargo.lock.
+notifications = ["dep:notify-rust", "dep:ashpd"]
 # Lets `GPUI_HEADLESS_BACKEND` give headless windows a renderer.
 headless-renderer = ["gpui/headless-renderer", "gpui_renderer_wgpu", "gpui_renderer_wgpu/headless-renderer"]
 test-support = ["gpui/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer"]
@@ -147,4 +148,4 @@ gpui = { path = "../../crates/gpui", default-features = false , package = "gpui"
 smol.workspace = true
 
 [package.metadata.cargo-shear]
-ignored = ["scap"]
+ignored = ["scap", "notify-rust"]

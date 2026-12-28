@@ -1615,6 +1615,10 @@ impl WaylandConnection {
 }
 
 impl WaylandConnection {
+    pub(crate) fn startup_activation_token(&self) -> Option<String> {
+        self.0.borrow().startup_activation_token.clone()
+    }
+
     pub(crate) fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(self.0.borrow().keyboard_layout.clone())
     }
