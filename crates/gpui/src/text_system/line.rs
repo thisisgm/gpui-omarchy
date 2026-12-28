@@ -1,7 +1,8 @@
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, PrecisePixels,
-    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
-    WrapBoundary, WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, TextTrim,
+    UnderlineStyle, Window, WrapBoundary, WrappedLineLayout, black, fill, point, px, size,
+    underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -490,6 +491,7 @@ impl WrappedLine {
             None => self.layout.wrap_width,
         };
 
+        let align = self.faded_alignment(align, align_width, line_height, window);
         let record = window.record_text(&self.text, self.layout.font_size());
         self.paint_rows(
             origin,
@@ -534,6 +536,7 @@ impl WrappedLine {
         if !has_background(&self.decoration_runs) {
             return Ok(());
         }
+        let align = self.faded_alignment(align, align_width, line_height, window);
         self.paint_rows(
             origin,
             line_height,
@@ -553,6 +556,27 @@ impl WrappedLine {
                 )
             },
         )
+    }
+
+    fn faded_alignment(
+        &self,
+        align: TextAlign,
+        width: Option<Pixels>,
+        line_height: Pixels,
+        window: &Window,
+    ) -> TextAlign {
+        if align == TextAlign::Left
+            && window.align_faded_text()
+            && width.is_some_and(|width| self.size(line_height).width > width)
+            && unicode_bidi::BidiInfo::new(&self.text, None)
+                .paragraphs
+                .first()
+                .is_some_and(|paragraph| paragraph.level.is_rtl())
+        {
+            TextAlign::Right
+        } else {
+            align
+        }
     }
 
     fn paint_rows(
@@ -648,6 +672,14 @@ impl<'a> DecorationCursor<'a> {
     }
 }
 
+fn cap_baseline_offset(ascent: Pixels, descent: Pixels, cap: Pixels) -> Pixels {
+    if cap.0.is_finite() && cap > Pixels::ZERO && cap <= ascent {
+        (descent - (ascent - cap)) / 2.
+    } else {
+        Pixels::ZERO
+    }
+}
+
 /// `record` is what [`Window::record_text`] returned for the line, or `None` if its string isn't
 /// known.
 fn paint_line(
@@ -671,8 +703,19 @@ fn paint_line(
 ) -> Result<()> {
     window.paint_layer(|window| {
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
-        let baseline_offset = point(px(0.), padding_top + layout.ascent);
-        let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
+        let trim_offset = if window.text_trim() == TextTrim::Cap {
+            layout.runs.first().map_or(Pixels::ZERO, |run| {
+                let cap = window
+                    .text_system()
+                    .cap_height(run.font_id, layout.font_size);
+                cap_baseline_offset(layout.ascent, layout.descent, cap)
+            })
+        } else {
+            Pixels::ZERO
+        };
+        let baseline_offset = point(px(0.), padding_top + layout.ascent + trim_offset);
+        let underline_y_offset =
+            underline_y_offset(line_height, layout.ascent, layout.descent) + trim_offset;
         let mut decoration = DecorationCursor::new(decoration_runs);
         let mut run_start = 0;
         let mut wraps = wrap_boundaries.iter().peekable();
@@ -703,6 +746,7 @@ fn paint_line(
         let line = |origin, width| Bounds::new(origin, size(width, line_height));
         let row = line(glyph_origin, line_width(layout, text, px(0.), wraps.peek()));
         let mut unit = window.enter_text_unit(row, true);
+        window.set_text_fade_row(row);
         window.record_text_row(record, row);
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
@@ -772,6 +816,7 @@ fn paint_line(
                         line_width(layout, text, glyph.position.x, wraps.peek()),
                     );
                     unit = window.enter_text_unit(row, true);
+                    window.set_text_fade_row(row);
                     window.record_text_row(record, row);
                 }
 
@@ -865,8 +910,7 @@ fn paint_line(
                     size: max_glyph_size,
                 };
 
-                let content_mask = window.content_mask();
-                if max_glyph_bounds.intersects(&content_mask.bounds) {
+                if window.glyph_is_visible(max_glyph_bounds) {
                     let vertical_offset = point(px(0.0), glyph.position.y);
                     let painted = if glyph.is_emoji {
                         window.paint_emoji(
@@ -1180,6 +1224,15 @@ mod tests {
         ShapedRun, Styled, TestAppContext, TextRun, Underline, canvas, font, hsla,
     };
     use std::rc::Rc;
+
+    #[test]
+    fn wave4b2a_cap_trim_uses_only_valid_font_metrics() {
+        assert_eq!(cap_baseline_offset(px(14.), px(4.), px(8.)), px(-1.));
+        assert_eq!(cap_baseline_offset(px(14.), px(6.), px(12.)), px(2.));
+        for cap in [0., -1., 15., f32::NAN, f32::INFINITY] {
+            assert_eq!(cap_baseline_offset(px(14.), px(4.), px(cap)), px(0.));
+        }
+    }
 
     #[test]
     fn decorations_follow_logical_indices_in_visual_order() {

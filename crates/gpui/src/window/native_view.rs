@@ -262,7 +262,7 @@ impl Element for NativeViewElement {
         let id = self.0.0.id;
         let bounds = window.snap_bounds(hitbox.bounds);
         let content_mask = window.snapped_content_mask();
-        window.next_frame.scene.insert_primitive(PaintNativeView {
+        let mut primitive = crate::Primitive::NativeView(PaintNativeView {
             order: 0,
             id,
             hitbox_id: hitbox.id,
@@ -270,6 +270,15 @@ impl Element for NativeViewElement {
             content_mask,
             background: self.0.0.background.get(),
         });
+        if window.present_scope.is_some() {
+            if window.mirror.enabled {
+                window
+                    .mirror
+                    .primitive(&mut primitive, window.mirror_mask());
+            }
+            window.present_primitive(&mut primitive);
+        }
+        window.next_frame.scene.insert_primitive(primitive);
     }
 }
 

@@ -171,7 +171,10 @@ impl Scene {
                 continue;
             };
             let pose = animation.transformation.at(elapsed);
-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
+            sprite.transformation = pose.into_matrix(
+                animation.center / animation.present_scale,
+                animation.scale_factor * animation.present_scale,
+            );
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
     }
@@ -814,6 +817,61 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    pub(crate) fn apply_present(
+        &mut self,
+        map: crate::window::PresentMap,
+        dpi: f32,
+        clip: Bounds<ScaledPixels>,
+    ) {
+        let scale = map.scale;
+        let offset = map.offset.scale(dpi);
+        let map_bounds = |bounds| map.device_bounds(bounds, dpi);
+        let (bounds, mask) = match self {
+            Self::Shadow(shadow) => {
+                shadow.shape_bounds = map_bounds(shadow.shape_bounds);
+                shadow.blur_radius = shadow.blur_radius * scale;
+                shadow.corner_radii = shadow.corner_radii.map(|radius| *radius * scale);
+                shadow.shape_corner_radii = shadow.shape_corner_radii.map(|radius| *radius * scale);
+                (&mut shadow.bounds, &mut shadow.content_mask)
+            }
+            Self::Quad(quad) => {
+                quad.corner_radii = quad.corner_radii.map(|radius| *radius * scale);
+                quad.border_widths = quad.border_widths.map(|width| *width * scale);
+                (&mut quad.bounds, &mut quad.content_mask)
+            }
+            // Paths are transformed before binning by Window::paint_path.
+            Self::Path(_) => return,
+            Self::Underline(underline) => {
+                underline.thickness = underline.thickness * scale;
+                (&mut underline.bounds, &mut underline.content_mask)
+            }
+            Self::MonochromeSprite(sprite) => {
+                sprite.transformation = sprite.transformation.present_scaled(scale, offset);
+                scale_text_fade(&mut sprite.edge_fade, scale, offset.x.0);
+                (&mut sprite.bounds, &mut sprite.content_mask)
+            }
+            Self::SubpixelSprite(sprite) => {
+                sprite.transformation = sprite.transformation.present_scaled(scale, offset);
+                scale_text_fade(&mut sprite.edge_fade, scale, offset.x.0);
+                (&mut sprite.bounds, &mut sprite.content_mask)
+            }
+            Self::PolychromeSprite(sprite) => {
+                scale_text_fade(&mut sprite.edge_fade, scale, offset.x.0);
+                sprite.corner_radii = sprite.corner_radii.map(|radius| *radius * scale);
+                (&mut sprite.bounds, &mut sprite.content_mask)
+            }
+            Self::Surface(surface) => (&mut surface.bounds, &mut surface.content_mask),
+            Self::NativeView(view) => (&mut view.bounds, &mut view.content_mask),
+            Self::BackdropBlur(blur) => {
+                blur.corner_radii = blur.corner_radii.map(|radius| *radius * scale);
+                blur.radius = (blur.radius * scale).min(BackdropBlur::MAX_RADIUS);
+                (&mut blur.bounds, &mut blur.content_mask)
+            }
+        };
+        *bounds = map_bounds(*bounds);
+        mask.bounds = clip;
+    }
+
     fn shift(&mut self, delta: Point<ScaledPixels>, parent_mask: &ContentMask<ScaledPixels>) {
         let (bounds, mask) = match self {
             Self::Shadow(shadow) => {
@@ -828,14 +886,19 @@ impl Primitive {
             }
             Self::Underline(underline) => (&mut underline.bounds, &mut underline.content_mask),
             Self::MonochromeSprite(sprite) => {
+                scale_text_fade(&mut sprite.edge_fade, 1., delta.x.0);
                 sprite.transformation = sprite.transformation.moved(delta);
                 (&mut sprite.bounds, &mut sprite.content_mask)
             }
             Self::SubpixelSprite(sprite) => {
+                scale_text_fade(&mut sprite.edge_fade, 1., delta.x.0);
                 sprite.transformation = sprite.transformation.moved(delta);
                 (&mut sprite.bounds, &mut sprite.content_mask)
             }
-            Self::PolychromeSprite(sprite) => (&mut sprite.bounds, &mut sprite.content_mask),
+            Self::PolychromeSprite(sprite) => {
+                scale_text_fade(&mut sprite.edge_fade, 1., delta.x.0);
+                (&mut sprite.bounds, &mut sprite.content_mask)
+            }
             Self::Surface(surface) => (&mut surface.bounds, &mut surface.content_mask),
             Self::NativeView(view) => (&mut view.bounds, &mut view.content_mask),
             Self::BackdropBlur(blur) => (&mut blur.bounds, &mut blur.content_mask),
@@ -915,6 +978,15 @@ impl Primitive {
             Primitive::NativeView(native_view) => &native_view.content_mask,
             Primitive::BackdropBlur(blur) => &blur.content_mask,
         }
+    }
+}
+
+fn scale_text_fade(fade: &mut [f32; 4], scale: f32, offset: f32) {
+    if fade[2] > 0. || fade[3] > 0. {
+        fade[0] = fade[0] * scale + offset;
+        fade[1] = fade[1] * scale + offset;
+        fade[2] *= scale;
+        fade[3] *= scale;
     }
 }
 
@@ -1387,6 +1459,11 @@ impl TransformationMatrix {
         }
     }
 
+    fn present_scaled(mut self, scale: f32, offset: Point<ScaledPixels>) -> Self {
+        self.translation = self.translation.map(|value| value * scale);
+        self.moved(offset)
+    }
+
     /// Perform matrix multiplication with another transformation
     /// to produce a new transformation that is the result of
     /// applying both transformations: first, `other`, then `self`.
@@ -1477,6 +1554,7 @@ pub struct MonochromeSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
     pub transformation: TransformationMatrix,
+    pub edge_fade: [f32; 4],
 }
 
 /// Refers to an animation of the scene a sprite is inserted into.
@@ -1506,6 +1584,7 @@ pub(crate) struct SpriteAnimation {
     center: Point<Pixels>,
     scale_factor: f32,
     base_color: Hsla,
+    present_scale: f32,
     sprite_index: usize,
 }
 
@@ -1513,6 +1592,11 @@ impl SpriteAnimation {
     /// Moves the animation's center with a sprite a mirrored window painted elsewhere.
     pub(crate) fn shift_center(&mut self, shift: Pixels) {
         self.center.x += shift;
+    }
+
+    pub(crate) fn apply_present(&mut self, map: crate::window::PresentMap) {
+        self.center = map.point(self.center);
+        self.present_scale = map.scale;
     }
 
     pub(crate) fn new(
@@ -1525,6 +1609,7 @@ impl SpriteAnimation {
             center,
             scale_factor,
             base_color: Hsla::default(),
+            present_scale: 1.,
             sprite_index: usize::MAX,
         }
     }
@@ -1547,6 +1632,7 @@ pub struct SubpixelSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
     pub transformation: TransformationMatrix,
+    pub edge_fade: [f32; 4],
 }
 
 impl From<SubpixelSprite> for Primitive {
@@ -1567,6 +1653,7 @@ pub struct PolychromeSprite {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+    pub edge_fade: [f32; 4],
 }
 
 impl From<PolychromeSprite> for Primitive {

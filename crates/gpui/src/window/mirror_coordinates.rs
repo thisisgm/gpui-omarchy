@@ -24,6 +24,12 @@ impl Window {
         scroll: bool,
     ) -> (Point<Pixels>, bool) {
         let frame = self.pointer_for_read();
+        let logical = self
+            .presented_pointer_map(position)
+            .map_or(position, |map| map.inverse(position));
+        if !frame.mirror_input.enabled {
+            return (logical, true);
+        }
         let queried;
         let hits = if position == self.pointer_position_for_read() {
             self.pointer_hits_for_read()
@@ -32,7 +38,7 @@ impl Window {
             &queried
         };
         let (point, unmirrored, _) = frame.mirror_mapping(
-            position,
+            logical,
             owner,
             scroll,
             self.pointer_capture_for_read(),
@@ -103,9 +109,14 @@ impl Window {
 
 impl PointerFrame {
     pub(super) fn capture_at(&self, hitbox: HitboxId, position: Point<Pixels>) -> MirrorCapture {
+        let physical = position;
+        let position = self
+            .presented_hitboxes
+            .get(&hitbox)
+            .map_or(physical, |scope| scope.map.inverse(physical));
         let (logical, unmirrored, reflected) = if self.mirror_input.enabled {
             let owner = self.mirror_input.hit_scope(&self.hitboxes, hitbox);
-            self.mirror_mapping(position, owner, false, None, &self.hit_test(position))
+            self.mirror_mapping(position, owner, false, None, &self.hit_test(physical))
         } else {
             (position, false, false)
         };

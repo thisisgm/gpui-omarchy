@@ -1,4 +1,4 @@
-//! Packs glyphs and icons into 24-byte instances, instead of the 112 bytes of a
+//! Packs glyphs and icons into 24-byte instances, instead of the 128 bytes of a
 //! [`MonochromeSprite`]. What the sprites of a line of text have in common goes into a style.
 
 use bytemuck::{Pod, Zeroable};
@@ -49,7 +49,7 @@ impl SpriteStyle {
 impl CompactMonoSprite {
     /// Returns `None` if the sprite needs what only a full instance can say.
     fn new(sprite: &MonochromeSprite, style: u32) -> Option<Self> {
-        if sprite.transformation != TransformationMatrix::unit() {
+        if sprite.transformation != TransformationMatrix::unit() || sprite.edge_fade != [0.; 4] {
             return None;
         }
         let whole = |value: ScaledPixels| {
@@ -206,6 +206,7 @@ mod tests {
     fn sprite(index: usize, color: Hsla) -> MonochromeSprite {
         let origin = point(ScaledPixels(index as f32 * 8.), ScaledPixels(0.5));
         MonochromeSprite {
+            edge_fade: [0.; 4],
             order: 0,
             animation: SpriteAnimationId::NONE,
             tile: AtlasTile {

@@ -87,6 +87,11 @@ mod memory;
 #[cfg(test)]
 mod memory_tests;
 mod mirror;
+mod present;
+mod text_fade;
+pub use present::PresentTransform;
+pub(crate) use present::{PresentMap, PresentScope};
+use text_fade::text_edge_fade;
 mod mirror_coordinates;
 mod mirror_dash;
 mod mirror_event;
@@ -1325,6 +1330,7 @@ pub(crate) struct DeferredDraw {
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
+    present_scope: Option<PresentScope>,
     rem_size: Pixels,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
@@ -1375,6 +1381,7 @@ pub(crate) struct Frame {
     pointer_capture_request: Option<PointerCaptureRequest>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     non_translatable_prepaint_count: usize,
+    present_scope_count: usize,
     group_hitbox_count: usize,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
@@ -1405,6 +1412,7 @@ pub(crate) struct PrepaintStateIndex {
     tooltips_index: usize,
     deferred_draws_index: usize,
     non_translatable_prepaint_count: usize,
+    present_scope_count: usize,
     dispatch_tree_index: usize,
     dispatch_parent: Option<DispatchNodeId>,
     accessed_element_states_index: usize,
@@ -1414,6 +1422,7 @@ pub(crate) struct PrepaintStateIndex {
 
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
+    present_scope_count: usize,
     scene_index: usize,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     debug_bounds_index: usize,
@@ -1485,6 +1494,8 @@ impl ReplayOffset {
 #[derive(Default)]
 pub(crate) struct PointerFrame {
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
+    present_listeners: FxHashMap<usize, PresentMap>,
+    presented_hitboxes: FxHashMap<HitboxId, PresentScope>,
     pub(crate) hitboxes: Vec<Hitbox>,
     inert_hitboxes: FxHashSet<HitboxId>,
     capture: Cell<Option<MirrorCapture>>,
@@ -1516,6 +1527,8 @@ impl PointerFrame {
 
     fn clear(&mut self) {
         self.mouse_listeners.clear();
+        self.present_listeners.clear();
+        self.presented_hitboxes.clear();
         self.hitboxes.clear();
         self.inert_hitboxes.clear();
         self.capture.set(None);
@@ -1541,6 +1554,7 @@ struct MouseDispatch {
     hits: HitTest,
     keyboard: bool,
     scope: Option<usize>,
+    present: Option<PresentMap>,
     retired: Option<Rc<PointerFrame>>,
 }
 
@@ -1636,6 +1650,7 @@ impl Frame {
             pointer_capture_request: None,
             deferred_draws: Vec::new(),
             non_translatable_prepaint_count: 0,
+            present_scope_count: 0,
             group_hitbox_count: 0,
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
@@ -1674,6 +1689,7 @@ impl Frame {
         self.pointer_capture_request = None;
         self.deferred_draws.clear();
         self.non_translatable_prepaint_count = 0;
+        self.present_scope_count = 0;
         self.group_hitbox_count = 0;
         self.tab_stops.clear();
         self.focus = None;
@@ -1726,6 +1742,7 @@ impl PointerFrame {
             } else {
                 hitbox.bounds.intersect(&hitbox.content_mask.bounds)
             };
+            let bounds = self.presented_hit_bounds(index, hitbox).unwrap_or(bounds);
             let inert = self.inert_hitboxes.contains(&hitbox.id);
             (index, hitbox, bounds, inert)
         });
@@ -2116,6 +2133,9 @@ pub struct Window {
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
+    present_scope: Option<PresentScope>,
+    text_fade_clip: Option<(Bounds<Pixels>, Pixels)>,
+    text_edge_fade: [f32; 4],
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     mirror: Mirror,
@@ -3432,6 +3452,9 @@ impl Window {
             mirror: Mirror::default(),
             in_root_layout: false,
             pending_layout_mirrored: None,
+            present_scope: None,
+            text_fade_clip: None,
+            text_edge_fade: [0.; 4],
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -3966,6 +3989,53 @@ impl Window {
             style.refine(refinement);
         }
         style
+    }
+
+    pub(crate) fn text_trim(&self) -> crate::TextTrim {
+        self.text_style_stack
+            .iter()
+            .rev()
+            .find_map(|style| style.text_trim)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn with_text_fade<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        width: Pixels,
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let clip = self.content_mask().bounds;
+        let mask = Bounds::from_corners(
+            point(bounds.left(), clip.top()),
+            point(bounds.right(), clip.bottom()),
+        );
+        let mut physical_clip = self.physical_content_bounds();
+        if let Some(scope) = self.present_scope {
+            physical_clip = Bounds::from_corners(
+                scope.map.inverse(scope.clip.origin),
+                scope.map.inverse(scope.clip.bottom_right()),
+            );
+        }
+        let visible = self.mirror.bounds(bounds).intersect(&physical_clip);
+        let previous = self.text_fade_clip.replace((visible, width));
+        let previous_fade = mem::take(&mut self.text_edge_fade);
+        let value = self.with_content_mask(Some(ContentMask { bounds: mask }), paint);
+        self.text_edge_fade = previous_fade;
+        self.text_fade_clip = previous;
+        value
+    }
+
+    pub(crate) fn align_faded_text(&self) -> bool {
+        self.text_fade_clip.is_some()
+            && (!self.mirror.enabled || self.mirror.region_delta().is_some())
+    }
+
+    pub(crate) fn set_text_fade_row(&mut self, row: Bounds<Pixels>) {
+        if let Some((clip, width)) = self.text_fade_clip {
+            self.text_edge_fade = text_edge_fade(clip, self.mirror.bounds(row), width)
+                .map(|value| value * self.scale_factor());
+        }
     }
 
     /// Check if the platform window is maximized.
@@ -5069,6 +5139,19 @@ impl Window {
         } else {
             exclusions.iter().cloned().collect()
         };
+        let mut exclusions = exclusions;
+        if let Some(scope) = self.present_scope {
+            let mut primitive = Primitive::Underline(underline);
+            self.present_primitive(&mut primitive);
+            let Primitive::Underline(presented) = primitive else {
+                unreachable!()
+            };
+            underline = presented;
+            let offset = scope.map.offset.x.scale(self.scale_factor());
+            for span in &mut exclusions {
+                *span = span.start * scope.map.scale + offset..span.end * scope.map.scale + offset;
+            }
+        }
         if exclusions.is_empty() {
             self.next_frame.scene.insert_primitive(underline);
             return;
@@ -5204,6 +5287,7 @@ impl Window {
                 _ => self.record_mirror_surface(logical, *primitive.bounds()),
             }
         }
+        self.present_primitive(&mut primitive);
         self.next_frame.scene.insert_primitive(primitive);
     }
 
@@ -5354,7 +5438,9 @@ impl Window {
     pub fn mouse_position(&self) -> Point<Pixels> {
         let position = self.pointer_position_for_read();
         if !self.pointer_for_read().mirror_input.enabled {
-            return position;
+            return self
+                .presented_pointer_map(position)
+                .map_or(position, |map| map.inverse(position));
         }
         let event_scope = self
             .mouse_dispatch_for_read()
@@ -6205,14 +6291,21 @@ impl Window {
                 if let Some(mut element) = element {
                     let content_mask =
                         self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
+                    let scope = self.next_frame.deferred_draws[deferred_draw_ix].present_scope;
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                        self.with_rendered_view(current_view, |window| {
-                            window.with_rem_size(Some(rem_size), |window| {
-                                window.with_absolute_element_offset(absolute_offset, |window| {
-                                    window.with_content_mask(content_mask, |window| {
-                                        window
-                                            .with_modal_a11y(|window| element.prepaint(window, cx));
-                                    });
+                        self.with_present_scope(scope, |window| {
+                            window.with_rendered_view(current_view, |window| {
+                                window.with_rem_size(Some(rem_size), |window| {
+                                    window.with_absolute_element_offset(
+                                        absolute_offset,
+                                        |window| {
+                                            window.with_content_mask(content_mask, |window| {
+                                                window.with_modal_a11y(|window| {
+                                                    element.prepaint(window, cx)
+                                                });
+                                            });
+                                        },
+                                    );
                                 });
                             });
                         });
@@ -6282,10 +6375,12 @@ impl Window {
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                    self.with_rendered_view(deferred_draw.current_view, |window| {
-                        window.with_content_mask(content_mask, |window| {
-                            window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                                window.with_modal_a11y(|window| element.paint(window, cx));
+                    self.with_present_scope(deferred_draw.present_scope, |window| {
+                        window.with_rendered_view(deferred_draw.current_view, |window| {
+                            window.with_content_mask(content_mask, |window| {
+                                window.with_rem_size(Some(deferred_draw.rem_size), |window| {
+                                    window.with_modal_a11y(|window| element.paint(window, cx));
+                                });
                             });
                         });
                     });
@@ -6314,6 +6409,7 @@ impl Window {
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
             non_translatable_prepaint_count: self.next_frame.non_translatable_prepaint_count,
+            present_scope_count: self.next_frame.present_scope_count,
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             dispatch_parent: self.next_frame.dispatch_tree.active_node_id(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
@@ -6426,6 +6522,7 @@ impl Window {
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
+                    present_scope: deferred_draw.present_scope,
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
                     element: None,
@@ -6439,6 +6536,7 @@ impl Window {
 
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
+            present_scope_count: self.next_frame.present_scope_count,
             scene_index: self.next_frame.scene.len(),
             #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
@@ -6470,6 +6568,12 @@ impl Window {
         offset: ReplayOffset,
         coverage: Bounds<ScaledPixels>,
     ) -> bool {
+        if self.present_scope.is_some()
+            || prepaint.start.present_scope_count != prepaint.end.present_scope_count
+            || paint.start.present_scope_count != paint.end.present_scope_count
+        {
+            return false;
+        }
         let tree = &self.next_frame.dispatch_tree;
         let managed = tree.is_modal_managed(tree.active_node_id());
         let old = &self.rendered_frame;
@@ -6748,12 +6852,17 @@ impl Window {
     ) -> R {
         self.invalidator.debug_assert_paint_or_prepaint();
         if let Some(mask) = mask {
+            let previous_present = self.present_scope;
+            if let Some(scope) = &mut self.present_scope {
+                scope.clip = scope.visible_bounds(self.mirror.bounds(mask.bounds));
+            }
             self.mirror.push_mask(mask.bounds);
             let mask = mask.intersect(&self.content_mask());
             self.content_mask_stack.push(mask);
             let result = f(self);
             self.content_mask_stack.pop();
             self.mirror.pop_mask();
+            self.present_scope = previous_present;
             result
         } else {
             f(self)
@@ -6832,6 +6941,7 @@ impl Window {
             let pointer = &mut self.next_frame.pointer;
             for hitbox in pointer.hitboxes.drain(index.hitboxes_index..) {
                 pointer.inert_hitboxes.remove(&hitbox.id);
+                pointer.presented_hitboxes.remove(&hitbox.id);
             }
             self.next_frame
                 .modal_hosts
@@ -6904,6 +7014,18 @@ impl Window {
     pub(crate) fn element_opacity(&self) -> f32 {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.element_opacity
+    }
+
+    pub(crate) fn glyph_is_visible(&self, logical: Bounds<Pixels>) -> bool {
+        if let Some(scope) = self.present_scope {
+            !scope.visible_bounds(self.mirror.bounds(logical)).is_empty()
+        } else if self.mirror.enabled && self.text_fade_clip.is_some() {
+            self.mirror
+                .bounds(logical)
+                .intersects(&self.mirror.physical_mask())
+        } else {
+            logical.intersects(&self.content_mask().bounds)
+        }
     }
 
     /// Obtain the current content mask. This method should only be called during element drawing.
@@ -7115,6 +7237,7 @@ impl Window {
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
+            present_scope: self.present_scope,
             rem_size: self.rem_size(),
             priority,
             element: Some(element),
@@ -7330,6 +7453,14 @@ impl Window {
             self.mirror.quad(&mut quad, self.mirror_mask());
             self.record_mirror_quad(snapped_bounds, quad);
         }
+        if self.present_scope.is_some() {
+            let mut primitive = Primitive::Quad(quad);
+            self.present_primitive(&mut primitive);
+            let Primitive::Quad(presented) = primitive else {
+                unreachable!()
+            };
+            quad = presented;
+        }
         self.next_frame.scene.record_replay_bounds(quad.bounds);
         self.insert_quad(quad);
     }
@@ -7443,6 +7574,29 @@ impl Window {
         let opacity = self.element_opacity();
         let color: Background = color.into();
         let mut color = color.opacity(opacity);
+        if let Some(scope) = self.present_scope {
+            let path = if self.mirror.enabled {
+                let Some(logical) = path.logical_bounds() else {
+                    return;
+                };
+                let shift = self.mirror.path_shift(&logical.scale(scale_factor));
+                if self.mirror.reflects() {
+                    mirror::reflect_background(&mut color);
+                }
+                let physical = logical.scale(scale_factor) + point(shift, ScaledPixels(0.));
+                self.record_mirror_surface(logical.scale(scale_factor), physical);
+                path.translated_x(shift.0 / scale_factor)
+            } else {
+                path
+            };
+            self.next_frame.scene.insert_primitive(PaintedPath::new(
+                path.presented(scope.map),
+                scale_factor,
+                ContentMask { bounds: scope.clip },
+                color,
+            ));
+            return;
+        }
         if !self.mirror.enabled {
             self.next_frame.scene.insert_primitive(PaintedPath::new(
                 path,
@@ -7576,6 +7730,7 @@ impl Window {
 
             if subpixel_rendering {
                 self.insert_primitive(SubpixelSprite {
+                    edge_fade: self.text_edge_fade,
                     order: 0,
                     pad: 0,
                     bounds,
@@ -7586,6 +7741,7 @@ impl Window {
                 });
             } else {
                 self.insert_primitive(MonochromeSprite {
+                    edge_fade: self.text_edge_fade,
                     order: 0,
                     animation: SpriteAnimationId::NONE,
                     bounds,
@@ -7663,6 +7819,7 @@ impl Window {
             let opacity = self.element_opacity();
 
             self.insert_primitive(PolychromeSprite {
+                edge_fade: self.text_edge_fade,
                 order: 0,
                 pad: 0,
                 grayscale: false.into(),
@@ -7733,6 +7890,7 @@ impl Window {
             };
             match sprite.kind {
                 ResolvedKind::Monochrome => self.insert_primitive(MonochromeSprite {
+                    edge_fade: self.text_edge_fade,
                     order: 0,
                     animation: SpriteAnimationId::NONE,
                     bounds,
@@ -7742,6 +7900,7 @@ impl Window {
                     transformation: TransformationMatrix::unit(),
                 }),
                 ResolvedKind::Subpixel => self.insert_primitive(SubpixelSprite {
+                    edge_fade: self.text_edge_fade,
                     order: 0,
                     pad: 0,
                     bounds,
@@ -7751,6 +7910,7 @@ impl Window {
                     transformation: TransformationMatrix::unit(),
                 }),
                 ResolvedKind::Polychrome => self.insert_primitive(PolychromeSprite {
+                    edge_fade: self.text_edge_fade,
                     order: 0,
                     pad: 0,
                     grayscale: false.into(),
@@ -7917,6 +8077,7 @@ impl Window {
             .map_size(|size| size.ceil());
 
         let sprite = MonochromeSprite {
+            edge_fade: [0.; 4],
             order: 0,
             animation: SpriteAnimationId::NONE,
             bounds: final_bounds,
@@ -7929,6 +8090,14 @@ impl Window {
             Some(mut animation) => {
                 let (sprite, shift) = self.mirrored_sprite(sprite);
                 animation.shift_center(shift);
+                let mut primitive = Primitive::MonochromeSprite(sprite);
+                self.present_primitive(&mut primitive);
+                let Primitive::MonochromeSprite(sprite) = primitive else {
+                    unreachable!()
+                };
+                if let Some(scope) = self.present_scope {
+                    animation.apply_present(scope.map);
+                }
                 self.next_frame
                     .scene
                     .insert_animated_sprite(sprite, animation)
@@ -8049,6 +8218,7 @@ impl Window {
         let opacity = self.element_opacity();
 
         self.insert_primitive(PolychromeSprite {
+            edge_fade: [0.; 4],
             order: 0,
             pad: 0,
             grayscale: grayscale.into(),
@@ -8378,6 +8548,9 @@ impl Window {
             self.next_frame.pointer.inert_hitboxes.insert(id);
         }
         self.next_frame.pointer.hitboxes.push(hitbox.clone());
+        if let Some(scope) = self.present_scope {
+            self.next_frame.pointer.presented_hitboxes.insert(id, scope);
+        }
         hitbox
     }
 
@@ -8664,6 +8837,11 @@ impl Window {
     fn register_pointer_listener(&mut self, listener: AnyMouseListener) {
         let pointer = &mut self.next_frame.pointer;
         pointer.mirror_input.listeners.push(self.mirror.scope);
+        if let Some(scope) = self.present_scope {
+            pointer
+                .present_listeners
+                .insert(pointer.mouse_listeners.len(), scope.map);
+        }
         pointer.mouse_listeners.push(listener);
     }
 
@@ -9427,6 +9605,7 @@ impl Window {
             hits: self.mouse_hit_test.clone(),
             keyboard: self.last_input_was_keyboard(),
             scope: None,
+            present: None,
             retired: None,
         });
         let mut mouse_listeners = mem::take(&mut self.pointer_frame_mut().mouse_listeners);
@@ -9444,14 +9623,12 @@ impl Window {
                 break;
             }
             let dispatch = self.mouse_dispatches.last().unwrap();
-            let scope = self
-                .dispatch_pointer(dispatch)
-                .mirror_input
-                .listeners
-                .get(index)
-                .copied()
-                .flatten();
-            self.mouse_dispatches.last_mut().unwrap().scope = scope;
+            let pointer = self.dispatch_pointer(dispatch);
+            let scope = pointer.mirror_input.listeners.get(index).copied().flatten();
+            let present = pointer.present_listeners.get(&index).copied();
+            let dispatch = self.mouse_dispatches.last_mut().unwrap();
+            dispatch.scope = scope;
+            dispatch.present = present;
             mouse_listeners[index].dispatch(event, phase, self, cx);
         }
 
@@ -10571,7 +10748,7 @@ impl Window {
             rect.x0 = span.start.0 as f64;
             rect.x1 = span.end.0 as f64;
         }
-        rect
+        self.present_a11y_rect(rect)
     }
 
     /// Updates a previously recorded AccessKit node's bounds during paint if an active

@@ -405,7 +405,7 @@ pub enum WhiteSpace {
     Nowrap,
 }
 
-/// How to truncate text that overflows the width of the element
+/// How to display text that overflows the width of the element
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum TextOverflow {
     /// Truncate the text at the end when it doesn't fit, and represent this truncation by
@@ -419,6 +419,18 @@ pub enum TextOverflow {
     /// of the string (e.g., "long fi…name.rs"). Useful for filenames where both the prefix
     /// and the extension are important context.
     TruncateMiddle(SharedString),
+    /// Keep the full text, clip it to the available width and fade any overflowing edge.
+    Fade(Pixels),
+}
+
+/// Which vertical font metrics to center in a line box.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum TextTrim {
+    /// Center the font's ascent and descent.
+    #[default]
+    None,
+    /// Center the cap-height box, falling back to the full metrics if unavailable.
+    Cap,
 }
 
 /// How to align text within the element
@@ -475,7 +487,10 @@ pub struct TextStyle {
     /// How to handle whitespace in the text
     pub white_space: WhiteSpace,
 
-    /// The text should be truncated if it overflows the width of the element
+    /// Which vertical font metrics to center in each line.
+    pub text_trim: TextTrim,
+
+    /// How to display text that overflows the width of the element.
     pub text_overflow: Option<TextOverflow>,
 
     /// How the text should be aligned within the element
@@ -501,6 +516,7 @@ impl Default for TextStyle {
             underline: None,
             strikethrough: None,
             white_space: WhiteSpace::Normal,
+            text_trim: TextTrim::None,
             text_overflow: None,
             text_align: TextAlign::default(),
             line_clamp: None,

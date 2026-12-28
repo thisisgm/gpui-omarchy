@@ -606,6 +606,7 @@ struct TextLayoutInner {
     line_height: Pixels,
     wrap_width: Option<Pixels>,
     truncate_width: Option<Pixels>,
+    fade_width_limit: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -703,6 +704,7 @@ impl TextMeasure {
                 });
 
                 match text_overflow {
+                    TextOverflow::Fade(_) => (None, "".into(), TruncateFrom::End),
                     TextOverflow::Truncate(s) => (width, s, TruncateFrom::End),
                     TextOverflow::TruncateStart(s) => (width, s, TruncateFrom::Start),
                     TextOverflow::TruncateMiddle(s) => (width, s, TruncateFrom::Middle),
@@ -711,10 +713,20 @@ impl TextMeasure {
                 (None, "".into(), TruncateFrom::End)
             };
 
+        let fade_width_limit = if matches!(text_style.text_overflow, Some(TextOverflow::Fade(_))) {
+            known_dimensions.width.or(match available_space.width {
+                crate::AvailableSpace::Definite(width) => Some(width),
+                _ => None,
+            })
+        } else {
+            None
+        };
+
         if let Some(text_layout) = element_state.0.borrow().as_ref()
             && let Some(size) = text_layout.size
             && wrap_width == text_layout.wrap_width
             && truncate_width == text_layout.truncate_width
+            && fade_width_limit == text_layout.fade_width_limit
         {
             return size;
         }
@@ -783,6 +795,9 @@ impl TextMeasure {
             size.height += line_size.height;
             size.width = size.width.max(line_size.width).ceil();
         }
+        if let Some(width) = fade_width_limit {
+            size.width = size.width.min(width);
+        }
         if final_layout || element_state.0.borrow().is_none() {
             element_state.0.borrow_mut().replace(TextLayoutInner {
                 lines,
@@ -790,6 +805,7 @@ impl TextMeasure {
                 line_height,
                 wrap_width,
                 truncate_width,
+                fade_width_limit,
                 size: Some(size),
                 bounds: None,
             });
@@ -814,6 +830,7 @@ impl TextLayoutInner {
             line_height: self.line_height,
             wrap_width: self.wrap_width,
             truncate_width: self.truncate_width,
+            fade_width_limit: self.fade_width_limit,
             size: self.size,
             bounds: None,
         }
@@ -909,32 +926,39 @@ impl TextLayout {
             .context("prepaint has not been performed")?;
 
         let line_height = element_state.line_height;
-        let mut line_origin = bounds.origin;
         let text_style = window.text_style();
-        for line in &element_state.lines {
-            if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
-                line.paint_background(
-                    line_origin,
-                    line_height,
-                    text_style.text_align,
-                    Some(bounds),
-                    window,
-                    cx,
-                )
-                .log_err();
+        let mut paint = |window: &mut Window| {
+            let mut line_origin = bounds.origin;
+            for line in &element_state.lines {
+                if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
+                    line.paint_background(
+                        line_origin,
+                        line_height,
+                        text_style.text_align,
+                        Some(bounds),
+                        window,
+                        cx,
+                    )
+                    .log_err();
+                }
+                if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {
+                    line.paint(
+                        line_origin,
+                        line_height,
+                        text_style.text_align,
+                        Some(bounds),
+                        window,
+                        cx,
+                    )
+                    .log_err();
+                }
+                line_origin.y += line.size(line_height).height;
             }
-            if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {
-                line.paint(
-                    line_origin,
-                    line_height,
-                    text_style.text_align,
-                    Some(bounds),
-                    window,
-                    cx,
-                )
-                .log_err();
-            }
-            line_origin.y += line.size(line_height).height;
+        };
+        if let Some(TextOverflow::Fade(width)) = text_style.text_overflow {
+            window.with_text_fade(bounds, width, paint);
+        } else {
+            paint(window);
         }
         Ok(())
     }

@@ -1440,6 +1440,7 @@ struct MonochromeSprite {
     content_mask: Bounds,
     color: Hsla,
     transformation: TransformationMatrix,
+    edge_fade: vec4<f32>,
 }
 
 
@@ -1449,6 +1450,7 @@ struct MonoSpriteVarying {
     @location(1) @interpolate(flat) color: vec4<f32>,
     @location(2) @interpolate(flat) tile_texel_centers: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
+    @location(4) @interpolate(flat) edge_fade: vec4<f32>,
 }
 
 @vertex
@@ -1465,7 +1467,19 @@ fn mono_sprite_vertex(unit_vertex: vec2<f32>, sprite: MonochromeSprite) -> MonoS
     out.color = hsla_to_rgba(sprite.color);
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
+    out.edge_fade = sprite.edge_fade;
     return out;
+}
+
+fn text_edge_coverage(x: f32, edges: vec4<f32>) -> f32 {
+    var coverage = 1.0;
+    if (edges.z > 0.0) {
+        coverage = saturate((x - edges.x) / edges.z);
+    }
+    if (edges.w > 0.0) {
+        coverage = min(coverage, saturate((edges.y - x) / edges.w));
+    }
+    return coverage;
 }
 
 @fragment
@@ -1481,6 +1495,9 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
+    if (input.edge_fade.z > 0.0 || input.edge_fade.w > 0.0) {
+        return blend_color(input.color, alpha_corrected * text_edge_coverage(input.position.x, input.edge_fade));
+    }
     return blend_color(input.color, alpha_corrected);
 }
 
@@ -1495,6 +1512,7 @@ struct PolychromeSprite {
     bounds: Bounds,
     content_mask: Bounds,
     corner_radii: Corners,
+    edge_fade: vec4<f32>,
 }
 
 
@@ -1510,6 +1528,7 @@ struct PolySpriteVarying {
     @location(4) @interpolate(flat) bounds: vec4<f32>,
     @location(5) @interpolate(flat) corner_radii: vec4<f32>,
     @location(6) @interpolate(flat) grayscale: u32,
+    @location(7) @interpolate(flat) edge_fade: vec4<f32>,
 }
 
 // The texture coordinates of the centers of a tile's first and last texels. Sampling between
@@ -1537,6 +1556,7 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
     out.corner_radii = corners_to_vec4(sprite.corner_radii);
     out.grayscale = sprite.grayscale;
+    out.edge_fade = sprite.edge_fade;
     return out;
 }
 
@@ -1546,8 +1566,12 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     var color = textureSample(t_sprite, s_sprite, tile_position);
+    var opacity = input.opacity;
+    if (input.edge_fade.z > 0.0 || input.edge_fade.w > 0.0) {
+        opacity *= text_edge_coverage(input.position.x, input.edge_fade);
+    }
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(color, input.opacity);
+        return blend_color(color, opacity);
     }
 
     if (input.grayscale != 0u) {
@@ -1555,7 +1579,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     }
     let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
         vec4_to_corners(input.corner_radii));
-    return blend_color(color, input.opacity * saturate(0.5 - distance));
+    return blend_color(color, opacity * saturate(0.5 - distance));
 }
 
 // --- surfaces --- //

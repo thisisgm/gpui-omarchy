@@ -25,6 +25,10 @@ fn fs_subpixel_sprite(input: MonoSpriteVarying) -> SubpixelSpriteFragmentOutput 
 
     var out = SubpixelSpriteFragmentOutput();
     out.foreground = vec4<f32>(input.color.rgb, 1.0);
-    out.alpha = vec4<f32>(input.color.a * alpha_corrected, 1.0);
+    var coverage = input.color.a * alpha_corrected;
+    if (input.edge_fade.z > 0.0 || input.edge_fade.w > 0.0) {
+        coverage *= text_edge_coverage(input.position.x, input.edge_fade);
+    }
+    out.alpha = vec4<f32>(coverage, 1.0);
     return out;
 }

@@ -435,6 +435,25 @@ impl Path {
         }
     }
 
+    pub(crate) fn presented(&self, map: crate::window::PresentMap) -> Self {
+        let offset = map.offset.map(|value| value.0);
+        let curves: Vec<_> = self
+            .curves
+            .iter()
+            .map(|curve| PathCurve {
+                p0: curve.p0 * map.scale + offset,
+                p1: curve.p1 * map.scale + offset,
+                a: curve.a * map.scale,
+                b: curve.b * map.scale,
+                ..*curve
+            })
+            .collect();
+        Self {
+            curves: curves.into(),
+            even_odd: self.even_odd,
+        }
+    }
+
     /// Bin the curves into tiles in device pixels, for painting at the given
     /// display scale.
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {

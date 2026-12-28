@@ -17,6 +17,7 @@ fn sprite(atlas: &WgpuAtlas, id: u32, x: f32, y: f32, color: Hsla) -> Monochrome
     let (width, height) = (size.width.0 as f32, size.height.0 as f32);
     let window = solid_quad(0., 0., SIZE.0 as f32, SIZE.1 as f32, color).bounds;
     MonochromeSprite {
+        edge_fade: [0.; 4],
         order: 0,
         animation: SpriteAnimationId::NONE,
         tile,
@@ -155,7 +156,8 @@ fn a_frame_of_5000_glyphs_uploads_less_than_a_quarter() -> anyhow::Result<()> {
     let quads = 2 * size_of::<Quad>() as u64;
     // Each array starts on a multiple of its stride.
     let takes_up = |bytes: u64, expected: u64| (expected..expected + 256).contains(&bytes);
-    assert!(takes_up(full.bytes, quads + 5_000 * 112));
+    let full_stride = size_of::<MonochromeSprite>() as u64;
+    assert!(takes_up(full.bytes, quads + 5_000 * full_stride));
     assert!(takes_up(compact.bytes, quads + 5_000 * 24 + 8 * 32));
 
     let mut written = Ok(());
