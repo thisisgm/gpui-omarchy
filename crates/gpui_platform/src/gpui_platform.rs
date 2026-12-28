@@ -122,6 +122,25 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     }
 }
 
+/// Returns a platform for `gpui::VisualTestAppContext`, which opens native windows without
+/// running the platform's event loop.
+///
+/// # Panics
+///
+/// Panics if this process can't show windows, for example without a Wayland or X11 display on
+/// Linux and FreeBSD.
+#[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+pub fn visual_test_platform() -> Rc<dyn Platform> {
+    cfg_select! {
+        all(
+            any(target_os = "linux", target_os = "freebsd"),
+            not(target_env = "ohos")
+        ) => gpui_platform_linux::visual_test_platform(),
+        // Apple platforms can open windows without connecting first.
+        _ => current_platform(false),
+    }
+}
+
 /// Returns a new instance of the current platform's real text system, built without a
 /// [`Platform`].
 #[cfg(feature = "text-system")]

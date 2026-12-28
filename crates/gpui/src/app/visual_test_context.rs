@@ -9,14 +9,21 @@ use anyhow::anyhow;
 use image::RgbaImage;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
-/// A test context that uses real macOS rendering instead of mocked rendering.
+/// A test context that uses native windows and rendering instead of mocked rendering.
 /// This is used for visual tests that need to capture actual screenshots.
 ///
 /// Unlike `TestAppContext` which uses `TestPlatform` with mocked rendering,
-/// `VisualTestAppContext` uses the real `MacPlatform` to produce actual rendered output.
+/// `VisualTestAppContext` wraps the platform's real backend, such as
+/// `gpui_platform::visual_test_platform()`, to produce actual rendered output. Construct it on
+/// the main thread.
+///
+/// The backend's crate must be built with its `test-support` feature, which
+/// `gpui_platform/test-support` turns on.
 ///
 /// Windows created through this context are positioned off-screen (at coordinates like -10000, -10000)
-/// so they are invisible to the user but still fully rendered by the compositor.
+/// where the platform lets applications choose a position. Screenshots come from GPUI's own render
+/// through [`Window::render_to_image`], not from the compositor, so they don't need the window on
+/// screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
     /// The underlying app cell
@@ -32,11 +39,11 @@ pub struct VisualTestAppContext {
 }
 
 impl VisualTestAppContext {
-    /// Creates a new `VisualTestAppContext` with real macOS platform rendering
+    /// Creates a new `VisualTestAppContext` with the platform's real rendering
     /// but deterministic task scheduling via TestDispatcher.
     ///
     /// This provides:
-    /// - Real Metal/compositor rendering for accurate screenshots
+    /// - Real GPU rendering for accurate screenshots
     /// - Deterministic task scheduling via TestDispatcher
     /// - Controllable time via `advance_clock`
     ///
@@ -60,7 +67,7 @@ impl VisualTestAppContext {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
-        // Create a visual test platform that combines real Mac rendering
+        // Create a visual test platform that combines real rendering
         // with controllable TestDispatcher for deterministic task scheduling
         let platform = Rc::new(VisualTestPlatform::new(platform, seed));
 
@@ -88,8 +95,11 @@ impl VisualTestAppContext {
 
     /// Opens a window positioned off-screen for invisible rendering.
     ///
-    /// The window is positioned at (-10000, -10000) so it's not visible on any display,
-    /// but it's still fully rendered by the compositor and can be captured via ScreenCaptureKit.
+    /// The window is requested at (-10000, -10000) so it's not visible on any display. Wayland
+    /// ignores the position, but never shows a window that hasn't presented a frame. An X11
+    /// window manager may move the window onto a display.
+    /// [`Self::capture_screenshot`] still captures it, since it renders the window's scene
+    /// to a texture.
     ///
     /// # Arguments
     /// * `size` - The size of the window to create
@@ -381,7 +391,7 @@ impl VisualTestAppContext {
 
     /// Captures a screenshot of the specified window using direct texture capture.
     ///
-    /// This renders the scene to a Metal texture and reads the pixels directly,
+    /// This renders the scene to an offscreen texture and reads the pixels directly,
     /// which does not require the window to be visible on screen.
     #[cfg(any(test, feature = "test-support"))]
     pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {

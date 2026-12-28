@@ -1,7 +1,7 @@
-//! Visual test platform that combines real rendering (macOs-only for now) with controllable TestDispatcher.
+//! Visual test platform combining native windows and rendering with deterministic scheduling.
 //!
 //! This platform is used for visual tests that need:
-//! - Real rendering (e.g. Metal/compositor) for accurate screenshots
+//! - Real rendering with the platform's GPU backend for accurate screenshots
 //! - Deterministic task scheduling via TestDispatcher
 //! - Controllable time via `advance_clock`
 
@@ -22,23 +22,33 @@ use std::{
     sync::Arc,
 };
 
-/// A platform that combines real Mac rendering with controllable TestDispatcher.
+/// A platform that combines native windows and rendering with a controllable TestDispatcher.
 ///
 /// This allows visual tests to:
-/// - Render real UI via Metal for accurate screenshots
+/// - Render real UI with the platform's GPU backend for accurate screenshots
 /// - Control task scheduling deterministically via TestDispatcher
 /// - Advance simulated time for testing time-based behaviors (tooltips, animations, etc.)
+///
+/// It never runs the native event loop. Windows receive only the native events the system delivers
+/// while a call into it is in progress, and work the native platform defers to its own executor
+/// doesn't run.
 pub struct VisualTestPlatform {
     dispatcher: TestDispatcher,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     platform: Rc<dyn Platform>,
     clipboard: Mutex<Option<ClipboardItem>>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    primary: Mutex<Option<ClipboardItem>>,
+    #[cfg(target_os = "macos")]
     find_pasteboard: Mutex<Option<ClipboardItem>>,
 }
 
 impl VisualTestPlatform {
     /// Creates a new VisualTestPlatform with the given random seed.
+    ///
+    /// `platform` must already be able to open windows, since this never calls its `run`. Use
+    /// `gpui_platform::visual_test_platform()`.
     ///
     /// The seed is used for deterministic random number generation in the TestDispatcher.
     pub fn new(platform: Rc<dyn Platform>, seed: u64) -> Self {
@@ -54,6 +64,9 @@ impl VisualTestPlatform {
             foreground_executor,
             platform,
             clipboard: Mutex::new(None),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            primary: Mutex::new(None),
+            #[cfg(target_os = "macos")]
             find_pasteboard: Mutex::new(None),
         }
     }
@@ -96,6 +109,10 @@ impl Platform for VisualTestPlatform {
     fn hide_other_apps(&self) {}
 
     fn unhide_other_apps(&self) {}
+
+    fn compositor_name(&self) -> &'static str {
+        self.platform.compositor_name()
+    }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         self.platform.displays()
@@ -232,6 +249,16 @@ impl Platform for VisualTestPlatform {
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
         *self.clipboard.lock() = Some(item);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn read_from_primary(&self) -> Option<ClipboardItem> {
+        self.primary.lock().clone()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn write_to_primary(&self, item: ClipboardItem) {
+        *self.primary.lock() = Some(item);
     }
 
     #[cfg(target_os = "macos")]

@@ -3860,6 +3860,19 @@ impl PlatformWindow for WaylandWindow {
         let _ = self.draw_with_feedback(scene);
     }
 
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui_renderer_wgpu::RgbaImage> {
+        use anyhow::Context as _;
+
+        let mut state = self.borrow_mut();
+        let background = state.background_appearance;
+        state
+            .renderer
+            .as_mut()
+            .context("the window's renderer was dropped")?
+            .render_to_image(scene, background)
+    }
+
     fn frame_feedback_supported(&self) -> bool {
         self.borrow().globals.presentation.is_some()
     }

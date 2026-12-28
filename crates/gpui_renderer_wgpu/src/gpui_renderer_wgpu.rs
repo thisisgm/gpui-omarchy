@@ -16,6 +16,9 @@ pub use fontconfig_on_demand::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use gpu_fence::{FenceClock, GpuCompletionSink};
+/// The pixels `render_to_image` returns.
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+pub use image::RgbaImage;
 pub use wgpu;
 pub use wgpu_atlas::*;
 pub use wgpu_context::*;

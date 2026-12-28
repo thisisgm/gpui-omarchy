@@ -1834,6 +1834,17 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui_renderer_wgpu::RgbaImage> {
+        let mut state = self.0.state.borrow_mut();
+        let background = state.background_appearance;
+        state
+            .renderer
+            .as_mut()
+            .context("the window's renderer was dropped")?
+            .render_to_image(scene, background)
+    }
+
     fn draw(&self, scene: &Scene) {
         run_draw_pass(
             &self.0.state,
