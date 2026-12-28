@@ -239,6 +239,11 @@ impl A11y {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub(crate) fn is_inspected(&self) -> bool {
+        self.inspected && self.active_this_frame
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub(crate) fn last_update(&self) -> Option<debug::A11yUpdate<'_>> {
         self.debug.last_update()
     }

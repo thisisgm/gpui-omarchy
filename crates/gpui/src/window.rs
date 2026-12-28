@@ -1161,6 +1161,20 @@ pub struct FrameCacheStats {
     pub misses: usize,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "devtools"))]
+/// A line of text that the last frame painted, see [`Window::rendered_texts`].
+#[derive(Clone, Debug)]
+pub struct PaintedText {
+    /// The whole line as shaped, with an ellipsis if it was truncated.
+    pub text: SharedString,
+    /// The font size of the line.
+    pub font_size: Pixels,
+    /// The painted bounds of each visual row: one, or more if the line wrapped.
+    pub rows: SmallVec<[Bounds<Pixels>; 1]>,
+    /// What the text was clipped to.
+    pub clip: Bounds<Pixels>,
+}
+
 pub(crate) struct Frame {
     pub(crate) frame_id: u64,
     pub(crate) focus: Option<FocusId>,
@@ -1187,6 +1201,8 @@ pub(crate) struct Frame {
     debug_bounds_records: Vec<(String, Bounds<Pixels>)>,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub(crate) cache_stats: FrameCacheStats,
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    painted_texts: Vec<PaintedText>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1258,6 +1274,8 @@ impl Frame {
             debug_bounds_records: Vec::new(),
             #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             cache_stats: FrameCacheStats::default(),
+            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+            painted_texts: Vec::new(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -1292,6 +1310,7 @@ impl Frame {
             self.debug_bounds.clear();
             self.debug_bounds_records.clear();
             self.cache_stats = FrameCacheStats::default();
+            self.painted_texts.clear();
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3997,6 +4016,60 @@ impl Window {
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub fn frame_cache_stats(&self) -> FrameCacheStats {
         self.rendered_frame.cache_stats
+    }
+
+    /// Returns a number that identifies the most recently rendered frame and grows with each one.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub fn rendered_frame_id(&self) -> u64 {
+        self.rendered_frame.frame_id
+    }
+
+    /// Returns the text of the most recently rendered frame, in paint order.
+    ///
+    /// Windows only record it while [`Self::set_a11y_inspected`] is on.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub fn rendered_texts(&self) -> &[PaintedText] {
+        &self.rendered_frame.painted_texts
+    }
+
+    /// Starts the record of a line of text, whose rows [`Self::record_text_row`] adds.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub(crate) fn record_text(&mut self, text: &SharedString, font_size: Pixels) {
+        if !self.a11y.is_inspected() {
+            return;
+        }
+        let clip = if self.mirror.enabled {
+            self.mirror.physical_mask()
+        } else {
+            self.content_mask().bounds
+        };
+        self.next_frame.painted_texts.push(PaintedText {
+            text: text.clone(),
+            font_size,
+            rows: SmallVec::new(),
+            clip,
+        });
+    }
+
+    /// Adds the painted bounds of a visual row to the text that [`Self::record_text`] started.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub(crate) fn record_text_row(&mut self, row: Bounds<Pixels>) {
+        if self.a11y.is_inspected() {
+            let row = self.mirror.bounds(row);
+            if let Some(text) = self.next_frame.painted_texts.last_mut() {
+                text.rows.push(row);
+            }
+        }
+    }
+
+    /// Acts on an accessibility node of the most recently rendered frame, as assistive technology
+    /// would. Unknown nodes and actions without a listener are ignored.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        any(test, feature = "test-support", feature = "devtools")
+    ))]
+    pub fn perform_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        self.handle_a11y_action(request, cx);
     }
 
     /// Returns the last accessibility tree this window built, with what made each node.

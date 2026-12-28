@@ -67,6 +67,8 @@ pub struct Scene {
     animations: Vec<SpriteAnimation>,
     #[cfg(any(test, feature = "test-support"))]
     logical_quads: LogicalQuads,
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    non_finite_bounds: Vec<Bounds<ScaledPixels>>,
 }
 
 /// Each quad as painted, before the window cut it into pieces, for test readers.
@@ -108,6 +110,15 @@ impl Scene {
             self.logical_quads.part.clear();
             self.logical_quads.pushing = 0;
         }
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+        self.non_finite_bounds.clear();
+    }
+
+    /// Returns the bounds of each primitive painted at a position or size that isn't a finite
+    /// number. Most of them are dropped, so the element they belong to doesn't show.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub fn non_finite_bounds(&self) -> &[Bounds<ScaledPixels>] {
+        &self.non_finite_bounds
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -274,6 +285,19 @@ impl Scene {
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+        {
+            let bounds = primitive
+                .transformation()
+                .transform_bounds(*primitive.bounds());
+            let Bounds { origin, size } = bounds;
+            if ![origin.x, origin.y, size.width, size.height]
+                .iter()
+                .all(|value| value.0.is_finite())
+            {
+                self.non_finite_bounds.push(bounds);
+            }
+        }
         if clipped_bounds.is_empty() {
             return false;
         }

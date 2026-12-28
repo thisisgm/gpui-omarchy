@@ -141,6 +141,8 @@ impl ShapedLine {
             &mut Window,
         ),
     ) -> Result<()> {
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+        window.record_text(&self.text, self.layout.font_size);
         paint_line(
             origin,
             &self.layout,
@@ -475,6 +477,8 @@ impl WrappedLine {
             None => self.layout.wrap_width,
         };
 
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+        window.record_text(&self.text, self.layout.font_size());
         self.paint_rows(
             origin,
             line_height,
@@ -681,10 +685,10 @@ fn paint_line(
         let mut first_glyph_x = origin.x;
         // Each visual line moves as one unit in a mirrored window, with its decorations.
         let line = |origin, width| Bounds::new(origin, size(width, line_height));
-        let mut unit = window.enter_text_unit(
-            line(glyph_origin, line_width(layout, text, px(0.), wraps.peek())),
-            true,
-        );
+        let row = line(glyph_origin, line_width(layout, text, px(0.), wraps.peek()));
+        let mut unit = window.enter_text_unit(row, true);
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+        window.record_text_row(row);
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
 
@@ -748,13 +752,13 @@ fn paint_line(
                     anchor_x = glyph_origin.x;
                     anchor_position = glyph.position.x;
                     window.exit_text_unit(unit);
-                    unit = window.enter_text_unit(
-                        line(
-                            glyph_origin,
-                            line_width(layout, text, glyph.position.x, wraps.peek()),
-                        ),
-                        true,
+                    let row = line(
+                        glyph_origin,
+                        line_width(layout, text, glyph.position.x, wraps.peek()),
                     );
+                    unit = window.enter_text_unit(row, true);
+                    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+                    window.record_text_row(row);
                 }
 
                 let mut finished_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> =

@@ -129,6 +129,16 @@ impl HeadlessAppContext {
         self.dispatcher.run_until_parked();
     }
 
+    /// Returns the [`TestWindow`](crate::TestWindow) behind `window`, to resize it or change its
+    /// appearance as a user would.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the window is closed or being updated.
+    pub fn test_window(&self, window: AnyWindowHandle) -> crate::TestWindow {
+        test_window(&self.app, window)
+    }
+
     /// Simulates the window moving to a display with a different scale factor.
     pub fn simulate_window_scale_factor_change(
         &mut self,
