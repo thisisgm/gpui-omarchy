@@ -51,7 +51,10 @@ impl HeadlessWindow {
             bounds: params.bounds,
             _lease: lease,
             input_handler: None,
-            title: None,
+            title: params
+                .titlebar
+                .and_then(|bar| bar.title)
+                .map(|title| title.to_string()),
             is_fullscreen: false,
         })))
     }
@@ -204,5 +207,44 @@ impl PlatformWindow for HeadlessWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Point, TitlebarOptions, WindowDecorations, WindowKind, px, size};
+
+    #[test]
+    fn a_headless_window_reports_the_title_it_was_opened_with() {
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(px(100.0), px(100.0)),
+        };
+        let params = WindowParams {
+            bounds,
+            titlebar: Some(TitlebarOptions {
+                title: Some("initial".into()),
+                ..Default::default()
+            }),
+            kind: WindowKind::Normal,
+            is_movable: true,
+            app_owns_titlebar_drag: false,
+            is_resizable: true,
+            is_minimizable: true,
+            focus: true,
+            show: true,
+            icon: None,
+            display_id: None,
+            app_id: None,
+            window_min_size: None,
+            window_background: WindowBackgroundAppearance::Opaque,
+            window_decorations: WindowDecorations::Server,
+            window_bounds: WindowBounds::Windowed(bounds),
+        };
+        let mut window = HeadlessWindow::new(params, Rc::default());
+        assert_eq!(window.get_title(), "initial");
+        window.set_title("");
+        assert_eq!(window.get_title(), "");
     }
 }

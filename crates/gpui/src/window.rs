@@ -9181,7 +9181,6 @@ impl Window {
     }
 
     /// Gets the window's title at the platform level.
-    /// This is macOS specific.
     pub fn window_title(&self) -> String {
         self.platform_window.get_title()
     }

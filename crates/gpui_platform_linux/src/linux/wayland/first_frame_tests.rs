@@ -430,3 +430,21 @@ fn an_inactive_window_asks_for_attention_without_a_serial(cx: &mut TestAppContex
     assert_eq!(on_token[1].2, surface.to_ne_bytes());
 }
 
+#[gpui::test]
+fn a_toplevel_reports_the_title_it_was_given(cx: &mut TestAppContext) {
+    use gpui::layer_shell::LayerShellOptions;
+
+    let server = WindowDecorations::Server;
+    let mut opened = open(cx, params(WindowKind::Normal, server), true);
+    assert_eq!(opened.window.get_title(), "first frame");
+    for title in ["caf\u{e9} \u{1f980}", ""] {
+        opened.window.set_title(title);
+        assert_eq!(opened.window.get_title(), title);
+    }
+
+    // A layer surface has no title to report.
+    let kind = WindowKind::LayerShell(LayerShellOptions::default());
+    let mut opened = open(cx, params(kind, server), true);
+    opened.window.set_title("ignored");
+    assert_eq!(opened.window.get_title(), "");
+}

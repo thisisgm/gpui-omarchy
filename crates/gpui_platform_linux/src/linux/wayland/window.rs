@@ -142,6 +142,7 @@ pub struct WaylandWindowState {
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
     pub surface: wl_surface::WlSurface,
+    title: String,
     app_id: Option<String>,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
@@ -723,12 +724,16 @@ impl WaylandWindowState {
                 surface.set_buffer_scale(initial_scale as i32);
             }
         }
+        let title = surface_state
+            .toplevel()
+            .and(options.titlebar)
+            .and_then(|titlebar| titlebar.title);
         // Send title, app_id, decoration mode and the initial empty commit before the renderer is
         // created and the application builds its root view, so the compositor computes and delivers
         // xdg_surface.configure in parallel with both, with all pre-map window metadata committed
         // atomically in one shot.
         let initial_decorations = if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
+            if let Some(title) = &title {
                 xdg_state.toplevel.set_title(title.to_string());
             }
 
@@ -760,6 +765,7 @@ impl WaylandWindowState {
             parent,
             children: FxHashMap::default(),
             surface,
+            title: title.unwrap_or_default().to_string(),
             app_id: options.app_id,
             kde_blur: None,
             background_effects: None,
@@ -1758,6 +1764,7 @@ mod deferred_frame_tests {
                 parent: None,
                 children: FxHashMap::default(),
                 surface: wl_surface::WlSurface::inert(backend.clone()),
+                title: String::new(),
                 app_id: None,
                 appearance: WindowAppearance::Light,
                 kde_blur: None,
@@ -3687,9 +3694,15 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().hovered
     }
 
+    fn get_title(&self) -> String {
+        self.borrow().title.clone()
+    }
+
     fn set_title(&mut self, title: &str) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
+        let mut state = self.borrow_mut();
+        if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_title(title.to_string());
+            title.clone_into(&mut state.title);
         }
     }
 

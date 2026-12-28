@@ -1433,6 +1433,34 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_windows_report_the_title_they_were_given(cx: &mut TestAppContext) {
+        let options = crate::WindowOptions {
+            titlebar: Some(crate::TitlebarOptions {
+                title: Some("Initial".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let window = cx
+            .update(|cx| {
+                cx.open_window(options, |_, cx| {
+                    crate::AppContext::new(cx, |_| crate::Empty)
+                })
+            })
+            .await
+            .unwrap();
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.window_title(), "Initial");
+                for title in ["caf\u{e9} \u{1f980}", ""] {
+                    window.set_window_title(title);
+                    assert_eq!(window.window_title(), title);
+                }
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_credentials_round_trip_overwrite_and_delete(cx: &mut TestAppContext) {
         assert_eq!(read(cx, "https://a.test").await, None);
 
