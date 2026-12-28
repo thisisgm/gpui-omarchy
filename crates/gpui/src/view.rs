@@ -648,6 +648,9 @@ fn prepaint_cached<S: PartialEq + 'static>(
             && state
                 .accessed_entities
                 .is_disjoint(&window.directly_notified)
+            && !window
+                .invalidator
+                .any_pending(window.current_view(), &state.accessed_entities)
             && !window.deferred_draws_are_dirty(&state.prepaint_range)
             && let Some(offset) = cache_key.offset_from(&state.cache_key)
             && window.can_shift_replay(
@@ -2184,3 +2187,6 @@ mod tests {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod round3_tests;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod round4_tests;

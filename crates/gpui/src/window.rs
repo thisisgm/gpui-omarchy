@@ -234,6 +234,11 @@ impl WindowInvalidator {
         self.inner.borrow().dirty
     }
 
+    pub(crate) fn any_pending(&self, view: EntityId, entities: &FxHashSet<EntityId>) -> bool {
+        let inner = self.inner.borrow();
+        inner.dirty_views.contains(&view) || !inner.dirty_views.is_disjoint(entities)
+    }
+
     pub fn set_dirty(&self, dirty: bool) {
         let mut inner = self.inner.borrow_mut();
         let became_dirty = dirty && !inner.dirty;
@@ -784,8 +789,23 @@ pub(crate) enum AnyMouseListener {
         replayable: bool,
     },
     Element(Box<ElementMouseListener>),
+    Hover(Box<HoverMouseListener>),
     GroupHover(Box<GroupHoverListener>),
     Active(Box<ActiveMouseListener>),
+}
+
+pub(crate) struct HoverMouseListener {
+    hitbox: HitboxId,
+    view: EntityId,
+    painted_hover: bool,
+    was_hovered: bool,
+    state: Option<Rc<RefCell<ElementHoverState>>>,
+}
+
+impl HoverMouseListener {
+    fn paints_hover(hovered: bool, window: &Window, cx: &App) -> bool {
+        hovered && !window.last_input_was_touch() && !cx.has_active_drag()
+    }
 }
 
 struct GroupMouseBinding {
@@ -871,11 +891,7 @@ impl ActiveMouseListener {
         };
 
         *self.state.borrow_mut() = next;
-        if self.group.is_some() {
-            cx.notify(self.view);
-        } else {
-            window.refresh();
-        }
+        cx.notify(self.view);
     }
 }
 
@@ -929,16 +945,39 @@ impl AnyMouseListener {
                     .expect("listener registered without a hitbox");
                 (listener.callback)(event, phase, hitbox, window, cx);
             }
-            Self::GroupHover(listener) => {
-                if phase == DispatchPhase::Capture && event.is::<MouseMoveEvent>() {
-                    let hovered = listener.is_hovered(window);
-                    if hovered != listener.was_hovered {
-                        listener.set_hovered(hovered);
-                        cx.notify(listener.view);
+            Self::Hover(listener)
+                if phase == DispatchPhase::Capture && event.is::<MouseMoveEvent>() =>
+            {
+                let hovered = listener.hitbox.is_hovered(window);
+                if hovered != listener.was_hovered
+                    || listener
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.borrow().element != hovered)
+                {
+                    listener.was_hovered = hovered;
+                    if let Some(state) = &listener.state {
+                        state.borrow_mut().element = hovered;
                     }
+                    cx.notify(listener.view);
+                }
+            }
+            Self::GroupHover(listener)
+                if phase == DispatchPhase::Capture && event.is::<MouseMoveEvent>() =>
+            {
+                let hovered = listener.is_hovered(window);
+                if hovered != listener.was_hovered
+                    || listener
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.borrow().group != hovered)
+                {
+                    listener.set_hovered(hovered);
+                    cx.notify(listener.view);
                 }
             }
             Self::Active(listener) => listener.dispatch(event, phase, window, cx),
+            Self::Hover(_) | Self::GroupHover(_) => {}
         }
     }
 }
@@ -1951,6 +1990,8 @@ pub struct Window {
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
     next_draw_id: u64,
+    mouse_dispatch_frame: Option<u64>,
+    hover_repaints: SmallVec<[EntityId; 4]>,
     /// The app asked for another size, which the platform may apply later.
     resize_requested: bool,
     next_hitbox_id: HitboxId,
@@ -3256,6 +3297,8 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_draw_id: 0,
+            mouse_dispatch_frame: None,
+            hover_repaints: SmallVec::new(),
             resize_requested: false,
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
@@ -5292,8 +5335,33 @@ impl Window {
 
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
-    #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        let clear = self.draw_frame(cx);
+        if !self.invalidate_hover_repaints() {
+            return clear;
+        }
+
+        // Sibling hitboxes are only known after prepaint. Correct stale replay
+        // before presenting, with at most one extra pass for this draw.
+        clear.clear(cx);
+        let clear = self.draw_frame(cx);
+        if self.invalidate_hover_repaints() {
+            self.invalidator.set_dirty(true);
+        }
+        clear
+    }
+
+    fn invalidate_hover_repaints(&mut self) -> bool {
+        let views = mem::take(&mut self.hover_repaints);
+        for &view in &views {
+            self.directly_notified.insert(view);
+            self.mark_view_dirty(view);
+        }
+        !views.is_empty()
+    }
+
+    #[profiling::function]
+    fn draw_frame(&mut self, cx: &mut App) -> ArenaClearNeeded {
         self.frame_time = cx.background_executor().now();
         self.next_draw_id = self.next_draw_id.wrapping_add(1).max(1);
         self.next_frame.frame_id = self.next_draw_id;
@@ -5315,6 +5383,8 @@ impl Window {
         if self.platform_window.prepare_frame() {
             self.refresh();
         }
+        // Dispatch holds the old frame's mouse callbacks, including deferred ranges.
+        self.refreshing |= self.mouse_dispatch_frame == Some(self.rendered_frame.frame_id);
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -6269,10 +6339,18 @@ impl Window {
                         .take()
                         .map(|hitbox| hitbox.shifted(offset.logical, mask));
                 }
+                Some(AnyMouseListener::Hover(listener)) => {
+                    let hovered = listener.hitbox.is_hovered(self);
+                    listener.was_hovered = hovered;
+                    if HoverMouseListener::paints_hover(hovered, self, cx) != listener.painted_hover
+                    {
+                        self.hover_repaints.push(listener.view);
+                    }
+                }
                 Some(AnyMouseListener::GroupHover(listener)) => {
                     listener.group.reuse(&old_groups, group_start, cx);
                     let hovered = listener.is_hovered(self);
-                    listener.set_hovered(hovered);
+                    listener.was_hovered = hovered;
                     if hovered != listener.painted_hover {
                         let view = listener.view;
                         self.on_next_frame(move |_, cx| cx.notify(view));
@@ -8133,6 +8211,29 @@ impl Window {
         GroupHitboxes::push(name, GroupHitbox { id, paint_index }, cx);
     }
 
+    pub(crate) fn on_hover(
+        &mut self,
+        hitbox: HitboxId,
+        state: Option<Rc<RefCell<ElementHoverState>>>,
+        cx: &App,
+    ) {
+        let hovered = hitbox.is_hovered(self);
+        let listener = HoverMouseListener {
+            hitbox,
+            view: self.current_view(),
+            painted_hover: HoverMouseListener::paints_hover(hovered, self, cx),
+            was_hovered: hovered,
+            state,
+        };
+        self.next_frame
+            .mirror_input
+            .listeners
+            .push(self.mirror.scope);
+        self.next_frame
+            .mouse_listeners
+            .push(Some(AnyMouseListener::Hover(Box::new(listener))));
+    }
+
     pub(crate) fn on_group_hover(
         &mut self,
         name: SharedString,
@@ -8150,7 +8251,7 @@ impl Window {
         };
         let hovered = listener.is_hovered(self);
         listener.painted_hover = hovered;
-        listener.set_hovered(hovered);
+        listener.was_hovered = hovered;
         self.next_frame
             .mirror_input
             .listeners
@@ -8919,6 +9020,8 @@ impl Window {
             return false;
         }
 
+        let frame_id = self.rendered_frame.frame_id;
+        let outer_dispatch_frame = self.mouse_dispatch_frame.replace(frame_id);
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
         let released_drag_id = cx.active_drag_id().filter(|_| event.is::<MouseUpEvent>());
         let outer_released_drag_id = mem::replace(&mut self.released_drag_id, released_drag_id);
@@ -8959,7 +9062,10 @@ impl Window {
         }
 
         self.mirror.event_scope = None;
-        self.rendered_frame.mouse_listeners = mouse_listeners;
+        self.mouse_dispatch_frame = outer_dispatch_frame;
+        if self.rendered_frame.frame_id == frame_id {
+            self.rendered_frame.mouse_listeners = mouse_listeners;
+        }
 
         // Redraw the window so that the active drag follows the mouse cursor, or goes away.
         if cx.active_drag_id().is_some()

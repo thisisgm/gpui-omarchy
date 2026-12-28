@@ -3405,27 +3405,7 @@ impl Interactivity {
         if self.hover_style.is_some()
             && let Some(hitbox) = hitbox
         {
-            let view = window.current_view();
-            let hitbox = hitbox.id;
-            let mut was_hovered = hitbox.is_hovered(window);
-            let state = state.cloned();
-            if let Some(state) = &state {
-                state.borrow_mut().element = was_hovered;
-            }
-
-            window.on_replayable_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture {
-                    return;
-                }
-                let hovered = hitbox.is_hovered(window);
-                if hovered != was_hovered {
-                    was_hovered = hovered;
-                    if let Some(state) = &state {
-                        state.borrow_mut().element = hovered;
-                    }
-                    cx.notify(view);
-                }
-            });
+            window.on_hover(hitbox.id, state.cloned(), cx);
         }
     }
 
