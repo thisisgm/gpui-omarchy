@@ -3124,9 +3124,10 @@ mod tests {
         let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
         let font_size = px(20.);
         let line_height = px(24.);
-        for word in [
-            "\u{05e9}\u{05dc}\u{05d5}\u{05dd}",
-            "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}",
+        let mut edge_misses = Vec::new();
+        for (script, word) in [
+            ("Hebrew", "\u{05e9}\u{05dc}\u{05d5}\u{05dd}"),
+            ("Arabic", "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}"),
         ] {
             let text = format!("2024 {word} 1987");
             let run = TextRun {
@@ -3135,9 +3136,8 @@ mod tests {
                 ..Default::default()
             };
             let runs = std::slice::from_ref(&run);
-            let width = text_system
-                .layout_line(text.as_str(), font_size, runs, None)
-                .width;
+            let layout = text_system.layout_line(text.as_str(), font_size, runs, None);
+            let width = layout.width;
             let trailing = text.find("1987").unwrap();
             for wrap_width in [None, Some(width + px(1.)), Some(width - px(1.))] {
                 let lines = text_system.shape_text(
@@ -3162,6 +3162,32 @@ mod tests {
                     leading.x > word_start.x && leading.x > Pixels::ZERO,
                     "{text}"
                 );
+
+                if !wrapped {
+                    use std::result::Result::Ok;
+
+                    let left = line.position_for_index(trailing, line_height).unwrap();
+                    let right = line.position_for_index(3, line_height).unwrap();
+                    for (position, expected) in [
+                        (left, Ok(trailing)),
+                        (point(Pixels::ZERO, left.y), Ok(trailing)),
+                        (point(right.x + px(0.1), right.y), Ok(3)),
+                        (point(width - px(0.1), right.y), Ok(text.len())),
+                        (point(width, right.y), Err(text.len())),
+                        (point(width + px(0.1), right.y), Err(text.len())),
+                    ] {
+                        let layout_hit = layout.closest_index_for_x(position.x);
+                        let line_hit = line.closest_index_for_position(position, line_height);
+                        if layout_hit != expected.unwrap_or_else(|index| index)
+                            || line_hit != expected
+                        {
+                            edge_misses.push(format!(
+                                "{script}, width {wrap_width:?}, x {:?}: layout {layout_hit}, line {line_hit:?}, expected {expected:?}",
+                                position.x
+                            ));
+                        }
+                    }
+                }
 
                 for index in [0, 5, trailing + usize::from(wrapped)] {
                     let caret = line.position_for_index(index, line_height).unwrap();
@@ -3193,6 +3219,7 @@ mod tests {
                 }
             }
         }
+        assert!(edge_misses.is_empty(), "{}", edge_misses.join("\n"));
         Ok(())
     }
 

@@ -301,32 +301,30 @@ impl LineLayout {
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
     /// (e.g. to handle aligning up/down arrow keys)
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
-        let mut prev_index = 0;
-        let mut prev_x = px(0.);
-
-        for run in self.runs.iter() {
-            for glyph in run.glyphs.iter() {
-                if glyph.position.x >= x {
-                    if glyph.position.x - x < x - prev_x {
-                        return glyph.index;
-                    } else {
-                        return prev_index;
-                    }
-                }
-                prev_index = glyph.index;
-                prev_x = glyph.position.x;
-            }
+        let mut glyphs = self.runs.iter().flat_map(|run| &run.glyphs);
+        let Some(mut previous) = glyphs.next() else {
+            return 0;
+        };
+        if x <= previous.position.x {
+            return previous.index;
         }
 
-        if self.len == 1 {
-            if x > self.width / 2. {
-                return 1;
-            } else {
-                return 0;
+        for glyph in glyphs {
+            if glyph.position.x >= x {
+                return if glyph.position.x - x < x - previous.position.x {
+                    glyph.index
+                } else {
+                    previous.index
+                };
             }
+            previous = glyph;
         }
 
-        self.len
+        if x - previous.position.x < self.width - x {
+            previous.index
+        } else {
+            self.len
+        }
     }
 
     /// The x position of the character at the given index
@@ -1884,6 +1882,24 @@ pub(super) mod tests {
             .iter()
             .map(|g| f32::from(g.position.x))
             .collect()
+    }
+
+    #[test]
+    fn closest_index_for_x_handles_empty_and_ltr_lines() {
+        assert_eq!(make_layout(Vec::new()).closest_index_for_x(px(0.)), 0);
+
+        let mut layout = make_layout(vec![glyph_at(0., 0)]);
+        layout.width = px(10.);
+        layout.len = 1;
+        assert_eq!(layout.closest_index_for_x(px(4.9)), 0);
+        assert_eq!(layout.closest_index_for_x(px(5.1)), 1);
+
+        layout.runs[0].glyphs.push(glyph_at(10., 1));
+        layout.width = px(20.);
+        layout.len = 2;
+        for (x, index) in [(5., 0), (5.1, 1), (14.9, 1), (15., 2), (20., 2)] {
+            assert_eq!(layout.closest_index_for_x(px(x)), index, "x = {x}");
+        }
     }
 
     #[test]
