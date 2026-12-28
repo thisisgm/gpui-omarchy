@@ -98,7 +98,7 @@ impl DeviceErrorState {
         self.lost.store(true, Ordering::Relaxed);
     }
 
-    fn record(&self, error: String) {
+    pub(crate) fn record(&self, error: String) {
         let mut last_error = self.last_error.lock();
         last_error.0 = last_error.0.wrapping_add(1);
         last_error.1 = Some(error);

@@ -828,8 +828,9 @@ window allocates nothing, and the devtools tests hold it to that.
 
 ## Wave 3B partial presents, compact glyphs, and shared pipelines
 
-Three changes to `crates/gpui_renderer_wgpu`. What a window shows stays the same,
-pixel for pixel. This adds no dependency.
+Three changes to `crates/gpui_renderer_wgpu`, and a call to it from the Linux windows
+that lose their contents. What a window shows stays the same, pixel for pixel. This
+adds no dependency.
 
 ### Partial damage on present
 
@@ -837,20 +838,36 @@ A present now tells the compositor which parts of the window changed, through
 `Queue::present_with_damage` of wgpu. The window is still drawn as a whole.
 `src/damage.rs` compares the primitives of each frame with those of the last one:
 
-- A primitive is known by a hash of everything that decides its pixels. The
-  longest order that both frames share counts as unchanged. The areas of all other
-  primitives, old and new, are damaged, so an element that is inserted, removed,
-  or moved in front of others does not damage the rest.
+- A primitive is known by a fingerprint, a 64-bit hash of everything that decides its
+  pixels. `CommonOrder` finds a drawing order that both frames share, and what is in it
+  counts as unchanged. The areas of all other primitives, old and new, are damaged, so
+  an element that is inserted, removed, or moved in front of others does not damage the
+  rest.
+- The shared order is not always the longest one. Primitives with the same fingerprint
+  are paired in the order they come, and the longest order among these pairs is taken.
+  If the same primitive is drawn several times, more can be damaged than what changed.
 - An area is the bounds within the content mask, one pixel wider on each side for
-  antialiasing. The bounds of a shadow include how far its blur reaches.
+  antialiasing. The bounds of a shadow include how far its blur reaches. Those of a
+  transformed sprite come from its four corners, computed as in the shader. If a corner
+  is not finite, or a term of it is so large (2^20 pixels) that rounding could matter,
+  the sprite counts as covering the whole window.
 - A sprite is also damaged if its atlas tile is uploaded again, because a new image
-  can take the place of a removed one.
+  can take the place of a removed one. The uploads are in a hash map with an entry for
+  each texture, so this takes one lookup for each upload and each sprite. It is skipped
+  if the whole window is damaged anyway.
 - At most 8 rectangles are reported. Those that touch are joined, and so are the
   closest ones if there are more.
 - Everything is damaged in the first frame, after the surface is configured or
   replaced, at a new size, after a change of the atlas generation or a released atlas
   texture, and if more than 60% of the window changed. A new alpha mode configures
   the surface. A new scale moves most primitives.
+- Everything is also damaged when a window may have lost what it showed.
+  `WgpuRenderer::invalidate_damage` does that. An X11 window calls it for each `Expose`
+  and when it is shown again, because an X server drops the contents of an unmapped
+  window and Mesa copies only the damaged part of a present. A hidden window keeps this
+  until its next frame. A Wayland window calls it when it is no longer suspended.
+- A frame that ran into a GPU error counts as presented, but it can have shown anything.
+  The next frame finds the error and damages everything.
 - Damage adds up over frames that are not presented, until a present works.
 
 This needs Vulkan with `VK_KHR_incremental_present`. Elsewhere nothing is compared,

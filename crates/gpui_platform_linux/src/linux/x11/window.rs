@@ -1,7 +1,7 @@
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
-use crate::linux::{X11ClientStatePtr, apply_xim_preedit};
+use crate::linux::{X11ClientStatePtr, apply_xim_preedit, update_visibility};
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, FileDropEvent,
     ForegroundExecutor, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
@@ -1209,6 +1209,21 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// Presents the window after the server lost what a part of it showed. Mesa copies only the
+    /// damage of a present, so the next one has to cover the whole window. A hidden window keeps
+    /// that until it is shown.
+    pub fn expose(&self, request_frame_options: RequestFrameOptions) {
+        run_expose(
+            &self.state,
+            |state| {
+                if let Some(renderer) = &mut state.renderer {
+                    renderer.invalidate_damage();
+                }
+            },
+            || self.refresh(request_frame_options),
+        );
+    }
+
     pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
         // An Expose can arrive before the window manager clears _NET_WM_STATE_HIDDEN.
         // The window ticks once when it is shown, and that tick owes the exposed pixels.
@@ -1427,7 +1442,16 @@ impl X11WindowStatePtr {
     }
 
     pub fn set_visibility(&self, visibility: WindowVisibility) {
-        if std::mem::replace(&mut self.state.borrow_mut().visibility, visibility) == visibility {
+        let changed = {
+            let state = &mut *self.state.borrow_mut();
+            update_visibility(&mut state.visibility, visibility, || {
+                // The server drops the contents of an unmapped window.
+                if let Some(renderer) = &mut state.renderer {
+                    renderer.invalidate_damage();
+                }
+            })
+        };
+        if !changed {
             return;
         }
         let callback = self.callbacks.borrow_mut().visibility_change.take();
@@ -2242,6 +2266,11 @@ fn draw_with_recovery<R>(
     false
 }
 
+fn run_expose<S>(state: &RefCell<S>, invalidate: impl FnOnce(&mut S), refresh: impl FnOnce()) {
+    invalidate(&mut state.borrow_mut());
+    refresh();
+}
+
 fn run_draw_pass<S>(
     state: &RefCell<S>,
     draw_step: impl FnOnce(&mut S) -> bool,
@@ -2291,6 +2320,28 @@ mod draw_recovery_tests {
         assert!(!drew.get());
         assert!(state.borrow().1);
         assert!(scheduled.get());
+    }
+
+    #[test]
+    fn an_expose_forgets_what_was_presented_before_it_presents_again() {
+        // Whether the renderer still counts on what the window showed, and what each present found.
+        let state = RefCell::new(true);
+        let presents = RefCell::new(Vec::new());
+        let present = || {
+            let mut counts_on_it = state.try_borrow_mut().expect("the state is free again");
+            presents
+                .borrow_mut()
+                .push(std::mem::replace(&mut *counts_on_it, true));
+        };
+        present();
+        run_expose(&state, |counts_on_it| *counts_on_it = false, present);
+        present();
+        assert_eq!(*presents.borrow(), [true, false, true]);
+
+        // The refresh of a hidden window presents nothing, so the first present after it does.
+        run_expose(&state, |counts_on_it| *counts_on_it = false, || {});
+        present();
+        assert_eq!(presents.borrow().last(), Some(&false));
     }
 
     #[test]

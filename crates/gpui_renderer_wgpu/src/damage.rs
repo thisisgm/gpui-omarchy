@@ -21,6 +21,10 @@ const MAX_AREA_PERCENT: i64 = 60;
 /// How far antialiasing may reach past the bounds of a primitive, in pixels.
 const ANTIALIASING_PAD: f32 = 1.;
 
+/// A transformed sprite that reaches further than this has no bounds here, because rounding could
+/// move its edges by more than the margin around them. Nearer ones are off by half a pixel at most.
+const MAX_TRANSFORMED_REACH: f32 = (1 << 20) as f32;
+
 /// Turns all of this off if set to anything but an empty value or `0`.
 pub(crate) const DISABLE_PARTIAL_DAMAGE_VARIABLE: &str = "GPUI_DISABLE_PARTIAL_DAMAGE";
 
@@ -40,6 +44,15 @@ struct DamageRect {
 }
 
 impl DamageRect {
+    fn window(viewport: Size<DevicePixels>) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: viewport.width.0,
+            bottom: viewport.height.0,
+        }
+    }
+
     /// Every pixel that a primitive with these bounds can touch.
     fn covering(
         bounds: Bounds<ScaledPixels>,
@@ -53,12 +66,7 @@ impl DamageRect {
         let bottom = bounds.bottom().0.min(mask.bottom().0);
         let (width, height) = (viewport.width.0, viewport.height.0);
         if [left, top, right, bottom].iter().any(|edge| edge.is_nan()) {
-            return Self {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            };
+            return Self::window(viewport);
         }
         let start = |edge: f32| (edge.floor() - ANTIALIASING_PAD).max(0.) as i32;
         let end = |edge: f32, limit: i32| ((edge.ceil() + ANTIALIASING_PAD) as i32).min(limit);
@@ -126,6 +134,41 @@ struct Painted {
     hash: u64,
 }
 
+/// The part of each atlas texture that the next frame uploads. Adding an upload and looking up a
+/// sprite take the same time however many textures there are.
+#[derive(Default)]
+pub(crate) struct UploadedAreas {
+    areas: FxHashMap<AtlasTextureId, Bounds<DevicePixels>>,
+    /// How often an entry was looked at.
+    #[cfg(test)]
+    pub(crate) lookups: std::cell::Cell<usize>,
+}
+
+impl UploadedAreas {
+    pub(crate) fn clear(&mut self) {
+        self.areas.clear();
+    }
+
+    pub(crate) fn add(&mut self, texture: AtlasTextureId, uploaded: Bounds<DevicePixels>) {
+        #[cfg(test)]
+        self.lookups.update(|lookups| lookups + 1);
+        self.areas
+            .entry(texture)
+            .and_modify(|area| *area = area.union(&uploaded))
+            .or_insert(uploaded);
+    }
+
+    fn contain_part_of(&self, tile: &AtlasTile) -> bool {
+        if self.areas.is_empty() {
+            return false;
+        }
+        #[cfg(test)]
+        self.lookups.update(|lookups| lookups + 1);
+        let area = self.areas.get(&tile.texture_id);
+        area.is_some_and(|area| area.intersects(&tile.bounds))
+    }
+}
+
 /// Finds what changed between one frame and the next. Every buffer is reused, so frames of a
 /// steady size allocate nothing.
 #[derive(Default)]
@@ -138,7 +181,8 @@ pub(crate) struct DamageTracker {
     previous: Vec<Painted>,
     current: Vec<Painted>,
     pending: Damage,
-    uploads: Vec<(AtlasTextureId, Bounds<DevicePixels>)>,
+    /// Empty if the whole window is damaged anyway.
+    pub(crate) uploads: UploadedAreas,
     path: PathData,
     common: CommonOrder,
 }
@@ -171,21 +215,23 @@ impl DamageTracker {
         if !self.enabled {
             return;
         }
-        let frame = FrameState {
-            size,
-            atlas: atlas.pending_changes(&mut self.uploads),
-        };
+        let last_frame = self.last_frame;
+        let mut everything = self.pending.everything;
+        let atlas = atlas.pending_changes(&mut self.uploads, |atlas| {
+            everything |= last_frame != Some(FrameState { size, atlas });
+            !everything
+        });
+        self.last_frame = Some(FrameState { size, atlas });
+        self.pending.everything = everything;
         std::mem::swap(&mut self.previous, &mut self.current);
         self.current.clear();
         self.paint(scene, size);
 
-        if self.last_frame.replace(frame) == Some(frame) {
+        if !everything {
             self.common
                 .each_change(&self.previous, &self.current, |painted| {
                     self.pending.add(painted.rect);
                 });
-        } else {
-            self.pending.everything = true;
         }
         let area: i64 = self.pending.rects.iter().map(DamageRect::area).sum();
         let window = i64::from(size.width.0) * i64::from(size.height.0);
@@ -227,7 +273,7 @@ impl DamageTracker {
         let buffers: [&mut dyn TrimBuffer; 10] = [
             &mut self.previous,
             &mut self.current,
-            &mut self.uploads,
+            &mut self.uploads.areas,
             &mut self.path.paints,
             &mut self.path.curves,
             &mut self.path.tiles,
@@ -304,14 +350,18 @@ impl DamageTracker {
         }
     }
 
+    /// Adds a primitive. Without `bounds`, it can be anywhere in the window.
     fn push(
         &mut self,
-        bounds: Bounds<ScaledPixels>,
+        bounds: impl Into<Option<Bounds<ScaledPixels>>>,
         mask: Bounds<ScaledPixels>,
         hash: u64,
         size: Size<DevicePixels>,
     ) -> DamageRect {
-        let rect = DamageRect::covering(bounds, mask, size);
+        let rect = match bounds.into() {
+            Some(bounds) => DamageRect::covering(bounds, mask, size),
+            None => DamageRect::window(size),
+        };
         if !rect.is_empty() {
             self.current.push(Painted { rect, hash });
         }
@@ -321,11 +371,7 @@ impl DamageTracker {
     /// The atlas may give the place of a removed image to a new one, whose sprite then looks the
     /// same from here.
     fn damage_uploaded(&mut self, tile: &AtlasTile, rect: DamageRect) {
-        let uploaded = self
-            .uploads
-            .iter()
-            .any(|(texture, area)| *texture == tile.texture_id && area.intersects(&tile.bounds));
-        if uploaded {
+        if self.uploads.contain_part_of(tile) {
             self.pending.add(rect);
         }
     }
@@ -341,30 +387,38 @@ fn hash_from<T>(kind: u8, primitive: &T, start: usize) -> u64 {
     hasher.finish()
 }
 
-/// The smallest bounds that contain `bounds` once it is transformed.
+/// The smallest bounds that contain `bounds` once it is transformed. They come from the same four
+/// corners as in the shader, so a negative size is fine. `None` if the corners are too far away to
+/// know, or not finite.
 fn transformed(
     bounds: Bounds<ScaledPixels>,
     transformation: TransformationMatrix,
-) -> Bounds<ScaledPixels> {
+) -> Option<Bounds<ScaledPixels>> {
     if transformation == TransformationMatrix::unit() {
-        return bounds;
+        return Some(bounds);
     }
-    let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
-    let [translate_x, translate_y] = transformation.translation;
-    let (half_width, half_height) = (bounds.size.width.0 / 2., bounds.size.height.0 / 2.);
-    let x = bounds.origin.x.0 + half_width;
-    let y = bounds.origin.y.0 + half_height;
-    let center_x = xx * x + xy * y + translate_x;
-    let center_y = yx * x + yy * y + translate_y;
-    let reach_x = xx.abs() * half_width + xy.abs() * half_height;
-    let reach_y = yx.abs() * half_width + yy.abs() * half_height;
-    Bounds {
-        origin: gpui::point(
-            ScaledPixels(center_x - reach_x),
-            ScaledPixels(center_y - reach_y),
-        ),
-        size: gpui::size(ScaledPixels(2. * reach_x), ScaledPixels(2. * reach_y)),
+    let mut top_left = [f32::INFINITY; 2];
+    let mut bottom_right = [f32::NEG_INFINITY; 2];
+    for corner in [
+        bounds.origin,
+        bounds.top_right(),
+        bounds.bottom_left(),
+        bounds.bottom_right(),
+    ] {
+        for (axis, [from_x, from_y]) in transformation.rotation_scale.into_iter().enumerate() {
+            let (x, y) = (from_x * corner.x.0, from_y * corner.y.0);
+            let translation = transformation.translation[axis];
+            let reach = x.abs() + y.abs() + translation.abs();
+            if reach.is_nan() || reach > MAX_TRANSFORMED_REACH {
+                return None;
+            }
+            let position = x + y + translation;
+            top_left[axis] = top_left[axis].min(position);
+            bottom_right[axis] = bottom_right[axis].max(position);
+        }
     }
+    let point = |[x, y]: [f32; 2]| gpui::point(ScaledPixels(x), ScaledPixels(y));
+    Some(Bounds::from_corners(point(top_left), point(bottom_right)))
 }
 
 /// Where the data of a path is put to be hashed.
@@ -393,7 +447,8 @@ impl PathData {
     }
 }
 
-/// Finds the most primitives that two frames draw in the same order.
+/// Finds primitives that two frames draw in the same order, by their hashes. Those that repeat are
+/// paired in the order they come, so more can be left over than what really changed, but not less.
 #[derive(Default)]
 struct CommonOrder {
     /// The first primitive of the old frame with each hash that is not matched yet, and for each
@@ -401,15 +456,16 @@ struct CommonOrder {
     positions: FxHashMap<u64, Option<usize>>,
     later: Vec<Option<usize>>,
     matches: Vec<Match>,
-    /// The matches that end the shared order of each length whose end comes first in the old frame.
+    /// For each length, the match that ends an order of that many matches and comes first in the
+    /// old frame.
     ends: Vec<usize>,
 }
 
-/// A primitive that both frames have.
+/// A primitive of the new frame, and the one of the old frame that it is paired with.
 struct Match {
     old: usize,
     new: usize,
-    /// The match before this one in the longest shared order that ends here.
+    /// The match before this one in the longest order of matches that ends here.
     before: Option<usize>,
 }
 
@@ -437,8 +493,9 @@ impl CommonOrder {
         new[..new_end].iter().for_each(&mut change);
     }
 
-    /// Returns the last match of the longest shared order: the longest increasing subsequence of
-    /// the places that the new frame's primitives have in the old one.
+    /// Pairs each new primitive with the first equal one of the old frame that is still free, and
+    /// returns the last match of the longest order that these pairs share: the longest increasing
+    /// subsequence of their places in the old frame. Other pairs could share a longer one.
     fn longest(&mut self, old: &[Painted], new: &[Painted]) -> Option<usize> {
         self.positions.clear();
         self.later.clear();
@@ -517,6 +574,8 @@ mod tests {
             // Primitives that are the same are told apart by their order.
             ("xaxbxc", "yaxbxc", "xy"),
             ("xaxbxcx", "xaxbxcxx", "x"),
+            // "bac" stays in order, but the first "a" is taken, so more than "ad" is reported.
+            ("abac", "bacd", "abbd"),
         ] {
             assert_eq!(changes(old, new), expected, "from {old:?} to {new:?}");
         }
@@ -572,8 +631,26 @@ mod tests {
         );
 
         let quarter = TransformationMatrix::unit().rotate(gpui::radians(std::f32::consts::PI / 2.));
-        let turned = transformed(bounds(10., -20., 6., 4.), quarter);
-        assert_eq!(covering(turned, window), rect(15, 9, 21, 17));
+        let turned = transformed(bounds(10., -20., 6., 4.), quarter).expect("it is near");
+        // Turning by this angle isn't exact, so the left edge is just below 16.
+        assert_eq!(covering(turned, window), rect(14, 9, 21, 17));
+
+        let moved = |x: f32| {
+            let offset = gpui::point(ScaledPixels(x), ScaledPixels(0.));
+            TransformationMatrix::unit().translate(offset)
+        };
+        let reversed = transformed(bounds(24., 32., -8., -11.), moved(1.)).expect("it is near");
+        assert_eq!(covering(reversed, window), rect(16, 20, 26, 33));
+        for (left, offset) in [
+            (67108864., -67108848.),
+            (-2e6, 2e6),
+            (f32::MAX, f32::MAX),
+            (f32::NAN, 1.),
+            (1., f32::INFINITY),
+        ] {
+            let far = transformed(bounds(left, 32., 8., 11.), moved(offset));
+            assert_eq!(far, None, "{left} moved by {offset}");
+        }
     }
 
     #[test]

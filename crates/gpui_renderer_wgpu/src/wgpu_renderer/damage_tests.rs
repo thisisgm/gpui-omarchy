@@ -669,3 +669,192 @@ fn a_steady_frame_is_compared_without_allocating() -> anyhow::Result<()> {
     assert_eq!(allocated, Allocated::default());
     Ok(())
 }
+
+/// Puts a sprite 8 pixels wide and 11 high into an empty window and takes it away again. Returns
+/// whether that damaged the whole window.
+fn sprite_comes_and_goes(x: f32, width: f32, offset: f32) -> anyhow::Result<bool> {
+    let size = device_size(SIZE.0, SIZE.1);
+    let mut screen = Screen::new()?;
+    let mut empty = Scene::default();
+    empty.finish();
+    let mut scene = Scene::default();
+    scene.insert_primitive(MonochromeSprite {
+        order: 0,
+        animation: SpriteAnimationId::NONE,
+        tile: mono_glyph(&screen.atlas, 2),
+        bounds: bounds(x, 32., width, 11.),
+        content_mask: ContentMask {
+            bounds: bounds(0., 0., SIZE.0 as f32, SIZE.1 as f32),
+        },
+        color: gpui::white(),
+        transformation: TransformationMatrix::unit()
+            .translate(point(ScaledPixels(offset), ScaledPixels(0.))),
+    });
+    scene.finish();
+    screen.draw(&empty, size, true)?;
+    let comes = screen.draw(&scene, size, true)?;
+    let goes = screen.draw(&empty, size, true)?;
+    println!("x {x}, width {width}, moved by {offset}: {comes:?}, {goes:?}");
+    assert!(comes.changed > 0 && goes.changed == comes.changed);
+    assert_eq!(comes.everything, goes.everything);
+    Ok(comes.everything)
+}
+
+#[test]
+fn a_sprite_moved_from_far_away_is_reported() -> anyhow::Result<()> {
+    assert!(!sprite_comes_and_goes(100., 8., -84.)?);
+    // Half the width is lost to rounding there, so its place can't be told from its center.
+    assert!(sprite_comes_and_goes(67108864., 8., -67108848.)?);
+    Ok(())
+}
+
+#[test]
+fn a_sprite_with_a_negative_width_is_reported() -> anyhow::Result<()> {
+    assert!(!sprite_comes_and_goes(24., -8., 1.)?);
+    Ok(())
+}
+
+/// Gives each of `count` images a texture of its own and draws all of them. They stay uploads that
+/// wait for the next frame.
+fn uploaded_images(atlas: &WgpuAtlas, count: usize) -> anyhow::Result<Scene> {
+    let pixels = [90, 160, 230, 255].repeat(513 * 8);
+    let mut scene = Scene::default();
+    for index in 0..count {
+        let tile = atlas
+            .get_or_insert_with(image_key(index), &mut || {
+                Ok(Some((device_size(513, 8), Cow::Borrowed(&pixels))))
+            })?
+            .expect("the builder always returns a tile");
+        let (column, row) = (index % 64, index / 64);
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds: bounds(column as f32 * 5., row as f32 * 3., 3., 2.),
+            content_mask: ContentMask {
+                bounds: bounds(0., 0., SIZE.0 as f32, SIZE.1 as f32),
+            },
+            corner_radii: Corners::default(),
+        });
+    }
+    scene.finish();
+    Ok(scene)
+}
+
+#[test]
+fn many_uploads_are_each_looked_at_once() -> anyhow::Result<()> {
+    const TEXTURES: usize = 4096;
+    // So many textures would slow down the frames of other tests on a device that draws.
+    let atlas = WgpuAtlas::from_context(&WgpuContext::new_noop()?);
+    let mut damage = DamageTracker::new(true, None);
+    let scene = uploaded_images(&atlas, TEXTURES)?;
+    assert_eq!(scene.polychrome_sprites.len(), TEXTURES);
+    let size = device_size(SIZE.0, SIZE.1);
+    let mut record = |invalidate: bool| {
+        if invalidate {
+            damage.invalidate();
+        }
+        damage.uploads.lookups.set(0);
+        damage.record(&scene, size, &atlas);
+        let everything = damage.rects().is_empty();
+        damage.presented();
+        (damage.uploads.lookups.get(), everything)
+    };
+
+    // Nothing has to be looked up if the whole window is damaged anyway.
+    assert_eq!(record(false), (0, true));
+    // Once for the upload and once for the sprite.
+    assert_eq!(record(false).0, 2 * TEXTURES);
+    assert_eq!(record(true), (0, true));
+    let allocated = allocated_by(|| {
+        assert_eq!(record(false).0, 2 * TEXTURES);
+    });
+    assert_eq!(allocated, Allocated::default());
+    Ok(())
+}
+
+/// The renderer of a window, without the window. It has an error state of its own, as other tests
+/// use the same device.
+fn windowless_renderer() -> anyhow::Result<WgpuRenderer> {
+    let WgpuHeadlessRenderer { core, context, .. } = WgpuHeadlessRenderer::new()?;
+    let config = WgpuSurfaceConfig {
+        size: device_size(SIZE.0, SIZE.1),
+        transparent: false,
+        preferred_present_mode: None,
+        desired_maximum_frame_latency: 2,
+    };
+    let alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+    Ok(WgpuRenderer {
+        context: None,
+        compositor_gpu: None,
+        surface_config: WgpuRenderer::surface_configuration_for(
+            &context.device,
+            &config,
+            core.target_format,
+            wgpu::PresentMode::Fifo,
+            alpha_mode,
+        ),
+        surface_configured: false,
+        surface_config_provisional: false,
+        configure_refusals: ConfigureRefusals::default(),
+        select_gpu: false,
+        atlas: core.atlas.clone(),
+        state: RendererState::Unconfigured { core },
+        transparent_alpha_mode: alpha_mode,
+        opaque_alpha_mode: alpha_mode,
+        max_texture_size: context.device.limits().max_texture_dimension_2d,
+        is_bgr: false,
+        failed_frame_count: 0,
+        device_errors: Arc::default(),
+        observed_error_generation: 0,
+        last_surface_error: None,
+        needs_redraw: false,
+        suboptimal: SuboptimalRebuild::default(),
+        damage: DamageTracker::new(true, None),
+        gpu_fence: None,
+        gpu_completions: Arc::default(),
+    })
+}
+
+/// Draws the same scene once more, without a surface. Returns the error of an earlier frame and
+/// the number of rectangles: none is the whole window, and an unchanged one has one.
+fn present_again(renderer: &mut WgpuRenderer) -> (Option<String>, usize) {
+    let scene = Ui::default().scene(&renderer.atlas);
+    let error = renderer.take_frame_error();
+    let size = device_size(SIZE.0, SIZE.1);
+    renderer.damage.record(&scene, size, &renderer.atlas);
+    let rects = renderer.damage.rects().len();
+    // Takes the uploads, as drawing the frame does.
+    let device = &renderer.core().expect("it has a device").resources.device;
+    let mut encoder = device.create_command_encoder(&Default::default());
+    renderer.atlas.before_frame(&mut encoder);
+    renderer.damage.presented();
+    (error, rects)
+}
+
+#[test]
+fn a_window_that_lost_its_contents_is_presented_whole() -> anyhow::Result<()> {
+    let mut renderer = windowless_renderer()?;
+    assert_eq!(present_again(&mut renderer), (None, 0));
+    assert_eq!(present_again(&mut renderer), (None, 1));
+    renderer.invalidate_damage();
+    assert_eq!(present_again(&mut renderer), (None, 0));
+    assert_eq!(present_again(&mut renderer), (None, 1));
+    Ok(())
+}
+
+#[test]
+fn a_frame_with_a_gpu_error_is_presented_again_whole() -> anyhow::Result<()> {
+    let mut renderer = windowless_renderer()?;
+    assert_eq!(present_again(&mut renderer), (None, 0));
+    let error = || "a draw failed".to_string();
+    renderer.device_errors.record(error());
+    assert_eq!(present_again(&mut renderer), (Some(error()), 0));
+    assert_eq!(present_again(&mut renderer), (None, 1));
+    renderer.last_surface_error = Some(error());
+    assert_eq!(present_again(&mut renderer), (Some(error()), 0));
+    assert_eq!(present_again(&mut renderer), (None, 1));
+    Ok(())
+}

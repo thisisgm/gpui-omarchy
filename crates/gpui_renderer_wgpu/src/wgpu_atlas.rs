@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use crate::WgpuContext;
+use crate::{WgpuContext, damage::UploadedAreas};
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
@@ -126,22 +126,23 @@ impl WgpuAtlas {
         self.state.lock().backend.flush_uploads(encoder);
     }
 
-    /// Tells what became of tiles that a frame may still draw. Sets `uploads` to the area of each
-    /// texture that the next [`Self::before_frame`] writes, and returns a different value than
-    /// before if any glyph or texture is gone.
+    /// Tells what became of tiles that a frame may still draw. Returns a different value than
+    /// before if any glyph or texture is gone. If `wanted` returns true for that value, sets
+    /// `uploads` to what the next [`Self::before_frame`] writes, and otherwise empties it.
     pub(crate) fn pending_changes(
         &self,
-        uploads: &mut Vec<(AtlasTextureId, Bounds<DevicePixels>)>,
+        uploads: &mut UploadedAreas,
+        wanted: impl FnOnce((u64, u64)) -> bool,
     ) -> (u64, u64) {
         let state = self.state.lock();
+        let removals = (state.generation(), state.backend.dropped_texture_count);
         uploads.clear();
-        for ((id, _), upload) in &state.backend.pending_uploads {
-            match uploads.iter_mut().find(|(texture, _)| texture == id) {
-                Some((_, area)) => *area = area.union(&upload.bounds),
-                None => uploads.push((*id, upload.bounds)),
+        if wanted(removals) {
+            for ((texture, _), upload) in &state.backend.pending_uploads {
+                uploads.add(*texture, upload.bounds);
             }
         }
-        (state.generation(), state.backend.dropped_texture_count)
+        removals
     }
 
     pub fn take_dropped_textures(&self) -> bool {

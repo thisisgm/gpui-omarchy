@@ -1743,6 +1743,23 @@ impl WgpuRenderer {
         Ok(image)
     }
 
+    /// Presents the whole window next time, also if the scene stays the same. Call this when the
+    /// display server may no longer have what the window showed.
+    pub fn invalidate_damage(&mut self) {
+        self.damage.invalidate();
+    }
+
+    /// Takes the error that an earlier frame ran into, if any. That frame counts as presented but
+    /// may have shown anything, so the next one is presented whole.
+    fn take_frame_error(&mut self) -> Option<String> {
+        let error = self.last_surface_error.take().or_else(|| {
+            self.device_errors
+                .observe_error(&mut self.observed_error_generation)
+        })?;
+        self.damage.invalidate();
+        Some(error)
+    }
+
     pub fn draw(&mut self, scene: &Scene) -> bool {
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
@@ -1765,14 +1782,12 @@ impl WgpuRenderer {
         if !self.surface_configured && !self.rebuild_swapchain() {
             return false;
         }
+        let frame_error = self.take_frame_error();
         let RendererState::Ready { surface, core } = &mut self.state else {
             return false;
         };
 
-        if let Some(error) = self.last_surface_error.take().or_else(|| {
-            self.device_errors
-                .observe_error(&mut self.observed_error_generation)
-        }) {
+        if let Some(error) = frame_error {
             self.failed_frame_count += 1;
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",

@@ -39,7 +39,9 @@ use crate::linux::wayland::{
     presentation::{FrameFeedback, FrameFeedbackData, WindowFrameCounter, frame_target},
     serial::SerialKind,
 };
-use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+use crate::linux::{
+    Globals, Output, PendingActivation, WaylandClientStatePtr, get_window, update_visibility,
+};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, ExternalDragPayload,
     FrameRequestSource, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas, Modifiers, Pixels,
@@ -2809,8 +2811,15 @@ impl WaylandWindowStatePtr {
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
-                    let visibility_changed = state.visibility != configure.visibility;
-                    state.visibility = configure.visibility;
+                    let visibility_changed = {
+                        let state = &mut *state;
+                        update_visibility(&mut state.visibility, configure.visibility, || {
+                            // Not left to what the compositor kept while it was suspended.
+                            if let Some(renderer) = &mut state.renderer {
+                                renderer.invalidate_damage();
+                            }
+                        })
+                    };
                     if !configure.fullscreen && !configure.maximized {
                         // Fall back to the saved outer size only when the compositor gave no
                         // complete geometry.

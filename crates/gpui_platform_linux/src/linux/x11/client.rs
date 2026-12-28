@@ -889,7 +889,7 @@ impl X11Client {
 
             for x_window in windows_to_refresh {
                 if let Some(window) = self.get_window(x_window) {
-                    window.refresh(RequestFrameOptions {
+                    window.expose(RequestFrameOptions {
                         require_presentation: true,
                         force_render: false,
                         signal_at: PlatformFrameSignal::capture(Instant::now),

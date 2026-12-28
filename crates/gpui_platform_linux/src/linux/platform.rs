@@ -48,7 +48,7 @@ use gpui::{
     WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{Pixels, Point, px};
+use gpui::{Pixels, Point, WindowVisibility, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -1429,6 +1429,21 @@ impl Platform for LinuxPlatform {
     }
 
     fn add_recent_document(&self, _path: &Path) {}
+}
+
+/// Sets the visibility of a window and returns whether it changed. Runs `shown_again` if the window
+/// was hidden until now, since what it showed before that may be gone.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn update_visibility(
+    visibility: &mut WindowVisibility,
+    new: WindowVisibility,
+    shown_again: impl FnOnce(),
+) -> bool {
+    let changed = std::mem::replace(visibility, new) != new;
+    if changed && new.is_visible() {
+        shown_again();
+    }
+    changed
 }
 
 /// Opens `target` with the first of the desktop's launchers that succeeds. Returns whether one
@@ -3039,6 +3054,26 @@ mod display_mode_tests {
 #[cfg(test)]
 #[path = "platform/fd_lifetime_tests.rs"]
 mod fd_lifetime_tests;
+
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+#[test]
+fn only_a_window_that_is_shown_again_loses_its_contents() {
+    use WindowVisibility::{Hidden, Visible};
+
+    let mut visibility = Hidden;
+    for (new, changes, is_shown_again) in [
+        (Hidden, false, false),
+        (Visible, true, true),
+        (Visible, false, false),
+        (Hidden, true, false),
+        (Visible, true, true),
+    ] {
+        let mut shown_again = false;
+        let changed = update_visibility(&mut visibility, new, || shown_again = true);
+        assert_eq!((changed, shown_again), (changes, is_shown_again));
+        assert_eq!(visibility, new);
+    }
+}
 
 #[cfg(all(test, any(feature = "wayland", feature = "x11")))]
 mod i50_xkb_tests {
