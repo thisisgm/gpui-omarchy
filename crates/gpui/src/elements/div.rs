@@ -97,7 +97,7 @@ impl Interactivity {
     pub(crate) fn boxed() -> ElementBox<Self> {
         #[allow(unused_mut)]
         let mut interactivity = ElementBox::new_with(Self::default);
-        #[cfg(any(feature = "inspector", debug_assertions))]
+        #[cfg(any(feature = "inspector", feature = "devtools", debug_assertions))]
         {
             interactivity.source_location = Some(core::panic::Location::caller());
         }
@@ -105,7 +105,7 @@ impl Interactivity {
     }
 
     /// Create an `Interactivity`, capturing the caller location in debug mode.
-    #[cfg(any(feature = "inspector", debug_assertions))]
+    #[cfg(any(feature = "inspector", feature = "devtools", debug_assertions))]
     #[track_caller]
     pub fn new() -> Interactivity {
         Interactivity {
@@ -115,19 +115,20 @@ impl Interactivity {
     }
 
     /// Create an `Interactivity`, capturing the caller location in debug mode.
-    #[cfg(not(any(feature = "inspector", debug_assertions)))]
+    #[cfg(not(any(feature = "inspector", feature = "devtools", debug_assertions)))]
     pub fn new() -> Interactivity {
         Interactivity::default()
     }
 
-    /// Gets the source location of construction. Returns `None` when not in debug mode.
+    /// Gets the source location of construction. Returns `None` without debug assertions, `inspector`
+    /// or `devtools`.
     pub fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        #[cfg(any(feature = "inspector", debug_assertions))]
+        #[cfg(any(feature = "inspector", feature = "devtools", debug_assertions))]
         {
             self.source_location
         }
 
-        #[cfg(not(any(feature = "inspector", debug_assertions)))]
+        #[cfg(not(any(feature = "inspector", feature = "devtools", debug_assertions)))]
         {
             None
         }
@@ -980,10 +981,14 @@ pub trait InteractiveElement: Sized {
     /// Set a key that can be used to look up this element's bounds
     /// in the [`crate::VisualTestContext::debug_bounds`] map.
     ///
-    /// Selectors are only recorded in debug builds with the `test-support`
-    /// feature. Elsewhere this is a no-op, so `test-support` can stay enabled
+    /// Selectors are only recorded with the `devtools` feature, and in debug
+    /// builds with `test-support`. Elsewhere this is a no-op, so `test-support` can stay enabled
     /// in release builds without the per-frame cost.
-    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+    #[cfg(any(
+        test,
+        feature = "devtools",
+        all(debug_assertions, feature = "test-support")
+    ))]
     fn debug_selector(mut self, f: impl FnOnce() -> String) -> Self {
         self.interactivity().debug_selector = Some(f());
         self
@@ -992,10 +997,14 @@ pub trait InteractiveElement: Sized {
     /// Set a key that can be used to look up this element's bounds
     /// in the [`crate::VisualTestContext::debug_bounds`] map.
     ///
-    /// Selectors are only recorded in debug builds with the `test-support`
-    /// feature. Elsewhere this is a no-op, so `test-support` can stay enabled
+    /// Selectors are only recorded with the `devtools` feature, and in debug
+    /// builds with `test-support`. Elsewhere this is a no-op, so `test-support` can stay enabled
     /// in release builds without the per-frame cost.
-    #[cfg(not(any(test, all(debug_assertions, feature = "test-support"))))]
+    #[cfg(not(any(
+        test,
+        feature = "devtools",
+        all(debug_assertions, feature = "test-support")
+    )))]
     #[inline]
     fn debug_selector(self, _: impl FnOnce() -> String) -> Self {
         self
@@ -2333,10 +2342,14 @@ pub struct Interactivity {
     pub(crate) override_role: Option<accesskit::Role>,
     aria: Option<ElementBox<AriaProperties>>,
 
-    #[cfg(any(feature = "inspector", debug_assertions))]
+    #[cfg(any(feature = "inspector", feature = "devtools", debug_assertions))]
     pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
 
-    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+    #[cfg(any(
+        test,
+        feature = "devtools",
+        all(debug_assertions, feature = "test-support")
+    ))]
     pub(crate) debug_selector: Option<String>,
 }
 
@@ -2686,7 +2699,11 @@ impl Interactivity {
 
                 let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
 
-                #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+                #[cfg(any(
+                    test,
+                    feature = "devtools",
+                    all(debug_assertions, feature = "test-support")
+                ))]
                 if let Some(debug_selector) = &self.debug_selector {
                     window
                         .next_frame

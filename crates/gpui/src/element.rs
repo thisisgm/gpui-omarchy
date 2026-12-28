@@ -456,7 +456,12 @@ impl<E: Element> Drawable<E> {
                             self.element.write_a11y_info(&mut node);
                             if window.a11y.nodes.push(node_id, node) {
                                 pushed_a11y_node = Some((node_id, initial_rect));
-                                #[cfg(debug_assertions)]
+                                #[cfg(any(
+                                    test,
+                                    debug_assertions,
+                                    feature = "test-support",
+                                    feature = "devtools"
+                                ))]
                                 {
                                     let view = window
                                         .a11y
@@ -497,7 +502,12 @@ impl<E: Element> Drawable<E> {
 
                 let a11y_node_index = if let Some((a11y_node_id, initial_rect)) = pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
-                        #[cfg(debug_assertions)]
+                        #[cfg(any(
+                            test,
+                            debug_assertions,
+                            feature = "test-support",
+                            feature = "devtools"
+                        ))]
                         let creator = crate::window::a11y::debug::NodeCreator {
                             view: window
                                 .a11y
@@ -509,7 +519,12 @@ impl<E: Element> Drawable<E> {
                         };
                         let mut builder =
                             A11ySubtreeBuilder::new(a11y_node_id, &mut window.a11y.nodes);
-                        #[cfg(debug_assertions)]
+                        #[cfg(any(
+                            test,
+                            debug_assertions,
+                            feature = "test-support",
+                            feature = "devtools"
+                        ))]
                         {
                             builder = builder.with_creator(creator);
                         }

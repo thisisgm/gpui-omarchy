@@ -2,8 +2,8 @@
 //!
 //! [`A11yDebug`] retains the last [`TreeUpdate`] sent to the platform adapter so
 //! it can be serialized on demand (see
-//! [`crate::Window::debug_a11y_tree_json`]). In `cfg(debug_assertions)` builds,
-//! we capture extra info.
+//! [`crate::Window::debug_a11y_tree_json`]). Builds with debug assertions, `test-support` or
+//! `devtools` also capture which element made each node.
 
 use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::FxHashMap;
@@ -28,9 +28,10 @@ struct CapturedFrame {
     scale_factor: f32,
 }
 
-#[cfg(debug_assertions)]
-#[derive(Clone, Default)]
-pub(crate) struct NodeDebugInfo {
+#[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
+/// What made a node of the accessibility tree.
+#[derive(Clone, Debug, Default)]
+pub struct NodeDebugInfo {
     /// Whether the node was synthesized via
     /// [`crate::Element::a11y_synthetic_children`] rather than created from a
     /// real element with a role and ID.
@@ -42,11 +43,29 @@ pub(crate) struct NodeDebugInfo {
     /// its `GlobalElementId`, not the full path). For a synthetic node, this is
     /// the real element whose `a11y_synthetic_children` produced it.
     pub element_id: Option<String>,
-    /// Source location where the creating element was constructed.
+    /// Source location where the creating element was constructed. `None` in builds without debug
+    /// assertions, `inspector` or `devtools`.
     pub source_location: Option<&'static core::panic::Location<'static>>,
 }
 
-#[cfg(debug_assertions)]
+/// The accessibility tree of a frame, from [`crate::Window::last_a11y_update`].
+#[cfg(any(test, feature = "test-support", feature = "devtools"))]
+#[derive(Clone, Copy)]
+pub struct A11yUpdate<'a> {
+    /// The update as platform adapters receive it. It holds every node.
+    pub tree: &'a TreeUpdate,
+    node_info: &'a FxHashMap<NodeId, NodeDebugInfo>,
+}
+
+#[cfg(any(test, feature = "test-support", feature = "devtools"))]
+impl<'a> A11yUpdate<'a> {
+    /// What made the node `id`. `None` for the window's root node.
+    pub fn node_info(&self, id: NodeId) -> Option<&'a NodeDebugInfo> {
+        self.node_info.get(&id)
+    }
+}
+
+#[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
 #[derive(Clone, Default)]
 pub(crate) struct NodeCreator {
     pub view: Option<&'static str>,
@@ -64,7 +83,7 @@ pub(crate) struct A11yDebug {
     frame_number: u64,
     /// Metadata about the most recently captured frame.
     last_frame: Option<CapturedFrame>,
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
     last_node_info: FxHashMap<NodeId, NodeDebugInfo>,
 }
 
@@ -92,7 +111,7 @@ impl A11yDebug {
         });
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
     pub(crate) fn capture_node_info(&mut self, node_info: &FxHashMap<NodeId, NodeDebugInfo>) {
         self.last_node_info = node_info.clone();
     }
@@ -100,6 +119,14 @@ impl A11yDebug {
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
         self.last_tree_update.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub(crate) fn last_update(&self) -> Option<A11yUpdate<'_>> {
+        Some(A11yUpdate {
+            tree: self.last_tree_update.as_ref()?,
+            node_info: &self.last_node_info,
+        })
     }
 
     /// Serialize the last tree update to a readable JSON string. Node ids are
@@ -118,7 +145,7 @@ impl A11yDebug {
                 .get(id)
                 .cloned()
                 .unwrap_or_else(|| id.0.to_string());
-            #[cfg(debug_assertions)]
+            #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
             let provenance = self
                 .last_node_info
                 .get(id)
@@ -131,7 +158,12 @@ impl A11yDebug {
                     synthetic: info.synthetic.then_some(true),
                 })
                 .unwrap_or_default();
-            #[cfg(not(debug_assertions))]
+            #[cfg(not(any(
+                test,
+                debug_assertions,
+                feature = "test-support",
+                feature = "devtools"
+            )))]
             let provenance = NodeProvenance::default();
             let value = node_to_json(*id, node, &ephemeral, &provenance);
             nodes.insert(key, value);

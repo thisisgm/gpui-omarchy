@@ -185,7 +185,7 @@ mod any_view {
         let view = view.clone().downcast::<V>().unwrap();
         // Record the view's Render type name so the accessibility debug dump can
         // attribute nodes to the view that produced them.
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         window
             .a11y
             .view_type_names
@@ -240,6 +240,11 @@ impl<T: Render> View for Entity<T> {
 
     #[inline]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
+        window
+            .a11y
+            .view_type_names
+            .insert(Entity::entity_id(&self), type_name::<T>());
         self.update(cx, |this, cx| {
             Render::render(this, window, cx).into_any_element()
         })
@@ -558,6 +563,10 @@ fn prepaint_view(
                     && !window.refreshing
                     && !window.is_a11y_active()
                 {
+                    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+                    {
+                        window.next_frame.cache_stats.hits += 1;
+                    }
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
                     cx.entities
@@ -569,6 +578,10 @@ fn prepaint_view(
                     return (None, element_state);
                 }
 
+                #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+                {
+                    window.next_frame.cache_stats.misses += 1;
+                }
                 let refreshing = mem::replace(&mut window.refreshing, true);
                 let prepaint_start = window.prepaint_index();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {

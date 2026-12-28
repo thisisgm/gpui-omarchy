@@ -38,6 +38,9 @@ inspector = ["gpui_macros/inspector"]
 # Tracks every entity handle so tests can assert nothing leaked. Also enabled
 # by setting `GPUI_LEAK_DETECTION` when building; see `build.rs`.
 leak-detection = []
+# Read-only access to what each frame rendered, for inspectors: scene, hitboxes, debug bounds,
+# accessibility tree and view cache use.
+devtools = []
 font-kit = []
 # Lets platforms draw windows into offscreen images through a `PlatformHeadlessRenderer`.
 headless-renderer = []

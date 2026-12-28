@@ -135,6 +135,9 @@ pub(crate) struct A11y {
     /// Updated by AccessKit using callbacks provided to the adapter. Can change
     /// halfway through a frame.
     active_flag: Arc<AtomicBool>,
+    /// Whether the tree is built for inspection even if the system doesn't request it.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    inspected: bool,
     /// Whether a11y features are active for *this specific frame*.
     ///
     /// At the start of each frame, we load [`Self::active_flag`] (using
@@ -162,7 +165,7 @@ pub(crate) struct A11y {
     /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
     debug: debug::A11yDebug,
     /// Maps a view's [`EntityId`] to its `Render` type name
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
 }
 
@@ -175,6 +178,8 @@ impl A11y {
         Self {
             force_disabled,
             active_flag,
+            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+            inspected: false,
             active_this_frame: false,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
@@ -183,7 +188,7 @@ impl A11y {
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
-            #[cfg(debug_assertions)]
+            #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
             view_type_names: FxHashMap::default(),
         }
     }
@@ -213,7 +218,24 @@ impl A11y {
     /// See the docs for [`Self::active_flag`] and [`Self::active_this_frame`]
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
-        self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+        let requested = self.is_requested_by_platform();
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+        let requested = requested || self.inspected;
+        self.active_this_frame = self.is_enabled() && requested;
+    }
+
+    pub(crate) fn is_requested_by_platform(&self) -> bool {
+        self.active_flag.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub(crate) fn set_inspected(&mut self, inspected: bool) {
+        self.inspected = inspected;
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub(crate) fn last_update(&self) -> Option<debug::A11yUpdate<'_>> {
+        self.debug.last_update()
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]
@@ -320,7 +342,12 @@ impl A11y {
             for id in self.nodes.ids_stack.drain(checkpoint.stack_len..) {
                 self.nodes.seen_ids.remove(&id);
                 self.focus_ids.remove(&id);
-                #[cfg(debug_assertions)]
+                #[cfg(any(
+                    test,
+                    debug_assertions,
+                    feature = "test-support",
+                    feature = "devtools"
+                ))]
                 self.nodes.node_info.remove(&id);
             }
             self.nodes.nodes_stack.truncate(checkpoint.stack_len);
@@ -329,7 +356,12 @@ impl A11y {
             for (id, _) in self.nodes.all_nodes.drain(checkpoint.all_nodes_len..) {
                 self.nodes.seen_ids.remove(&id);
                 self.focus_ids.remove(&id);
-                #[cfg(debug_assertions)]
+                #[cfg(any(
+                    test,
+                    debug_assertions,
+                    feature = "test-support",
+                    feature = "devtools"
+                ))]
                 self.nodes.node_info.remove(&id);
             }
         }
@@ -354,7 +386,7 @@ impl A11y {
             self.window_title.as_ref(),
             frame,
         );
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         self.debug.capture_node_info(&self.nodes.node_info);
         update
     }
@@ -385,7 +417,7 @@ pub struct A11ySubtreeBuilder<'a> {
     nodes: &'a mut A11yNodeBuilder,
     /// Provenance of the real element whose `a11y_synthetic_children` is
     /// running.
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
     creator: debug::NodeCreator,
 }
 
@@ -394,12 +426,12 @@ impl<'a> A11ySubtreeBuilder<'a> {
         Self {
             parent_id,
             nodes,
-            #[cfg(debug_assertions)]
+            #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
             creator: debug::NodeCreator::default(),
         }
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
     pub(crate) fn with_creator(mut self, creator: debug::NodeCreator) -> Self {
         self.creator = creator;
         self
@@ -424,7 +456,7 @@ impl<'a> A11ySubtreeBuilder<'a> {
     /// in which case the node is discarded.
     pub fn push_child(&mut self, id: NodeId, node: accesskit::Node) -> bool {
         let pushed = self.nodes.push_leaf(id, node);
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         if pushed {
             self.nodes.record_node_info(
                 id,
@@ -462,7 +494,7 @@ pub(crate) struct A11yNodeBuilder {
     /// pattern, which allows a focused container to act as if a descendant is
     /// focused.
     active_descendant: Option<NodeId>,
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
 }
 
@@ -475,13 +507,13 @@ impl A11yNodeBuilder {
             seen_ids: FxHashSet::default(),
             focus: None,
             active_descendant: None,
-            #[cfg(debug_assertions)]
+            #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
             node_info: FxHashMap::default(),
         }
     }
 
     /// Records provenance for a node already pushed this frame. Debug builds only.
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
     pub(crate) fn record_node_info(&mut self, id: NodeId, info: debug::NodeDebugInfo) {
         self.node_info.insert(id, info);
     }
@@ -568,7 +600,7 @@ impl A11yNodeBuilder {
         self.ids_stack.clear();
         self.nodes_stack.clear();
         self.seen_ids.clear();
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
         root_node.set_bounds(root_bounds);

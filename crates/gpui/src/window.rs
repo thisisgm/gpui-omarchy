@@ -76,6 +76,8 @@ pub(crate) mod a11y;
 mod first_draw_tests;
 #[cfg(test)]
 mod glyph_run_tests;
+#[cfg(test)]
+mod inspection_tests;
 mod mirror;
 mod mirror_coordinates;
 mod mirror_dash;
@@ -88,6 +90,8 @@ mod native_view;
 mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
+#[cfg(any(test, feature = "test-support", feature = "devtools"))]
+pub use a11y::debug::{A11yUpdate, NodeDebugInfo};
 use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
 
@@ -1144,6 +1148,19 @@ pub(crate) struct DeferredDraw {
     accessed_entities: FxHashSet<EntityId>,
 }
 
+/// How many cached views a frame reused, from [`Window::frame_cache_stats`].
+///
+/// Only views that ask for caching count, such as [`Entity::cached`]. A reused view counts once,
+/// whatever cached views it contains.
+#[cfg(any(test, feature = "test-support", feature = "devtools"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameCacheStats {
+    /// Views whose previous output was reused.
+    pub hits: usize,
+    /// Views that rendered again.
+    pub misses: usize,
+}
+
 pub(crate) struct Frame {
     pub(crate) frame_id: u64,
     pub(crate) focus: Option<FocusId>,
@@ -1164,10 +1181,12 @@ pub(crate) struct Frame {
     pub(crate) mirror_units: Vec<MirrorUnit>,
     /// Physical hit geometry and paint ownership, separate from logical receiver coordinates.
     pub(crate) mirror_input: MirrorInput,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     debug_bounds_records: Vec<(String, Bounds<Pixels>)>,
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub(crate) cache_stats: FrameCacheStats,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1188,7 +1207,7 @@ pub(crate) struct PrepaintStateIndex {
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     debug_bounds_index: usize,
     mouse_listeners_index: usize,
     input_handlers_index: usize,
@@ -1207,7 +1226,7 @@ pub(crate) struct PaintIndex {
 }
 
 impl Frame {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         self.debug_bounds.insert(selector.clone(), bounds);
         self.debug_bounds_records.push((selector, bounds));
@@ -1233,10 +1252,12 @@ impl Frame {
             mirror_units: Vec::new(),
             mirror_input: MirrorInput::default(),
 
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             debug_bounds: FxHashMap::default(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             debug_bounds_records: Vec::new(),
+            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+            cache_stats: FrameCacheStats::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -1266,10 +1287,11 @@ impl Frame {
         self.tab_stops.clear();
         self.focus = None;
 
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
         {
             self.debug_bounds.clear();
             self.debug_bounds_records.clear();
+            self.cache_stats = FrameCacheStats::default();
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3943,10 +3965,58 @@ impl Window {
     }
 
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
-    /// output and report batch counts without cloning it.
-    #[cfg(feature = "bench-support")]
+    /// output and report batch counts without cloning it, and tools can inspect it.
+    #[cfg(any(
+        test,
+        feature = "test-support",
+        feature = "bench-support",
+        feature = "devtools"
+    ))]
     pub fn rendered_scene(&self) -> &Scene {
         &self.rendered_frame.scene
+    }
+
+    /// Returns the most recently rendered frame's hitboxes, back to front.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub fn rendered_hitboxes(&self) -> &[Hitbox] {
+        &self.rendered_frame.hitboxes
+    }
+
+    /// Returns the bounds of each element painted with a
+    /// [`debug_selector`](crate::InteractiveElement::debug_selector) in the most recently rendered
+    /// frame, in paint order. Release builds only record them with the `devtools` feature.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub fn rendered_debug_bounds(&self) -> impl Iterator<Item = (&str, Bounds<Pixels>)> {
+        self.rendered_frame
+            .debug_bounds_records
+            .iter()
+            .map(|(selector, bounds)| (selector.as_str(), *bounds))
+    }
+
+    /// Returns how many cached views the most recently rendered frame reused.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub fn frame_cache_stats(&self) -> FrameCacheStats {
+        self.rendered_frame.cache_stats
+    }
+
+    /// Returns the last accessibility tree this window built, with what made each node.
+    ///
+    /// Windows only build it while assistive technology is connected or
+    /// [`Self::set_a11y_inspected`] is on.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub fn last_a11y_update(&self) -> Option<A11yUpdate<'_>> {
+        self.a11y.last_update()
+    }
+
+    /// Builds the accessibility tree from the next frame on, even without assistive technology, for
+    /// [`Self::last_a11y_update`]. The platform doesn't receive a tree it didn't request.
+    ///
+    /// Like assistive technology, this turns off view caching. It does nothing in an app made by
+    /// [`Application::new_inaccessible`](crate::Application::new_inaccessible).
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub fn set_a11y_inspected(&mut self, inspected: bool) {
+        self.a11y.set_inspected(inspected);
+        self.refresh();
     }
 
     /// Returns the quads in the most recently rendered frame's scene, so tests can assert on
@@ -5335,6 +5405,9 @@ impl Window {
         let a11y_active_end_of_frame = self.a11y.is_active();
 
         let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+        let should_send_a11y_update =
+            should_send_a11y_update && self.a11y.is_requested_by_platform();
 
         if a11y_active_start_of_frame {
             // Harvest frame metadata for the debug dump while the live window
@@ -5654,7 +5727,7 @@ impl Window {
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
@@ -5675,7 +5748,7 @@ impl Window {
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
         // Cached elements still exist in the frame even when their paint methods don't run.
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
             [range.start.debug_bounds_index..range.end.debug_bounds_index]
         {
@@ -5862,8 +5935,14 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
         let a11y_checkpoint = self.a11y.checkpoint();
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+        let cache_stats = self.next_frame.cache_stats;
         let result = f(self);
         if result.is_err() {
+            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+            {
+                self.next_frame.cache_stats = cache_stats;
+            }
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame
                 .tooltip_requests

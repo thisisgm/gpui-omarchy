@@ -21,6 +21,8 @@ use std::{
 
 pub(crate) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
+    #[cfg(test)]
+    a11y_tree_updates: usize,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -137,6 +139,8 @@ impl TestWindow {
         };
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
+            #[cfg(test)]
+            a11y_tree_updates: 0,
             bounds: params.bounds,
             display,
             platform,
@@ -546,11 +550,22 @@ impl TestWindow {
     pub fn set_external_drag_ready_handler(&self, handler: impl Fn() -> bool + 'static) {
         self.0.lock().external_drag_ready_handler = Some(Rc::new(handler));
     }
+
+    /// How many accessibility trees the window handed to the platform.
+    #[cfg(test)]
+    pub(crate) fn a11y_tree_updates(&self) -> usize {
+        self.0.lock().a11y_tree_updates
+    }
 }
 
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
         self.0.lock().a11y_callbacks = Some(callbacks);
+    }
+
+    #[cfg(test)]
+    fn a11y_tree_update(&self, _tree_update: accesskit::TreeUpdate) {
+        self.0.lock().a11y_tree_updates += 1;
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
