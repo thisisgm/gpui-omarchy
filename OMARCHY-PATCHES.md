@@ -724,9 +724,79 @@ without either has neither the methods nor the state behind them.
 
 ### Known limits
 
-- GPUI allocates once, 24 bytes, each time an app update clears the element
-  arena (`Arena::force_clear`). An idle window therefore cannot reach zero
-  allocations. The tests hold it to that one, and prove the zero budget by
-  replaying a real scene. This is older than the change and is not fixed here.
 - The tools drive windows of the test platform. They do not attach to a window
   on a real display.
+
+## Wave 3A memory reclamation
+
+A window's buffers grow to the largest frame it ever drew and used to stay that
+large. They now shrink while the window rests. This adds no dependency.
+
+### When a window trims
+
+`crates/gpui/src/rest.rs` decides, without reading a clock:
+
+| State | Entered | Keeps |
+| --- | --- | --- |
+| `Active` | the window draws | everything |
+| `VisibleIdle` | 10 seconds without a frame | what recent frames needed |
+| `Hidden` | the platform hides the window | after 1 second, what the last frame needed |
+| `Pressure` | the system has been low on memory for 1 second | what the last frame needed |
+
+A window trims once at each level until it draws again, and waits 30 seconds
+before it repeats one. A buffer shrinks only if it holds more than twice what
+is kept and more than 4 KiB. "Recent" is a high-water mark that falls by a
+sixteenth with each frame. A window that keeps drawing never trims, and its one
+timer allocates nothing.
+
+### What it trims
+
+- The arenas for elements and events, the lists of a frame and its scene, and
+  the renderer's staging buffer and path lists.
+- The GPU instance buffer, down to 2 MiB. It grows up to 256 MiB.
+- Glyph and SVG tiles of the atlas. A window stamps the tiles it shows every 64
+  draws and before a trim. An idle trim removes those not seen for 256 draws, a
+  deeper one all that are not on screen. If a glyph goes, the atlas generation
+  changes, so cached glyph runs and replayed views are built again. Images stay,
+  because the window already limits those.
+- The heap of glibc, with `malloc_trim(0)` on a background thread, 2 seconds
+  after a trim and at most every 30 seconds. Other allocators are left alone.
+
+### Low memory on Linux
+
+`App::on_memory_warning` now works on Linux. A thread of its own, in
+`crates/gpui_platform_linux/src/linux/memory_pressure.rs`, uses the first of
+these that works:
+
+1. A trigger on `/proc/pressure/memory`: tasks waited for memory for 200 ms
+   within 2 seconds. The kernel wakes the thread, so it never wakes on its own.
+   Linux 6.5 and later allow this without privileges.
+2. The averages in that file, every 10 seconds: 10% for `some`, 5% for `full`.
+3. `MemAvailable` in `/proc/meminfo`, every 10 seconds: 5% of `MemTotal`.
+
+If the app's cgroup v2 has a limit in `memory.high` or `memory.max`, its
+`memory.pressure` is watched the same way. Without a trigger, it also has to use
+90% of the limit. Files that are missing, unreadable, or malformed count as no
+pressure. While memory stays low, a warning comes at most every 10 seconds.
+Windows trim after the app's own observers ran.
+
+### Turning it off
+
+`GPUI_DISABLE_MEMORY_RECLAIM=1` in the environment stops all trims, to find out
+whether one causes a problem. Unset, empty, and `0` leave them on. It is read
+once, when the app starts. The app's `on_memory_warning` observers are still
+called. At the `debug` level, `gpui` logs each trim with its state.
+
+### Arena
+
+`Arena::force_clear` allocated 24 bytes at the end of each app update. It now
+makes a new validity flag only if an `ArenaBox` outlived the clear. An idle
+window allocates nothing, and the devtools tests hold it to that.
+
+### Known limits
+
+- The layout engine, the text layout cache, tab stops, and images that are off
+  screen (up to 64 MiB per window) are not trimmed.
+- Limits of a parent cgroup are not read. The kernel's stall information for the
+  whole system still covers them in part.
+- The monitor does not notice a cgroup limit that is set after the app started.

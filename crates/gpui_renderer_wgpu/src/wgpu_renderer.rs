@@ -8,9 +8,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PathCurve, PathPaint, PathTile,
-    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
-    quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, HighWater, PaintedPath, PathCurve, PathPaint,
+    PathTile, PrimitiveBatch, ScaledPixels, Scene, Size, TrimLevel, get_gamma_correction_ratios,
+    quad_depth, quad_depth_scale, trim_buffer,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -22,6 +22,9 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// What the instance data starts with, and shrinks back to after a spike.
+const INITIAL_INSTANCE_BUFFER_SIZE: u64 = 2 * 1024 * 1024;
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -430,6 +433,8 @@ struct WgpuRendererCore {
     max_texture_size: u32,
     /// Storage-buffer instance bytes of this frame, uploaded in one write.
     instance_staging: Vec<u8>,
+    /// The bytes of instance data that frames use.
+    instance_bytes: HighWater,
     path_paints: Vec<PathPaint>,
     path_curves: Vec<PathCurve>,
     path_tiles: Vec<PathTile>,
@@ -2009,7 +2014,7 @@ impl WgpuRendererCore {
             let max_instance_data_size = (u64::from(max_texture_dimension).pow(2)
                 * INSTANCE_TEXTURE_TEXEL_SIZE)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_instance_data_size);
+            let initial_capacity = INITIAL_INSTANCE_BUFFER_SIZE.min(max_instance_data_size);
             let (instance_data, capacity) =
                 Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
             (
@@ -2024,7 +2029,7 @@ impl WgpuRendererCore {
                 .max_buffer_size
                 .min(device.limits().max_storage_buffer_binding_size)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_buffer_size);
+            let initial_capacity = INITIAL_INSTANCE_BUFFER_SIZE.min(max_buffer_size);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instance_buffer"),
                 size: initial_capacity,
@@ -2095,6 +2100,7 @@ impl WgpuRendererCore {
             target_format,
             max_texture_size,
             instance_staging: Vec::new(),
+            instance_bytes: HighWater::default(),
             path_paints: Vec::new(),
             path_curves: Vec::new(),
             path_tiles: Vec::new(),
@@ -2317,6 +2323,7 @@ impl WgpuRendererCore {
                     scene.polychrome_sprites.len(),
                 )
             })?;
+        self.instance_bytes.record(instance_offset as usize);
         let depth_scale = quad_depth_scale(scene.quads.len());
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
@@ -2876,6 +2883,9 @@ impl WgpuRendererCore {
         instance_offset: &mut u64,
     ) -> Result<PathTileBinding> {
         if scene.paths.is_empty() {
+            self.path_paints.clear();
+            self.path_curves.clear();
+            self.path_tiles.clear();
             return Ok(PathTileBinding {
                 tiles: None,
                 paint_base: 0,
@@ -3065,6 +3075,42 @@ impl WgpuRendererCore {
         );
         // Earlier bind groups keep the previous storage alive, so flush staged bytes before swapping to the grown one.
         self.flush_instance_staging();
+        self.replace_instance_data(capacity);
+        Ok(())
+    }
+
+    /// Gives back memory that recent frames didn't need. A frame grows the instance data again if
+    /// it has to, so what is drawn stays the same.
+    fn trim_memory(&mut self, level: TrimLevel) {
+        let needed = self.instance_bytes.target(level);
+        trim_buffer(&mut self.instance_staging, needed);
+        for used in [
+            &mut self.path_paints as &mut dyn gpui::TrimBuffer,
+            &mut self.path_curves,
+            &mut self.path_tiles,
+        ] {
+            let last_frame = used.len();
+            trim_buffer(used, last_frame);
+        }
+
+        let capacity = (needed as u64)
+            .next_power_of_two()
+            .max(INITIAL_INSTANCE_BUFFER_SIZE)
+            .min(self.max_instance_data_size);
+        if capacity < self.instance_data_capacity {
+            log::debug!(
+                "instance data shrunk from {} to {capacity}",
+                self.instance_data_capacity
+            );
+            self.replace_instance_data(capacity);
+            // The old one is freed when the device is next polled, and an idle window never does.
+            #[cfg(not(target_family = "wasm"))]
+            self.atlas.schedule_reclaim_poll();
+        }
+    }
+
+    /// Replaces the instance data with an empty one. Frames already submitted keep theirs.
+    fn replace_instance_data(&mut self, capacity: u64) {
         let uses_texture_instance_data = self.uses_texture_instance_data;
         let resources = self.resources_mut();
         if uses_texture_instance_data {
@@ -3089,11 +3135,20 @@ impl WgpuRendererCore {
             &resources.bind_group_layouts.instances,
             &resources.instance_data,
         );
-        Ok(())
     }
 }
 
 impl WgpuRenderer {
+    /// Gives back memory that recent frames didn't need. The next frame looks the same.
+    pub fn trim_memory(&mut self, level: TrimLevel) {
+        // A lost device can't replace its buffers, and recovery starts with new ones.
+        if !self.device_lost()
+            && let Some(core) = self.core_mut()
+        {
+            core.trim_memory(level);
+        }
+    }
+
     /// Mark the surface as unconfigured so rendering is skipped until a new
     /// surface is provided via [`replace_surface`](Self::replace_surface).
     ///
@@ -3897,6 +3952,10 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.core.atlas.clone()
+    }
+
+    fn trim_memory(&mut self, level: TrimLevel) {
+        self.core.trim_memory(level);
     }
 
     #[cfg(feature = "bench-support")]
@@ -4843,6 +4902,126 @@ mod tests {
             renderer.core.resources.instance_bind_group == instances,
             "frames reuse the instance bind group"
         );
+        Ok(())
+    }
+
+    /// Draws a small scene, then one with 100,000 quads and 4,000 glyphs, then the small one again
+    /// before and after everything the spike left behind is given back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_spike_is_given_back_and_the_next_frame_looks_the_same() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, AtlasTile, PlatformAtlas, RenderGlyphParams};
+
+        const GLYPH_SIZE: i32 = 32;
+        fn glyph(atlas: &WgpuAtlas, id: u32) -> AtlasTile {
+            let key = AtlasKey::Glyph(RenderGlyphParams {
+                font_id: gpui::FontId(1),
+                glyph_id: gpui::GlyphId(id),
+                font_size: gpui::px(14.),
+                subpixel_variant: Point::default(),
+                scale_factor: 1.,
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            });
+            let texels = (0..GLYPH_SIZE * GLYPH_SIZE).flat_map(|texel| {
+                [
+                    (id * 50) as u8,
+                    texel as u8,
+                    (texel / GLYPH_SIZE) as u8,
+                    255,
+                ]
+            });
+            atlas
+                .get_or_insert_with(key, &mut || {
+                    let pixels = std::borrow::Cow::Owned(texels.clone().collect());
+                    Ok(Some((device_size(GLYPH_SIZE, GLYPH_SIZE), pixels)))
+                })
+                .expect("the atlas takes a small tile")
+                .expect("the builder always returns a tile")
+        }
+        /// Glyphs from the first one on, each on its own place, over a row of quads.
+        fn scene(atlas: &WgpuAtlas, glyphs: Range<u32>, quads: usize) -> (Scene, Vec<AtlasTile>) {
+            let mut scene = Scene::default();
+            for index in 0..quads {
+                let (x, y) = (index % 128, index / 128 % 32);
+                scene.insert_primitive(solid_quad(x as f32, y as f32, 1., 1., gpui::red()));
+            }
+            let tiles: Vec<_> = glyphs.map(|id| glyph(atlas, id)).collect();
+            for (index, tile) in tiles.iter().enumerate() {
+                let size = GLYPH_SIZE as f32;
+                let x = (index % 4) as f32 * size;
+                let bounds = solid_quad(x, 32., size, size, gpui::red()).bounds;
+                scene.insert_primitive(PolychromeSprite {
+                    order: 1,
+                    pad: 0,
+                    tile: *tile,
+                    grayscale: false.into(),
+                    opacity: 1.0,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Corners::default(),
+                });
+            }
+            scene.finish();
+            (scene, tiles)
+        }
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let atlas = renderer.core.atlas.clone();
+        let size = device_size(128, 64);
+        let used = |renderer: &WgpuHeadlessRenderer| {
+            (
+                renderer.core.instance_data_capacity,
+                renderer.core.instance_staging.capacity(),
+                renderer.core.atlas.occupied_bytes(),
+            )
+        };
+
+        let (small, tiles) = scene(&atlas, 0..4, 100);
+        let expected = renderer.render_scene_to_image(&small, size)?;
+        assert_pixel(&expected, 40, 33, [1, 40, 50, 255]);
+        let base = used(&renderer);
+        assert_eq!(base.0, INITIAL_INSTANCE_BUFFER_SIZE);
+
+        let (large, _) = scene(&atlas, 0..4_000, 100_000);
+        renderer.render_scene(&large, size)?;
+        assert!(renderer.render_scene_to_image(&small, size)? == expected);
+        let spiked = used(&renderer);
+        assert!(spiked.0 >= 8 * base.0, "{spiked:?}");
+        assert!(spiked.2 >= 4 * base.2, "{spiked:?}");
+
+        renderer.trim_memory(TrimLevel::Idle);
+        let idle = used(&renderer);
+        assert_eq!((idle.0, idle.2), (spiked.0, spiked.2), "it was just now");
+        // Texture instance data is written without staging, so that is always 0 there.
+        assert!(idle.1 >= spiked.1 / 4, "{idle:?}");
+
+        atlas.mark_used(2, &mut tiles.iter().copied());
+        let generation = atlas.generation();
+        assert_eq!(atlas.evict_unused(2), 3_996);
+        assert_ne!(atlas.generation(), generation);
+        renderer.trim_memory(TrimLevel::Full);
+        let trimmed = used(&renderer);
+        println!(
+            "{:?}, texture instance data: {}; bytes of (instance data, staging, atlas): \
+             before {base:?}, spiked {spiked:?}, trimmed {trimmed:?}",
+            renderer.core.adapter_info.backend, renderer.core.uses_texture_instance_data
+        );
+        assert_eq!((trimmed.0, trimmed.2), (base.0, base.2));
+        assert!(trimmed.1 <= spiked.1 / 100, "{trimmed:?}");
+
+        // The tiles that stayed, then every glyph rasterized again.
+        assert!(renderer.render_scene_to_image(&small, size)? == expected);
+        assert_eq!(atlas.evict_unused(3), 4);
+        assert_eq!(atlas.occupied_bytes(), 0);
+        let (again, _) = scene(&atlas, 0..4, 100);
+        assert!(renderer.render_scene_to_image(&again, size)? == expected);
+
+        // It grows again when it has to.
+        let (large, _) = scene(&atlas, 0..4_000, 100_000);
+        renderer.render_scene(&large, size)?;
+        assert_eq!(renderer.core.instance_data_capacity, spiked.0);
         Ok(())
     }
 

@@ -43,8 +43,8 @@ use crate::{
     FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageSource,
     Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
     RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
-    ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
-    hash, point, px, size,
+    ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, TrimLevel, Window,
+    WindowControlArea, hash, point, px, size,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
@@ -519,9 +519,9 @@ pub trait Platform: 'static {
     fn on_app_lifecycle(&self, _callback: Box<dyn FnMut(AppLifecyclePhase)>) {}
 
     /// Registers a callback invoked when the OS signals memory pressure
-    /// (iOS `didReceiveMemoryWarning`, Android `onTrimMemory`).
+    /// (iOS `didReceiveMemoryWarning`, Android `onTrimMemory`, Linux pressure stall information).
     ///
-    /// Desktop platforms never invoke this.
+    /// macOS and Windows never invoke this.
     fn on_memory_warning(&self, _callback: Box<dyn FnMut()>) {}
 
     /// The platform's gesture recognition services, if it provides any
@@ -1548,6 +1548,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// Gives back memory of the window's renderer that recent frames didn't need. The next frame
+    /// looks the same.
+    #[doc(hidden)]
+    fn trim_memory(&self, _level: TrimLevel) {}
     /// Whether this window supports successful-submit receipts and per-ID terminal feedback.
     fn frame_feedback_supported(&self) -> bool {
         false
@@ -1745,6 +1749,10 @@ pub trait PlatformHeadlessRenderer {
 
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+
+    /// Gives back memory that recent frames didn't need. The next frame looks the same.
+    #[doc(hidden)]
+    fn trim_memory(&mut self, _level: TrimLevel) {}
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
@@ -2135,6 +2143,18 @@ pub trait PlatformAtlas {
         None
     }
 
+    /// Records that draw number `draw_id` shows `tiles`, for [`Self::evict_unused`].
+    #[doc(hidden)]
+    fn mark_used(&self, _draw_id: u64, _tiles: &mut dyn Iterator<Item = AtlasTile>) {}
+
+    /// Removes every glyph and SVG tile last marked before draw number `oldest_kept`, as
+    /// [`Self::remove_where`] would, and returns how many there were. Images stay, because the
+    /// window tracks those itself. An atlas that doesn't record use removes nothing.
+    #[doc(hidden)]
+    fn evict_unused(&self, _oldest_kept: u64) -> usize {
+        0
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
@@ -2173,6 +2193,9 @@ impl AtlasInvalidationFlag {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    /// The draw that last used each tile, as far as [`Self::mark_used`] was told.
+    last_used: FxHashMap<(AtlasTextureId, TileId), u64>,
+    last_marked_draw: u64,
     glyphs_invalidated: AtlasInvalidationFlag,
     generation: u64,
     text_epoch: usize,
@@ -2190,6 +2213,8 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            last_used: FxHashMap::default(),
+            last_marked_draw: 0,
             glyphs_invalidated: AtlasInvalidationFlag::default(),
             generation: next_atlas_generation(),
             text_epoch: 0,
@@ -2212,9 +2237,21 @@ impl<Backend> AtlasState<Backend> {
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
+        self.last_used.clear();
         self.generation = next_atlas_generation();
         reset_backend(&mut self.backend);
         self.glyphs_invalidated.mark();
+    }
+
+    /// See [`PlatformAtlas::mark_used`].
+    pub fn mark_used(&mut self, draw_id: u64, tiles: impl Iterator<Item = AtlasTile>) {
+        self.last_marked_draw = draw_id;
+        for tile in tiles {
+            // A replayed paint can still show a tile that was removed.
+            if let Some(last_used) = self.last_used.get_mut(&(tile.texture_id, tile.tile_id)) {
+                *last_used = draw_id;
+            }
+        }
     }
 }
 
@@ -2234,14 +2271,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             let epoch = params.font_id.text_epoch();
             anyhow::ensure!(epoch >= self.text_epoch, "stale text epoch atlas insertion");
             if epoch != self.text_epoch {
-                self.tiles_by_key.retain(|key, tile| {
-                    if matches!(key, AtlasKey::Glyph(_)) {
-                        self.backend.remove(*tile);
-                        false
-                    } else {
-                        true
-                    }
-                });
+                self.remove_where(|key| matches!(key, AtlasKey::Glyph(_)));
                 self.text_epoch = epoch;
                 self.generation = next_atlas_generation();
                 self.glyphs_invalidated.mark();
@@ -2259,6 +2289,8 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                     self.backend
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
                 entry.insert(tile);
+                self.last_used
+                    .insert((tile.texture_id, tile.tile_id), self.last_marked_draw);
                 Ok(Some(tile))
             }
         }
@@ -2270,6 +2302,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.generation = next_atlas_generation();
             }
+            self.last_used.remove(&(tile.texture_id, tile.tile_id));
             self.backend.remove(tile);
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.glyphs_invalidated.mark();
@@ -2278,11 +2311,28 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     }
 
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
+        self.remove_tiles(|key, _| predicate(key));
+    }
+
+    /// See [`PlatformAtlas::evict_unused`].
+    pub fn evict_unused(&mut self, oldest_kept: u64) -> usize {
+        let before = self.tiles_by_key.len();
+        self.remove_tiles(|key, last_used| {
+            !matches!(key, AtlasKey::Image(_)) && last_used < oldest_kept
+        });
+        before - self.tiles_by_key.len()
+    }
+
+    /// Removes each tile for which `predicate` returns true, given its key and last use.
+    fn remove_tiles(&mut self, mut predicate: impl FnMut(&AtlasKey, u64) -> bool) {
         let backend = &mut self.backend;
+        let last_used = &mut self.last_used;
         let mut removed_glyph = false;
         self.tiles_by_key.retain(|key, tile| {
-            if predicate(key) {
+            let id = (tile.texture_id, tile.tile_id);
+            if predicate(key, last_used.get(&id).copied().unwrap_or_default()) {
                 removed_glyph |= matches!(key, AtlasKey::Glyph(_));
+                last_used.remove(&id);
                 backend.remove(*tile);
                 false
             } else {
@@ -2386,6 +2436,14 @@ impl PlatformAtlas for HeadlessAtlas {
         self.state.lock().remove_where(predicate);
     }
 
+    fn mark_used(&self, draw_id: u64, tiles: &mut dyn Iterator<Item = AtlasTile>) {
+        self.state.lock().mark_used(draw_id, tiles);
+    }
+
+    fn evict_unused(&self, oldest_kept: u64) -> usize {
+        self.state.lock().evict_unused(oldest_kept)
+    }
+
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.state.lock().texture_bytes(texture_id)
     }
@@ -2481,7 +2539,7 @@ pub enum AtlasTextureKind {
     Subpixel = 2,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct TileId(pub u32);

@@ -652,6 +652,8 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let http_client: Arc<dyn http_client::HttpClient> =
             Arc::new(http_client::BlockedHttpClient::new());
         let app = App::new_app(platform, asset_source, http_client);
+        // A trim between two samples would count towards the next one.
+        app.borrow_mut().reclaims_memory = false;
 
         Self {
             app,

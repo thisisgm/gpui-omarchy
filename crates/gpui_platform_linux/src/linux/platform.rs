@@ -84,10 +84,12 @@ pub(crate) struct PlatformHandlers {
     pub(crate) system_sleep: Option<Box<dyn FnMut()>>,
     pub(crate) system_wake: Option<Box<dyn FnMut()>>,
     pub(crate) power_mode_change: Option<Box<dyn FnMut()>>,
+    pub(crate) memory_warning: Option<Box<dyn FnMut()>>,
     pub(crate) displays_changed: Option<Box<dyn FnMut()>>,
 }
 
-/// A system power change, forwarded from D-Bus to the client's event loop.
+/// A change of the system's power or memory, forwarded from D-Bus or a thread to the client's event
+/// loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     not(all(
@@ -101,6 +103,7 @@ pub(crate) enum SystemPowerEvent {
     Sleep,
     Wake,
     ModeChanged(PowerMode),
+    MemoryLow,
 }
 
 pub(crate) type LinuxTextSystem = cfg_select! {
@@ -132,6 +135,8 @@ pub(crate) struct LinuxCommon {
     power_sender: Sender<SystemPowerEvent>,
     power_listener_started: bool,
     power_mode: PowerMode,
+    #[cfg(target_os = "linux")]
+    memory_monitor: Option<crate::linux::memory_pressure::MemoryPressureMonitor>,
     #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
     power_mode_listener: Option<Task<()>>,
     quitting: bool,
@@ -186,6 +191,8 @@ impl LinuxCommon {
             power_sender,
             power_listener_started: false,
             power_mode: PowerMode::Unknown,
+            #[cfg(target_os = "linux")]
+            memory_monitor: None,
             #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
             power_mode_listener: None,
             quitting: false,
@@ -216,6 +223,20 @@ impl LinuxCommon {
 
             self.power_listener_started = true;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_memory_monitor(&mut self) {
+        if self.memory_monitor.is_some() {
+            return;
+        }
+        let sender = self.power_sender.clone();
+        self.memory_monitor =
+            crate::linux::memory_pressure::MemoryPressureMonitor::start(move || {
+                sender.send(SystemPowerEvent::MemoryLow).is_ok()
+            })
+            .context("starting the memory pressure monitor")
+            .log_err();
     }
 
     /// Registers the foreground executor and power listener on a loop shared with display clients.
@@ -283,6 +304,7 @@ impl LinuxCommon {
                 SystemPowerEvent::Sleep => &mut callbacks.system_sleep,
                 SystemPowerEvent::Wake => &mut callbacks.system_wake,
                 SystemPowerEvent::ModeChanged(_) => &mut callbacks.power_mode_change,
+                SystemPowerEvent::MemoryLow => &mut callbacks.memory_warning,
             }
         }
         let callback = slot(&mut common.borrow_mut().callbacks, event).take();
@@ -1153,6 +1175,14 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| {
             common.callbacks.system_wake = Some(callback);
             common.start_power_listener();
+        });
+    }
+
+    fn on_memory_warning(&self, callback: Box<dyn FnMut()>) {
+        self.with_common(|common| {
+            common.callbacks.memory_warning = Some(callback);
+            #[cfg(target_os = "linux")]
+            common.start_memory_monitor();
         });
     }
 
@@ -2485,6 +2515,36 @@ mod tests {
             *calls.borrow(),
             [(PowerMode::LowPower, false), (PowerMode::Balanced, true)]
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn low_memory_reaches_the_registered_callback_through_the_event_loop() -> anyhow::Result<()> {
+        let mut event_loop = EventLoop::<()>::try_new()?;
+        let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
+        let common = Rc::new(RefCell::new(common));
+        LinuxCommon::register_sources(
+            &common,
+            &event_loop.handle(),
+            main_receiver,
+            power_receiver,
+        )?;
+        let warnings = Rc::new(std::cell::Cell::new(0));
+        common.borrow_mut().callbacks.memory_warning = Some(Box::new({
+            let warnings = warnings.clone();
+            move || warnings.set(warnings.get() + 1)
+        }));
+        let sender = common.borrow().power_sender.clone();
+        for expected in 1..=2 {
+            // As the monitor does, from its thread.
+            let sender = sender.clone();
+            std::thread::spawn(move || sender.send(SystemPowerEvent::MemoryLow))
+                .join()
+                .expect("sending never panics")?;
+            event_loop.dispatch(Some(std::time::Duration::from_secs(10)), &mut ())?;
+            assert_eq!(warnings.get(), expected);
+        }
         Ok(())
     }
 

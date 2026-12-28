@@ -8,6 +8,7 @@ use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
     bounds_tree::BoundsTree,
+    rest::{BufferMarks, TrimBuffer, TrimLevel},
 };
 use smallvec::SmallVec;
 use std::{
@@ -48,6 +49,9 @@ struct Layer {
     has_native_view: bool,
 }
 
+/// How many buffers [`Scene::buffers`] returns.
+const SCENE_BUFFERS: usize = 18;
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -65,6 +69,7 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    buffer_marks: BufferMarks<SCENE_BUFFERS>,
     #[cfg(any(test, feature = "test-support"))]
     logical_quads: LogicalQuads,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
@@ -465,6 +470,55 @@ impl Scene {
                 }
             }
         }
+
+        let (buffers, marks) = self.buffers();
+        marks.record(buffers);
+    }
+
+    /// Gives back capacity that recent scenes didn't need. What the scene holds stays the same.
+    pub(crate) fn trim_to_high_water(&mut self, level: TrimLevel) {
+        let (buffers, marks) = self.buffers();
+        marks.trim(buffers, level);
+    }
+
+    /// The buffers that grow with what is painted, and how much of each recent scenes used.
+    fn buffers(
+        &mut self,
+    ) -> (
+        [&mut dyn TrimBuffer; SCENE_BUFFERS],
+        &mut BufferMarks<SCENE_BUFFERS>,
+    ) {
+        let [page_0, page_1, page_2, page_3, page_4, page_5] = self.primitive_bounds.page_buffers();
+        let buffers: [&mut dyn TrimBuffer; SCENE_BUFFERS] = [
+            page_0,
+            page_1,
+            page_2,
+            page_3,
+            page_4,
+            page_5,
+            &mut self.paint_operations,
+            // Empty again by the time a scene is finished, so a trim never keeps any of it.
+            &mut self.layers,
+            &mut self.shadows,
+            &mut self.quads,
+            &mut self.paths,
+            &mut self.underlines,
+            &mut self.monochrome_sprites,
+            &mut self.subpixel_sprites,
+            &mut self.polychrome_sprites,
+            &mut self.surfaces,
+            &mut self.native_views,
+            &mut self.animations,
+        ];
+        (buffers, &mut self.buffer_marks)
+    }
+
+    /// The atlas tiles that the scene shows.
+    pub(crate) fn atlas_tiles(&self) -> impl Iterator<Item = AtlasTile> + '_ {
+        let monochrome = self.monochrome_sprites.iter().map(|sprite| sprite.tile);
+        let subpixel = self.subpixel_sprites.iter().map(|sprite| sprite.tile);
+        let polychrome = self.polychrome_sprites.iter().map(|sprite| sprite.tile);
+        monochrome.chain(subpixel).chain(polychrome)
     }
 
     /// Drops every occurrence of a native view but the one painted first,

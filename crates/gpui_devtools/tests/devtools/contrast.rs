@@ -15,7 +15,7 @@ use gpui_devtools::{
 };
 use gpui_renderer_wgpu::CosmicTextSystem;
 
-fn text_system() -> Result<Arc<dyn PlatformTextSystem>> {
+pub fn text_system() -> Result<Arc<dyn PlatformTextSystem>> {
     let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
     text_system.add_fonts(vec![Cow::Borrowed(include_bytes!(
         "../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"

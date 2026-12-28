@@ -26,7 +26,11 @@ use crate::{
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    WindowVisibility, point,
+    prelude::*,
+    px, rems,
+    rest::{BufferMarks, TrimBuffer, TrimLevel},
+    size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -78,6 +82,9 @@ mod first_draw_tests;
 mod glyph_run_tests;
 #[cfg(test)]
 mod inspection_tests;
+mod memory;
+#[cfg(test)]
+mod memory_tests;
 mod mirror;
 mod mirror_coordinates;
 mod mirror_dash;
@@ -1208,7 +1215,11 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+    buffer_marks: BufferMarks<FRAME_BUFFERS>,
 }
+
+/// How many buffers [`Frame::buffers`] returns.
+const FRAME_BUFFERS: usize = 12;
 
 #[derive(Clone, Default)]
 pub(crate) struct PrepaintStateIndex {
@@ -1283,6 +1294,7 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            buffer_marks: BufferMarks::default(),
         }
     }
 
@@ -1389,6 +1401,39 @@ impl Frame {
         }
 
         self.scene.finish();
+        let (buffers, marks) = self.buffers();
+        marks.record(buffers);
+    }
+
+    /// Gives back capacity that recent frames didn't need. What the frame holds stays the same.
+    pub(crate) fn trim_buffers(&mut self, level: TrimLevel) {
+        self.scene.trim_to_high_water(level);
+        let (buffers, marks) = self.buffers();
+        marks.trim(buffers, level);
+    }
+
+    /// The buffers that grow with the number of elements, and how much of each recent frames used.
+    fn buffers(
+        &mut self,
+    ) -> (
+        [&mut dyn TrimBuffer; FRAME_BUFFERS],
+        &mut BufferMarks<FRAME_BUFFERS>,
+    ) {
+        let buffers: [&mut dyn TrimBuffer; FRAME_BUFFERS] = [
+            &mut self.element_states,
+            &mut self.accessed_element_states,
+            &mut self.mouse_listeners,
+            &mut self.dispatch_tree.nodes,
+            &mut self.hitboxes,
+            &mut self.window_control_hitboxes,
+            &mut self.deferred_draws,
+            &mut self.input_handlers,
+            &mut self.tooltip_requests,
+            &mut self.cursor_styles,
+            &mut self.painted_images,
+            &mut self.mirror_units,
+        ];
+        (buffers, &mut self.buffer_marks)
     }
 }
 
@@ -1693,6 +1738,7 @@ pub struct Window {
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
+    memory: memory::WindowMemory,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -3001,6 +3047,7 @@ impl Window {
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
+            memory: memory::WindowMemory::new(cx.background_executor().now()),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -3245,6 +3292,7 @@ impl Window {
         let visibility = self.platform_window.visibility();
         if self.visibility != visibility {
             self.visibility = visibility;
+            self.memory_visibility_changed(visibility, cx);
             #[cfg(feature = "profiler")]
             profiler::journal::record_window_visibility(self.handle.window_id(), visibility);
             self.visibility_observers
@@ -5184,6 +5232,7 @@ impl Window {
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
         );
+        self.stamp_shown_tiles_sometimes();
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         let mut focus_before_listeners = self.focus;
@@ -5240,6 +5289,7 @@ impl Window {
             self.refresh();
         }
         self.needs_present.set(true);
+        self.memory_used(self.frame_time, cx);
 
         #[cfg(feature = "profiler")]
         {
@@ -5278,6 +5328,7 @@ impl Window {
 
     #[profiling::function]
     fn present(&mut self, cx: &mut App) {
+        self.memory_used(cx.background_executor().now(), cx);
         if let Some(event) = self.submit_scene() {
             self.frame_feedback(event, cx);
         }

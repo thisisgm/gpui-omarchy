@@ -1,4 +1,4 @@
-use crate::{Bounds, ScaledPixels, scene::PrimitiveKind};
+use crate::{Bounds, ScaledPixels, rest::TrimBuffer, scene::PrimitiveKind};
 use std::cmp::{self, Ordering};
 
 /// Maximum entries per page. Eight lanes of each coordinate fit in two 16-byte
@@ -735,6 +735,19 @@ impl PageTree {
 }
 
 impl BoundsTree {
+    /// The buffers that grow with the number of stored bounds.
+    pub(crate) fn page_buffers(&mut self) -> [&mut dyn TrimBuffer; 2 * TIER_COUNT] {
+        let [large, medium, small] = &mut self.tiers;
+        [
+            &mut large.leaf_pages,
+            &mut large.internal_pages,
+            &mut medium.leaf_pages,
+            &mut medium.internal_pages,
+            &mut small.leaf_pages,
+            &mut small.internal_pages,
+        ]
+    }
+
     /// Clears all bounds from the tree.
     pub fn clear(&mut self) {
         for tier in &mut self.tiers {

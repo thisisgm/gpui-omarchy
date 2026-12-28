@@ -4,7 +4,7 @@ use crate::{
     NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PresentedFrames, PromptButton,
     RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform, TextInputConfiguration,
-    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    TextInputStateChange, TrimLevel, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
 };
 use gpui_scheduler::Instant;
@@ -915,6 +915,12 @@ impl PlatformWindow for TestWindow {
 
     fn draw(&self, scene: &Scene) {
         let _ = self.draw_with_feedback(scene);
+    }
+
+    fn trim_memory(&self, level: TrimLevel) {
+        if let Some(renderer) = &mut self.0.lock().renderer {
+            renderer.trim_memory(level);
+        }
     }
 
     fn draw_with_feedback(&self, scene: &Scene) -> Option<u64> {

@@ -123,15 +123,15 @@ host.set_inspected(false)?;
 for _ in 0..20 {
     host.record(window, &mut tape, |_, _| {})?;
 }
-tape.assert_steady(5, StepBudget { allocs: 1, alloc_bytes: 24 });
+tape.assert_zero_alloc(5);
 ```
 
-`assert_zero_alloc` allows no allocation at all. Both fail if `CountingAlloc` isn't installed or no
-step is left after the warmup. GPUI itself makes one allocation of 24 bytes for each update of an
-app, when it clears the element arena, so an idle window can't reach zero yet. How long a draw
-takes doesn't change the count, up to 1 hour per draw: `Host::record` first makes room in the frame
-statistics of every window that is open when the step begins, whose tables otherwise grow with the
-slowest frame so far. A window that opens during the step gets that room only before the next one.
+`assert_zero_alloc` allows no allocation at all, which a window that draws nothing reaches.
+`assert_steady` takes a `StepBudget` instead, for steps that draw. Both fail if `CountingAlloc` isn't
+installed or no step is left after the warmup. How long a draw takes doesn't change the count, up to
+1 hour per draw: `Host::record` first makes room in the frame statistics of every window that is open
+when the step begins, whose tables otherwise grow with the slowest frame so far. A window that opens
+during the step gets that room only before the next one.
 
 ## Fractional text
 

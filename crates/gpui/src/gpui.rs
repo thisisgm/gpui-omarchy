@@ -49,6 +49,7 @@ mod path_builder;
 mod path_winding;
 mod platform;
 mod platform_scheduler;
+mod rest;
 mod scene;
 mod shared_uri;
 mod spring;
@@ -141,6 +142,8 @@ pub(crate) use path_winding::*;
 pub use platform::*;
 pub use profiler::*;
 pub use refineable::*;
+#[doc(hidden)]
+pub use rest::{HighWater, TrimBuffer, TrimLevel, trim_buffer};
 pub use scene::*;
 pub use shared_uri::*;
 pub use spring::*;

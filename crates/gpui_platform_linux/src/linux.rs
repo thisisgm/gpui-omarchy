@@ -1,6 +1,8 @@
 mod dispatcher;
 mod display_connection;
 mod keyboard;
+#[cfg(target_os = "linux")]
+mod memory_pressure;
 mod platform;
 #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 mod power;

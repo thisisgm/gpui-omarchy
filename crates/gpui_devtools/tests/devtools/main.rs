@@ -10,6 +10,8 @@ mod contrast;
 #[cfg(target_os = "linux")]
 mod inspect;
 mod lint_rules;
+#[cfg(target_os = "linux")]
+mod memory;
 mod tape;
 mod text_system;
 

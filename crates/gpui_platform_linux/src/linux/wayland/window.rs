@@ -45,8 +45,8 @@ use gpui::{
     FrameRequestSource, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas, Modifiers, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PresentedFrames, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowControls, WindowDecorations, WindowKind, WindowParams,
+    ResizeEdge, Scene, Size, Tiling, TrimLevel, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowControls, WindowDecorations, WindowKind, WindowParams,
     WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
@@ -3858,6 +3858,12 @@ impl PlatformWindow for WaylandWindow {
 
     fn draw(&self, scene: &Scene) {
         let _ = self.draw_with_feedback(scene);
+    }
+
+    fn trim_memory(&self, level: TrimLevel) {
+        if let Some(renderer) = &mut self.borrow_mut().renderer {
+            renderer.trim_memory(level);
+        }
     }
 
     #[cfg(feature = "test-support")]

@@ -6,9 +6,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, FileDropEvent,
     ForegroundExecutor, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
-    popup::PopupNotSupportedError, px,
+    ResizeEdge, ScaledPixels, Scene, Size, Tiling, TrimLevel, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowKind,
+    WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -1843,6 +1843,12 @@ impl PlatformWindow for X11Window {
             .as_mut()
             .context("the window's renderer was dropped")?
             .render_to_image(scene, background)
+    }
+
+    fn trim_memory(&self, level: TrimLevel) {
+        if let Some(renderer) = &mut self.0.state.borrow_mut().renderer {
+            renderer.trim_memory(level);
+        }
     }
 
     fn draw(&self, scene: &Scene) {

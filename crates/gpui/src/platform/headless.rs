@@ -13,7 +13,7 @@ use crate::{
     WindowControlArea, WindowParams, WindowVisibility,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
-use crate::{DevicePixels, HeadlessRendererFactory, PlatformHeadlessRenderer};
+use crate::{DevicePixels, HeadlessRendererFactory, PlatformHeadlessRenderer, TrimLevel};
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle};
@@ -428,6 +428,13 @@ impl PlatformWindow for HeadlessWindow {
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
     fn draw(&self, _scene: &Scene) {}
+
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn trim_memory(&self, level: TrimLevel) {
+        if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
+            renderer.trim_memory(level);
+        }
+    }
 
     #[cfg(any(test, feature = "headless-renderer"))]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {

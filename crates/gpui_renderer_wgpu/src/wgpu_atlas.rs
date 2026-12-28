@@ -233,6 +233,44 @@ impl WgpuAtlas {
         }
     }
 
+    /// The memory of every texture that holds a tile.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn occupied_bytes(&self) -> usize {
+        let state = self.state.lock();
+        let storage = &state.backend.storage;
+        [
+            &storage.monochrome_textures,
+            &storage.subpixel_textures,
+            &storage.polychrome_textures,
+        ]
+        .into_iter()
+        .flat_map(|list| list.textures.iter().flatten())
+        .map(|texture| texture.byte_size)
+        .sum()
+    }
+
+    /// Runs `remove`, and frees the textures it dropped once the GPU is done with them.
+    fn remove_and_reclaim<R>(
+        &self,
+        remove: impl FnOnce(&mut AtlasState<WgpuAtlasTextures>) -> R,
+    ) -> R {
+        let mut state = self.state.lock();
+        #[cfg(not(target_family = "wasm"))]
+        let dropped_before = state.backend.dropped_texture_count;
+        let result = remove(&mut state);
+        #[cfg(not(target_family = "wasm"))]
+        if state.backend.dropped_texture_count != dropped_before {
+            let device = Arc::clone(&state.backend.device);
+            drop(state);
+            match device.poll(wgpu::PollType::Poll) {
+                Ok(wgpu::PollStatus::QueueEmpty) => {}
+                Ok(_) => self.schedule_reclaim_poll(),
+                Err(error) => log::debug!("wgpu atlas reclaim poll skipped: {error}"),
+            }
+        }
+        result
+    }
+
     /// Returns the view backing `id`, or `None` once every tile in it has been
     /// removed. A scene can still reference such a texture when a cached view
     /// replays a paint from before the image was dropped, so callers must skip
@@ -286,55 +324,19 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        #[cfg(not(target_family = "wasm"))]
-        let reclaim_targets = {
-            let mut lock = self.state.lock();
-            let dropped_before = lock.backend.dropped_texture_count;
-            lock.remove(key);
-            (lock.backend.dropped_texture_count != dropped_before).then(|| {
-                (
-                    Arc::clone(&lock.backend.device),
-                    Arc::clone(&lock.backend.queue),
-                    Arc::clone(&lock.backend.reclaim_poll),
-                )
-            })
-        };
-        #[cfg(target_family = "wasm")]
-        self.state.lock().remove(key);
-        #[cfg(not(target_family = "wasm"))]
-        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
-            match device.poll(wgpu::PollType::Poll) {
-                Ok(wgpu::PollStatus::QueueEmpty) => {}
-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
-                Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
-            }
-        }
+        self.remove_and_reclaim(|state| state.remove(key));
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        #[cfg(not(target_family = "wasm"))]
-        let reclaim_targets = {
-            let mut lock = self.state.lock();
-            let dropped_before = lock.backend.dropped_texture_count;
-            lock.remove_where(predicate);
-            (lock.backend.dropped_texture_count != dropped_before).then(|| {
-                (
-                    Arc::clone(&lock.backend.device),
-                    Arc::clone(&lock.backend.queue),
-                    Arc::clone(&lock.backend.reclaim_poll),
-                )
-            })
-        };
-        #[cfg(target_family = "wasm")]
-        self.state.lock().remove_where(predicate);
-        #[cfg(not(target_family = "wasm"))]
-        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
-            match device.poll(wgpu::PollType::Poll) {
-                Ok(wgpu::PollStatus::QueueEmpty) => {}
-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
-                Err(error) => log::debug!("wgpu atlas remove_where poll skipped: {error}"),
-            }
-        }
+        self.remove_and_reclaim(|state| state.remove_where(predicate));
+    }
+
+    fn mark_used(&self, draw_id: u64, tiles: &mut dyn Iterator<Item = AtlasTile>) {
+        self.state.lock().mark_used(draw_id, tiles);
+    }
+
+    fn evict_unused(&self, oldest_kept: u64) -> usize {
+        self.remove_and_reclaim(|state| state.evict_unused(oldest_kept))
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {

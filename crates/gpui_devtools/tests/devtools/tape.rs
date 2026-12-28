@@ -112,13 +112,8 @@ fn a_steady_frame_allocates_nothing_and_an_injected_allocation_is_found() -> Res
     Ok(())
 }
 
-/// GPUI itself allocates once whenever an update ends, so an idle window has a budget, not zero.
 #[test]
-fn an_idle_window_stays_within_its_budget() -> Result<()> {
-    const IDLE: StepBudget = StepBudget {
-        allocs: 1,
-        alloc_bytes: 24,
-    };
+fn an_idle_window_allocates_nothing() -> Result<()> {
     let mut host = host(even_text(), HeadlessBackend::Noop);
     let (window, _list) = open(&mut host)?;
     let mut tape = FrameTape::with_capacity(20);
@@ -126,7 +121,7 @@ fn an_idle_window_stays_within_its_budget() -> Result<()> {
         host.record(window, &mut tape, |_, _| {})?;
     }
     assert!(tape.steps().iter().all(|step| !step.drew));
-    tape.assert_steady(2, IDLE);
+    tape.assert_zero_alloc(2);
 
     tape.rewind();
     while !tape.is_full() {
@@ -137,8 +132,10 @@ fn an_idle_window_stays_within_its_budget() -> Result<()> {
             }
         })?;
     }
-    let message = tape.check_steady(2, IDLE).expect_err("a step allocated");
-    assert!(message.contains("step 7 made 2 allocations of 25 bytes"));
+    let message = tape
+        .check_steady(2, StepBudget::ZERO)
+        .expect_err("a step allocated");
+    assert!(message.contains("step 7 made 1 allocations of 1 bytes"));
     Ok(())
 }
 
@@ -153,21 +150,50 @@ fn an_idle_step_ends_as_many_updates_with_many_windows_as_with_one() -> Result<(
         for _ in 1..windows {
             open(&mut host)?;
         }
-        // The end of an update allocates once, which makes it countable from here.
-        let update = host.update(|cx| count_allocs(|| window.update(cx, |_, _, _| ())).1)?;
-        assert_eq!((update.allocs, update.bytes), (1, 24));
-
         let mut tape = FrameTape::with_capacity(2);
         // The first step makes room in the statistics of each window.
         host.record(window, &mut tape, |_, _| {})?;
+        // Reading the count is an update of its own, which ends after it was read.
+        let before = host.update(|cx| cx.effect_flushes())?;
+        let settled = host.update(|cx| cx.effect_flushes())?;
         let (recorded, all) = count_allocs(|| host.record(window, &mut tape, |_, _| {}));
         recorded?;
+        let after = host.update(|cx| cx.effect_flushes())?;
         assert!(!tape.steps()[1].drew);
-        counts.push((windows, all.allocs, all.bytes));
+        counts.push((windows, after - settled - (settled - before), all.allocs));
     }
-    println!("updates of an idle step as (windows, allocations, bytes): {counts:?}");
+    println!("updates of an idle step as (windows, updates, allocations): {counts:?}");
     // One reads the frame before the step, one is the step, and one reads the frame after it.
-    assert_eq!(counts, [(1, 3, 72), (8, 3, 72), (32, 3, 72)]);
+    assert_eq!(counts, [(1, 3, 0), (8, 3, 0), (32, 3, 0)]);
+    Ok(())
+}
+
+/// Watching for a chance to give memory back costs a window that keeps drawing no allocation.
+#[test]
+fn a_window_that_draws_for_minutes_allocates_the_same_in_each_frame() -> Result<()> {
+    let mut host = host(even_text(), HeadlessBackend::Noop);
+    let (window, list) = open(&mut host)?;
+    let mut tape = FrameTape::with_capacity(400);
+    while !tape.is_full() {
+        host.record(window, &mut tape, |_, cx| {
+            list.update(cx, |_, cx| cx.notify())
+        })?;
+        // Minutes pass in total, but never the 10 seconds after which a window counts as idle.
+        host.update(|cx| {
+            cx.background_executor()
+                .advance_clock(Duration::from_millis(500));
+        })?;
+    }
+    let last = tape.steps()[399];
+    println!("each frame: {last:?}");
+    tape.assert_steady(
+        // The profiler keeps draw times in a list that grows until its 256th draw.
+        300,
+        StepBudget {
+            allocs: last.allocs,
+            alloc_bytes: last.alloc_bytes,
+        },
+    );
     Ok(())
 }
 
@@ -223,7 +249,7 @@ fn redrawing_cached_views_stays_within_its_budget() -> Result<()> {
     }
     let steps = tape.steps();
     assert!(steps.iter().all(|step| step.drew && step.cached_hits == 3));
-    // Mostly 13 allocations of 968 bytes, and more when a table grows.
+    // Mostly 11 allocations of 920 bytes, and more when a table grows.
     tape.assert_steady(
         5,
         StepBudget {
