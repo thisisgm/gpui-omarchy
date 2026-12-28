@@ -880,13 +880,17 @@ fn replace_item_range(
 }
 
 impl StateInner {
-    fn max_scroll_offset(&self) -> Pixels {
+    fn max_scroll_offset_precise(&self) -> PrecisePixels {
         let bounds = self.last_layout_bounds.unwrap_or_default();
         let padding = self.last_padding.unwrap_or_default();
         let height = self
             .scrollbar_drag_start_height
             .unwrap_or_else(|| self.items.summary().height);
-        Pixels::from(padded_height(height, &padding) - bounds.size.height.into()).max(px(0.))
+        (padded_height(height, &padding) - bounds.size.height.into()).max(PrecisePixels::ZERO)
+    }
+
+    fn max_scroll_offset(&self) -> Pixels {
+        Pixels::from(self.max_scroll_offset_precise())
     }
 
     fn visible_range(
@@ -1456,8 +1460,10 @@ impl StateInner {
             return;
         }
 
-        let scroll_max = self.max_scroll_offset();
-        let new_scroll_top = (-point.y).max(px(0.)).min(scroll_max);
+        let precise_max = self.max_scroll_offset_precise();
+        let scroll_max = Pixels::from(precise_max);
+        let offset = (-point.y).max(px(0.));
+        let new_scroll_top = offset.min(scroll_max);
 
         // If content grew during the drag, the frozen bottom is below the
         // live bottom. Treat dragging to the frozen end as resuming tail follow.
@@ -1478,7 +1484,12 @@ impl StateInner {
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
         } else {
-            self.set_scroll_anchor(Some(self.list_offset_at_y(new_scroll_top.into())));
+            let position = if offset >= scroll_max {
+                precise_max
+            } else {
+                new_scroll_top.into()
+            };
+            self.set_scroll_anchor(Some(self.list_offset_at_y(position)));
         }
     }
 }
@@ -2074,6 +2085,39 @@ mod test {
                     }
                 }
             }
+        }
+    }
+
+    #[gpui::test]
+    fn test_scrollbar_drag_keeps_ragged_far_tail_unclipped(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for dragged in [false, true] {
+            let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
+            draw_painted_list(&state, [0.; 2], ragged_far_height, cx);
+            state.reset_with_uniform_height(1_048_580, px(64.));
+            state.scroll_to(list_offset(1_048_577, 0.));
+            draw_painted_list(&state, [0.; 2], ragged_far_height, cx);
+            move_scrollbar_to_end(&state, dragged);
+            let painted = draw_painted_list(&state, [0.; 2], ragged_far_height, cx);
+            assert_eq!(
+                painted_rows(&painted),
+                [1_048_576, 1_048_577, 1_048_578, 1_048_579],
+                "dragged {dragged}"
+            );
+            assert_eq!(painted.last().unwrap().2, px(100.), "dragged {dragged}");
+            assert_eq!(state.is_scrolled_to_end(), Some(true), "dragged {dragged}");
+        }
+    }
+
+    #[gpui::test]
+    fn test_scrollbar_drag_keeps_padded_far_list_unclipped(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for dragged in [false, true] {
+            let state = far_uniform_list(crate::ListAlignment::Top, [31., 0.], |_| 64., cx);
+            move_scrollbar_to_end(&state, dragged);
+            let painted = draw_painted_list(&state, [31., 0.], |_| 64., cx);
+            assert_eq!(painted.last().unwrap().2, px(100.), "dragged {dragged}");
+            assert_eq!(state.is_scrolled_to_end(), Some(true), "dragged {dragged}");
         }
     }
 
@@ -4308,6 +4352,25 @@ mod test {
             state.scroll_to(list_offset(0, FAR_DOWN - 64.));
             let height = |ix| if ix == 0 { FAR_DOWN } else { 64. };
             assert_next_row_range(&state, padding, height, expected.clone(), cx);
+        }
+    }
+
+    fn ragged_far_height(ix: usize) -> f32 {
+        match ix {
+            1_048_578 => 12.,
+            1_048_579 => 3.,
+            _ => 64.,
+        }
+    }
+
+    fn move_scrollbar_to_end(state: &ListState, dragged: bool) {
+        if dragged {
+            state.scrollbar_drag_started();
+        }
+        let max = state.max_offset_for_scrollbar().y;
+        state.set_offset_from_scrollbar(point(px(0.), -max));
+        if dragged {
+            state.scrollbar_drag_ended();
         }
     }
 
