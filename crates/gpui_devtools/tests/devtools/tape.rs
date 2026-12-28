@@ -1,0 +1,255 @@
+//! A steady frame allocates nothing, and one that allocates is found.
+
+use std::{hint::black_box, thread};
+
+use crate::common::{Fixture, even_text, host};
+use anyhow::Result;
+use gpui::{
+    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Scene,
+    StyleRefinement, Styled as _, Window, div, px, rgb, size,
+};
+use gpui_devtools::{
+    AllocScope, FrameStep, FrameTape, HeadlessBackend, Host, StepBudget, TapeFull, count_allocs,
+};
+
+struct Row(usize);
+
+impl Render for Row {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(rgb(0x3355aa))
+            .child(format!("Row {}", self.0))
+    }
+}
+
+struct List {
+    rows: [Entity<Row>; 3],
+}
+
+impl Render for List {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let style = StyleRefinement::default().w(px(90.)).h(px(20.));
+        div()
+            .size_full()
+            .children(self.rows.clone().map(|row| row.cached(style.clone())))
+    }
+}
+
+fn open(host: &mut Host) -> Result<(gpui::AnyWindowHandle, Entity<List>)> {
+    let mut list = None;
+    let window = host.open(size(px(100.), px(100.)), |_, cx| {
+        let rows = [0, 1, 2].map(|index| cx.new(|_| Row(index)));
+        let entity = cx.new(|_| List { rows });
+        list = Some(entity.clone());
+        entity
+    })?;
+    // Accessibility trees turn off the caching of views.
+    host.set_inspected(false)?;
+    Ok((window, list.expect("the window was built")))
+}
+
+/// Encodes the scene of a window again, as GPUI does for a cached view, with `extra` work.
+fn replay(scene: &mut Scene, drawn: &Scene, tape: &mut FrameTape, extra: impl FnOnce()) {
+    let ((), allocated) = count_allocs(|| {
+        scene.clear();
+        scene.replay(0..drawn.len(), drawn);
+        scene.finish();
+        extra();
+    });
+    tape.record(FrameStep {
+        drew: true,
+        allocs: allocated.allocs,
+        alloc_bytes: allocated.bytes,
+        quads: scene.quads.len(),
+        sprites: scene.monochrome_sprites.len(),
+        ..FrameStep::default()
+    })
+    .expect("the tape has room");
+}
+
+#[test]
+fn a_steady_frame_allocates_nothing_and_an_injected_allocation_is_found() -> Result<()> {
+    let mut host = host(even_text(), HeadlessBackend::Noop);
+    let label = Fixture::new(|| div().size_full().bg(rgb(0x3355aa)).child("Steady"));
+    let window = crate::common::open(&mut host, label, 1.)?;
+    let (steady, faulty) = host.update_window(window, |window, _| {
+        let drawn = window.rendered_scene();
+        let mut scene = Scene::default();
+        let mut steady = FrameTape::with_capacity(20);
+        while !steady.is_full() {
+            replay(&mut scene, drawn, &mut steady, || ());
+        }
+        let mut faulty = FrameTape::with_capacity(20);
+        while !faulty.is_full() {
+            let is_faulty = faulty.steps().len() == 12;
+            replay(&mut scene, drawn, &mut faulty, || {
+                if is_faulty {
+                    drop(black_box(Box::new([0_u8; 48])));
+                }
+            });
+        }
+        (steady, faulty)
+    })?;
+
+    let last = steady.steps()[19];
+    assert_eq!((last.quads, last.sprites), (1, 6));
+    assert!(steady.steps()[0].allocs > 0, "the first frame has to grow");
+    steady.assert_zero_alloc(2);
+    println!("GREEN {last:?}");
+
+    let message = faulty
+        .check_steady(2, StepBudget::ZERO)
+        .expect_err("a step allocated");
+    assert!(
+        message.contains("1 of 18") && message.contains("step 12 made 1 allocations of 48 bytes"),
+        "{message}"
+    );
+    println!("RED   {message}");
+    Ok(())
+}
+
+/// GPUI itself allocates once whenever an update ends, so an idle window has a budget, not zero.
+#[test]
+fn an_idle_window_stays_within_its_budget() -> Result<()> {
+    const IDLE: StepBudget = StepBudget {
+        allocs: 1,
+        alloc_bytes: 24,
+    };
+    let mut host = host(even_text(), HeadlessBackend::Noop);
+    let (window, _list) = open(&mut host)?;
+    let mut tape = FrameTape::with_capacity(20);
+    while !tape.is_full() {
+        host.record(window, &mut tape, |_, _| {})?;
+    }
+    assert!(tape.steps().iter().all(|step| !step.drew));
+    tape.assert_steady(2, IDLE);
+
+    tape.rewind();
+    while !tape.is_full() {
+        let is_faulty = tape.steps().len() == 7;
+        host.record(window, &mut tape, |_, _| {
+            if is_faulty {
+                drop(black_box(Box::new(0_u8)));
+            }
+        })?;
+    }
+    let message = tape.check_steady(2, IDLE).expect_err("a step allocated");
+    assert!(message.contains("step 7 made 2 allocations of 25 bytes"));
+    Ok(())
+}
+
+#[test]
+fn a_tape_tells_what_each_frame_drew() -> Result<()> {
+    let mut host = host(even_text(), HeadlessBackend::Noop);
+    let (window, list) = open(&mut host)?;
+    let mut tape = FrameTape::with_capacity(4);
+    let row = host.update(|cx| list.read(cx).rows[1].clone())?;
+
+    host.record(window, &mut tape, |window, _| window.refresh())?;
+    host.record(window, &mut tape, |_, cx| {
+        list.update(cx, |_, cx| cx.notify())
+    })?;
+    host.record(window, &mut tape, |_, cx| {
+        row.update(cx, |row, cx| {
+            row.0 = 10;
+            cx.notify();
+        });
+    })?;
+    host.record(window, &mut tape, |_, _| {})?;
+
+    let [all, reused, one, idle] = tape.steps() else {
+        panic!("the tape has {} steps", tape.steps().len());
+    };
+    assert_eq!((all.cached_hits, all.cached_misses), (0, 3));
+    assert_eq!((reused.cached_hits, reused.cached_misses), (3, 0));
+    assert_eq!((one.cached_hits, one.cached_misses), (2, 1));
+    assert!(all.drew && reused.drew && one.drew && !idle.drew);
+    assert_eq!(all.quads, 3);
+    // "Row 0" has four characters that show, and "Row 10" five.
+    assert_eq!((all.sprites, one.sprites), (12, 13));
+    assert_eq!(all.a11y_nodes, 0);
+    assert!(all.allocs > reused.allocs, "{all:?} {reused:?}");
+    println!("{}", serde_json::to_string(&tape)?);
+
+    host.set_inspected(true)?;
+    tape.rewind();
+    host.record(window, &mut tape, |window, _| window.refresh())?;
+    assert!(tape.steps()[0].a11y_nodes > 0);
+    Ok(())
+}
+
+#[test]
+fn redrawing_cached_views_stays_within_its_budget() -> Result<()> {
+    let mut host = host(even_text(), HeadlessBackend::Noop);
+    let (window, list) = open(&mut host)?;
+    let mut tape = FrameTape::with_capacity(40);
+    while !tape.is_full() {
+        host.record(window, &mut tape, |_, cx| {
+            list.update(cx, |_, cx| cx.notify())
+        })?;
+    }
+    let steps = tape.steps();
+    assert!(steps.iter().all(|step| step.drew && step.cached_hits == 3));
+    // Mostly 13 allocations of 968 bytes, and more when a table grows.
+    tape.assert_steady(
+        5,
+        StepBudget {
+            allocs: 20,
+            alloc_bytes: 4096,
+        },
+    );
+    Ok(())
+}
+
+#[test]
+fn recording_allocates_nothing_until_the_tape_is_full() {
+    let mut tape = FrameTape::with_capacity(3);
+    let capacity = {
+        let (count, allocated) = count_allocs(|| {
+            let mut count = 0;
+            while tape.record(FrameStep::default()).is_ok() {
+                count += 1;
+            }
+            count
+        });
+        assert_eq!(allocated.allocs, 0);
+        count
+    };
+    assert!(capacity >= 3);
+    assert_eq!(tape.record(FrameStep::default()), Err(TapeFull));
+    tape.rewind();
+    assert!(tape.steps().is_empty() && !tape.is_full());
+}
+
+#[test]
+fn a_tape_without_steady_steps_proves_nothing() {
+    let mut tape = FrameTape::with_capacity(2);
+    assert!(tape.check_steady(0, StepBudget::ZERO).is_err());
+    assert_eq!(tape.record(FrameStep::default()), Ok(()));
+    assert!(tape.check_steady(1, StepBudget::ZERO).is_err());
+    tape.assert_zero_alloc(0);
+}
+
+#[test]
+fn scopes_nest_and_count_only_their_thread() {
+    let outer = AllocScope::start();
+    let (_, inner) = count_allocs(|| black_box(Vec::<u8>::with_capacity(100)));
+    assert_eq!((inner.allocs, inner.bytes), (1, 100));
+    let total = outer.finish();
+    assert_eq!((total.allocs, total.bytes), (1, 100));
+
+    let (allocs_of_thread, _) = count_allocs(|| {
+        thread::spawn(|| count_allocs(|| black_box(vec![0_u8; 10])).1.allocs)
+            .join()
+            .ok()
+    });
+    assert_eq!(allocs_of_thread, Some(1));
+
+    let (_, grown) = count_allocs(|| {
+        let mut bytes = Vec::<u8>::with_capacity(8);
+        bytes.reserve_exact(16);
+        black_box(bytes);
+    });
+    assert_eq!((grown.allocs, grown.bytes), (2, 24));
+}

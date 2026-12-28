@@ -1,0 +1,60 @@
+[package]
+name = "gpui_devtools"
+version = "0.3.0"
+edition.workspace = true
+publish = false
+license = "Apache-2.0"
+description = "Lints, records, and drives GPUI windows without a display"
+repository.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/gpui_devtools.rs"
+doctest = false
+
+[features]
+# Everything that opens windows needs `gpui/test-support`. Without this feature the crate only
+# counts allocations and records tapes, so that `cargo check --workspace` checks the other crates
+# without `test-support`. Tests turn it on through the dev-dependency below.
+test-support = [
+    "dep:accesskit",
+    "dep:anyhow",
+    "dep:base64",
+    "dep:gpui",
+    "dep:gpui_platform",
+    "dep:gpui_renderer_wgpu",
+    "dep:image",
+    "dep:rustix",
+    "gpui/devtools",
+    "gpui/test-support",
+]
+
+[[bin]]
+name = "devtools_gallery"
+path = "src/bin/devtools_gallery.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "devtools"
+required-features = ["test-support"]
+
+[dependencies]
+accesskit = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+base64 = { version = "0.23", optional = true }
+gpui = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true, features = ["headless-renderer", "text-system"] }
+gpui_renderer_wgpu = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", optional = true, features = ["event", "fs", "net", "process"] }
+
+[dev-dependencies]
+gpui_devtools = { path = ".", features = ["test-support"] }
+tempfile = "3"

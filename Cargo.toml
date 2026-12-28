@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/bench_metrics",
     "crates/gpui",
+    "crates/gpui_devtools",
     "crates/gpui_macros",
     "crates/gpui_platform",
     "crates/gpui_platform_linux",

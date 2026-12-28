@@ -2168,6 +2168,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_devtools"
+version = "0.3.0"
+dependencies = [
+ "accesskit",
+ "anyhow",
+ "base64",
+ "gpui",
+ "gpui_devtools",
+ "gpui_platform",
+ "gpui_renderer_wgpu",
+ "image",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "gpui_http_client"
 version = "0.3.0"
 dependencies = [
