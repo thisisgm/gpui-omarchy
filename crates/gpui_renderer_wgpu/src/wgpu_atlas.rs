@@ -262,6 +262,7 @@ impl WgpuAtlas {
         self.state.lock().clear(|textures| {
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
+            textures.max_texture_size = textures.device.limits().max_texture_dimension_2d;
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
@@ -794,6 +795,47 @@ mod tests {
             usage: wgpu::BufferUsages::empty(),
             mapped_at_creation: false,
         });
+    }
+
+    #[test]
+    fn device_replacement_updates_texture_limit() -> anyhow::Result<()> {
+        let context = |max_texture_dimension_2d| -> anyhow::Result<_> {
+            let mut context = WgpuContext::new_noop()?;
+            let (device, queue) =
+                gpui::block_on(context.adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_limits: wgpu::Limits {
+                        max_texture_dimension_2d,
+                        ..wgpu::Limits::downlevel_defaults()
+                    },
+                    ..Default::default()
+                }))?;
+            context.device = Arc::new(device);
+            context.queue = Arc::new(queue);
+            Ok(context)
+        };
+        let small = context(1024)?;
+        let large = context(2048)?;
+        let atlas = WgpuAtlas::from_context(&small);
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let size = Size {
+            width: DevicePixels(1025),
+            height: DevicePixels(1),
+        };
+        let insert = || {
+            atlas.get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((size, Cow::Owned(vec![0; 1025 * 4]))))
+            })
+        };
+
+        assert!(insert().is_err());
+        atlas.handle_device_lost(&large);
+        assert!(insert()?.is_some());
+        atlas.handle_device_lost(&small);
+        assert!(insert().is_err());
+        Ok(())
     }
 
     #[test]
