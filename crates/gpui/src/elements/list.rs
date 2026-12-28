@@ -15,7 +15,7 @@ use crate::{
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
-use sum_tree::{Bias, SumTree};
+use sum_tree::{Bias, Dimensions, SumTree};
 
 type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
 
@@ -300,6 +300,10 @@ struct Count(usize);
 
 #[derive(Clone, Debug, Default)]
 struct Height(Pixels);
+
+/// A height summed in `f64`, so nearby rows stay distinct far down a long list.
+#[derive(Clone, Debug, Default)]
+struct PreciseHeight(f64);
 
 impl ListState {
     /// Construct a new list state, for storage on a view.
@@ -891,18 +895,21 @@ impl StateInner {
         padding: &Edges<Pixels>,
         scroll_top: &ListOffset,
     ) -> Range<usize> {
+        // Rows start below the top padding. Measure from the top of the first row.
+        let visible_span =
+            f64::from(height) - f64::from(padding.top) + f64::from(scroll_top.offset_in_item);
         // Like `prepaint_items`, which paints no rows when the padding fills the list.
-        if height <= padding.top + padding.bottom {
+        if height <= padding.top + padding.bottom || visible_span <= 0. {
             return scroll_top.item_ix..scroll_top.item_ix;
         }
-        let mut cursor = items.cursor::<ListItemSummary>(());
+        let mut cursor = items.cursor::<Dimensions<Count, PreciseHeight>>(());
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
-        // Rows start below the top padding.
-        let end_y = cursor.start().height + scroll_top.offset_in_item + height - padding.top;
-        cursor.seek_forward(&Height(end_y), Bias::Left);
+        // The span is positive, so this never seeks backward.
+        let end_y = PreciseHeight(cursor.start().1.0 + visible_span);
+        cursor.seek_forward(&end_y, Bias::Left);
         // Past the last row there is no item, and the start already counts them all.
         let last_row = usize::from(cursor.item().is_some());
-        scroll_top.item_ix..cursor.start().count + last_row
+        scroll_top.item_ix..cursor.start().0.0 + last_row
     }
 
     fn scroll(
@@ -1741,6 +1748,22 @@ impl<'a> sum_tree::Dimension<'a, ListItemSummary> for Count {
     }
 }
 
+impl<'a> sum_tree::Dimension<'a, ListItemSummary> for PreciseHeight {
+    fn zero(_cx: ()) -> Self {
+        Default::default()
+    }
+
+    fn add_summary(&mut self, summary: &'a ListItemSummary, _: ()) {
+        self.0 += f64::from(summary.height);
+    }
+}
+
+impl sum_tree::SeekTarget<'_, ListItemSummary, Dimensions<Count, PreciseHeight>> for PreciseHeight {
+    fn cmp(&self, other: &Dimensions<Count, PreciseHeight>, _: ()) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.1.0)
+    }
+}
+
 impl sum_tree::SeekTarget<'_, ListItemSummary, ListItemSummary> for Count {
     fn cmp(&self, other: &ListItemSummary, _: ()) -> std::cmp::Ordering {
         Ord::cmp(&self.0, &other.count)
@@ -1975,6 +1998,59 @@ mod test {
     #[gpui::test]
     fn test_scroll_handler_range_is_empty_when_padding_fills_list(cx: &mut TestAppContext) {
         assert_scroll_ranges_match_paint(10, &[[120., 0.], [50., 50.]], cx);
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_range_far_down_with_one_visible_pixel(cx: &mut TestAppContext) {
+        assert_far_scroll_range([99., 0.], 1..2, cx);
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_range_far_down_includes_second_row(cx: &mut TestAppContext) {
+        assert_far_scroll_range([32., 0.], 1..3, cx);
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_range_far_down_uniform_list(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (padding, end) in [([32., 0.], 1_048_578), ([99., 0.], 1_048_577)] {
+            // The first layout drops height hints, so add them after it.
+            let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
+            draw_painted_list(&state, padding, |_| 64., cx);
+            state.reset_with_uniform_height(1_048_578, px(64.));
+            state.scroll_to(list_offset(1_048_575, 0.));
+            assert_next_row_range(&state, padding, |_| 64., 1_048_576..end, cx);
+        }
+    }
+
+    /// `f32` rounds the position of every 20 px row at this depth.
+    #[gpui::test]
+    fn test_scroll_handler_range_far_down_with_rounded_positions(cx: &mut TestAppContext) {
+        let height = |ix| match ix {
+            0 => FAR_DOWN,
+            // Rows without a height still paint.
+            4 | 9 => 0.,
+            _ => 20.,
+        };
+        let cx = cx.add_empty_window();
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            for padding in [[0., 0.], [32., 0.], [0., 32.], [32., 32.], [99., 0.]] {
+                let state = ListState::new(40, alignment, px(400.));
+                let events = record_scroll_ranges(&state);
+                state.scroll_to(list_offset(1, 0.));
+                draw_painted_list(&state, padding, height, cx);
+                for dy in [-20., -30., -90., 50.] {
+                    simulate_scroll(dy, cx);
+                    let (range, _) = events.take().unwrap();
+                    let painted = draw_painted_list(&state, padding, height, cx);
+                    assert_eq!(
+                        range.collect::<Vec<_>>(),
+                        painted_rows(&painted),
+                        "{alignment:?}, padding {padding:?}, delta {dy}"
+                    );
+                }
+            }
+        }
     }
 
     #[gpui::test]
@@ -4121,6 +4197,37 @@ mod test {
                 }
             }
         }
+    }
+
+    /// `f32` steps by 8 px from this position on.
+    const FAR_DOWN: f32 = 67_108_864.;
+
+    /// Scrolls past a row that ends at `FAR_DOWN`, to 64 px rows that start there.
+    fn assert_far_scroll_range(padding: [f32; 2], expected: Range<usize>, cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            let state = ListState::new(3, alignment, px(200.));
+            state.scroll_to(list_offset(0, FAR_DOWN - 64.));
+            let height = |ix| if ix == 0 { FAR_DOWN } else { 64. };
+            assert_next_row_range(&state, padding, height, expected.clone(), cx);
+        }
+    }
+
+    /// Scrolls down by one 64 px row, and compares the reported range with the next paint.
+    fn assert_next_row_range(
+        state: &ListState,
+        padding: [f32; 2],
+        height: fn(usize) -> f32,
+        expected: Range<usize>,
+        cx: &mut VisualTestContext,
+    ) {
+        let events = record_scroll_ranges(state);
+        draw_painted_list(state, padding, height, cx);
+        simulate_scroll(-64., cx);
+        let (range, _) = events.take().unwrap();
+        assert_eq!(range, expected);
+        let painted = draw_painted_list(state, padding, height, cx);
+        assert_eq!(range.collect::<Vec<_>>(), painted_rows(&painted));
     }
 
     fn record_scroll_ranges(state: &ListState) -> Rc<Cell<Option<(Range<usize>, usize)>>> {
