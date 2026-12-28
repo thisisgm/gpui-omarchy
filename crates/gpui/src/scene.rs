@@ -475,6 +475,11 @@ impl Scene {
         marks.record(buffers);
     }
 
+    /// Makes a full trim keep what `latest` needed, instead of what this scene last did.
+    pub(crate) fn expect_same_use(&mut self, latest: &Self) {
+        self.buffer_marks.expect_same_use(&latest.buffer_marks);
+    }
+
     /// Gives back capacity that recent scenes didn't need. What the scene holds stays the same.
     pub(crate) fn trim_to_high_water(&mut self, level: TrimLevel) {
         let (buffers, marks) = self.buffers();

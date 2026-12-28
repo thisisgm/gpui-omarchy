@@ -60,6 +60,9 @@ pub(crate) struct TestPlatform {
     menus: RefCell<Vec<OwnedMenu>>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
+    /// Opens windows in place of test windows, as platforms do without a display server.
+    #[cfg(test)]
+    pub(crate) headless_windows: RefCell<Option<crate::HeadlessWindows>>,
 }
 
 #[derive(Clone)]
@@ -309,6 +312,8 @@ impl TestPlatform {
             menus: Default::default(),
             app_lifecycle_callback: Default::default(),
             memory_warning_callback: Default::default(),
+            #[cfg(test)]
+            headless_windows: Default::default(),
         })
     }
 
@@ -647,6 +652,10 @@ impl Platform for TestPlatform {
         handle: AnyWindowHandle,
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn crate::PlatformWindow>> {
+        #[cfg(test)]
+        if let Some(windows) = self.headless_windows.borrow().as_ref() {
+            return windows.open(params, WindowAppearance::Light);
+        }
         let renderer = match self.headless_renderer_factory.as_ref() {
             Some(factory) => factory()?,
             None => None,

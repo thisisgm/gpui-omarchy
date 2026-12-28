@@ -4,12 +4,13 @@
 //! registers a trigger on it and sleeps until the kernel wakes it, so an idle system costs nothing.
 //! It falls back to a look every 10 seconds where the kernel doesn't offer that:
 //!
-//! 1. A trigger on `/proc/pressure/memory`. Linux 6.5 and later allow one without privileges.
+//! 1. A trigger on `/proc/pressure/memory`. Linux 6.4 and later allow one without privileges.
 //! 2. The averages in the same file.
 //! 3. `MemAvailable` in `/proc/meminfo`, for a kernel without PSI.
 //!
 //! A cgroup v2 with a memory limit can run low while the system doesn't, so its own files are
-//! watched the same way. Files that are missing, unreadable or malformed count as no pressure.
+//! watched the same way. Files that are missing, unreadable or malformed count as no pressure, except
+//! that a cgroup near its limit counts as low if nothing tells whether it stalls.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -67,11 +68,15 @@ impl MemoryPressureMonitor {
         intervals: Intervals,
         warn: impl FnMut() -> bool + Send + 'static,
     ) -> io::Result<Self> {
-        let sources = Sources::find(root);
+        let root = root.to_owned();
         let (stop, stopped) = UnixStream::pair()?;
         std::thread::Builder::new()
             .name("memory-pressure".into())
-            .spawn(move || watch(&sources, intervals, &stopped, warn))?;
+            .spawn(move || {
+                let sources = Sources::find(&root);
+                let triggers = sources.arm_triggers();
+                watch(sources, triggers, intervals, &stopped, warn);
+            })?;
         Ok(Self { _stop: stop })
     }
 }
@@ -83,28 +88,45 @@ enum Wake {
     TimedOut,
 }
 
+/// What `poll` reports about a trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TriggerEvent {
+    Quiet,
+    Stalled,
+    Gone,
+}
+
+impl TriggerEvent {
+    fn from_revents(revents: libc::c_short) -> Self {
+        // Once its cgroup is removed, a trigger reports an event and an error at the same time, and
+        // never stops. So errors go first.
+        if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            Self::Gone
+        } else if revents & libc::POLLPRI != 0 {
+            Self::Stalled
+        } else {
+            Self::Quiet
+        }
+    }
+}
+
 fn watch(
-    sources: &Sources,
+    mut sources: Sources,
+    mut triggers: Vec<File>,
     intervals: Intervals,
     stopped: &UnixStream,
     mut warn: impl FnMut() -> bool,
 ) {
-    let mut triggers = sources.arm_triggers();
     loop {
+        sources.forget_removed_cgroup();
         let timeout = (triggers.len() < sources.wanted_triggers()).then_some(intervals.sample);
-        let low = match wait(stopped, &triggers, timeout) {
+        let low = match wait(stopped, &mut triggers, timeout) {
             Ok(Wake::Stopped) => return,
             Ok(Wake::Stalled) => true,
             Ok(Wake::TimedOut) => sources.are_low(),
-            Err(error) if triggers.is_empty() => {
+            Err(error) => {
                 log::debug!("memory pressure is no longer watched: {error}");
                 return;
-            }
-            Err(error) => {
-                // A trigger fails when its cgroup is removed.
-                log::debug!("memory pressure is sampled from now on: {error}");
-                triggers.clear();
-                continue;
             }
         };
         if !low {
@@ -114,14 +136,14 @@ fn watch(
             return;
         }
         if !matches!(
-            wait(stopped, &[], Some(intervals.repeat)),
+            wait(stopped, &mut Vec::new(), Some(intervals.repeat)),
             Ok(Wake::TimedOut)
         ) {
             return;
         }
         // Forgets stalls from before the pause, which that warning already covered.
         if matches!(
-            wait(stopped, &triggers, Some(Duration::ZERO)),
+            wait(stopped, &mut triggers, Some(Duration::ZERO)),
             Ok(Wake::Stopped)
         ) {
             return;
@@ -130,8 +152,13 @@ fn watch(
 }
 
 /// Sleeps until the monitor is dropped, a trigger fires or `timeout` passes. Reading a trigger's
-/// event resets it.
-fn wait(stopped: &UnixStream, triggers: &[File], timeout: Option<Duration>) -> io::Result<Wake> {
+/// event resets it. A trigger that is gone is removed from `triggers`, and ends the wait as if it
+/// had timed out, so that what it watched is sampled instead.
+fn wait(
+    stopped: &UnixStream,
+    triggers: &mut Vec<File>,
+    timeout: Option<Duration>,
+) -> io::Result<Wake> {
     let poll_fd = |fd: BorrowedFd, events| libc::pollfd {
         fd: fd.as_raw_fd(),
         events,
@@ -159,13 +186,17 @@ fn wait(stopped: &UnixStream, triggers: &[File], timeout: Option<Duration>) -> i
         if fds[0].revents != 0 {
             return Ok(Wake::Stopped);
         }
-        if fds.iter().any(|fd| fd.revents & libc::POLLPRI != 0) {
-            return Ok(Wake::Stalled);
-        }
-        if ready > 0 {
-            return Err(io::Error::other("a pressure trigger is gone"));
-        }
-        return Ok(Wake::TimedOut);
+        let events = fds[1..]
+            .iter()
+            .map(|fd| TriggerEvent::from_revents(fd.revents));
+        let is_stalled = events.clone().any(|event| event == TriggerEvent::Stalled);
+        let mut is_gone = events.map(|event| event == TriggerEvent::Gone);
+        triggers.retain(|_| !is_gone.next().unwrap_or_default());
+        return Ok(if is_stalled {
+            Wake::Stalled
+        } else {
+            Wake::TimedOut
+        });
     }
 }
 
@@ -189,6 +220,12 @@ impl Sources {
             meminfo: root.join("proc/meminfo"),
             limited_cgroup,
         }
+    }
+
+    /// Once the app has moved to another cgroup, its first one may be removed. Then there is nothing
+    /// left to sample.
+    fn forget_removed_cgroup(&mut self) {
+        self.limited_cgroup.take_if(|cgroup| !cgroup.exists());
     }
 
     fn pressure_files(&self) -> impl Iterator<Item = PathBuf> {
@@ -553,6 +590,79 @@ mod tests {
         );
     }
 
+    /// A file that `poll` reports as the kernel reports a trigger whose cgroup is gone: one of sysfs
+    /// that was never read has an event and an error, over and over.
+    fn gone_trigger() -> File {
+        let file = File::open("/sys/devices/system/cpu/online").expect("sysfs is mounted");
+        let mut fd = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        // SAFETY: `fd` is one entry, and its file outlives the call.
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 1);
+        assert_eq!(fd.revents, libc::POLLPRI | libc::POLLERR);
+        file
+    }
+
+    #[test]
+    fn a_trigger_that_is_gone_is_no_stall() {
+        assert_eq!(libc::POLLPRI | libc::POLLERR, 0xa);
+        for gone in [0xa, libc::POLLERR, libc::POLLHUP, libc::POLLNVAL] {
+            assert_eq!(TriggerEvent::from_revents(gone), TriggerEvent::Gone);
+        }
+        assert_eq!(
+            TriggerEvent::from_revents(libc::POLLPRI),
+            TriggerEvent::Stalled
+        );
+        assert_eq!(TriggerEvent::from_revents(0), TriggerEvent::Quiet);
+    }
+
+    #[test]
+    fn only_the_trigger_that_is_gone_is_dropped() {
+        let (_stop, stopped) = UnixStream::pair().expect("a socket pair");
+        let (_peer, quiet) = UnixStream::pair().expect("a socket pair");
+        let quiet = File::from(std::os::fd::OwnedFd::from(quiet));
+        let quiet_fd = quiet.as_raw_fd();
+        let mut triggers = vec![gone_trigger(), quiet, gone_trigger()];
+        for _ in 0..2 {
+            let wake = wait(&stopped, &mut triggers, Some(Duration::ZERO)).ok();
+            assert_eq!(wake, Some(Wake::TimedOut));
+            let left: Vec<_> = triggers.iter().map(|trigger| trigger.as_raw_fd()).collect();
+            assert_eq!(left, [quiet_fd]);
+        }
+    }
+
+    #[test]
+    fn a_monitor_whose_cgroup_is_removed_warns_only_when_memory_is_low() {
+        let root = Root::new(&[
+            ("proc/pressure/memory", CALM),
+            ("proc/self/cgroup", "0::/app.scope\n"),
+            ("sys/fs/cgroup/app.scope/memory.max", "1000\n"),
+        ]);
+        let mut sources = root.sources();
+        assert_eq!(sources.wanted_triggers(), 2);
+        fs::remove_dir_all(root.0.join("sys/fs/cgroup/app.scope")).expect("the cgroup is ours");
+        sources.forget_removed_cgroup();
+        assert_eq!(sources.wanted_triggers(), 1, "there is nothing to sample");
+
+        let (stop, stopped) = UnixStream::pair().expect("a socket pair");
+        let (warnings, received) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            watch(sources, vec![gone_trigger()], FAST, &stopped, move || {
+                warnings.send(()).is_ok()
+            });
+        });
+        assert_eq!(
+            received.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        root.write("proc/pressure/memory", STALLED);
+        assert_eq!(received.recv_timeout(DEADLINE), Ok(()));
+        drop(stop);
+        thread.join().expect("the monitor never panics");
+    }
+
     #[test]
     fn a_monitor_of_this_system_stops_while_it_waits_for_the_kernel() {
         let (alive, ended) = mpsc::channel::<()>();
@@ -571,9 +681,9 @@ mod tests {
     #[test]
     fn a_trigger_of_this_system_is_quiet_until_tasks_stall() {
         let sources = Sources::find(Path::new("/"));
-        let triggers = sources.arm_triggers();
+        let mut triggers = sources.arm_triggers();
         let (_stop, stopped) = UnixStream::pair().expect("a socket pair");
-        let wake = wait(&stopped, &triggers, Some(Duration::ZERO)).expect("the triggers work");
+        let wake = wait(&stopped, &mut triggers, Some(Duration::ZERO)).expect("the triggers work");
         println!(
             "armed {} of {} triggers: {wake:?}",
             triggers.len(),

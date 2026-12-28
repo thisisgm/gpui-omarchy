@@ -740,27 +740,42 @@ large. They now shrink while the window rests. This adds no dependency.
 | --- | --- | --- |
 | `Active` | the window draws | everything |
 | `VisibleIdle` | 10 seconds without a frame | what recent frames needed |
-| `Hidden` | the platform hides the window | after 1 second, what the last frame needed |
-| `Pressure` | the system has been low on memory for 1 second | what the last frame needed |
+| `Hidden` | the platform hides the window, or opens it hidden | after 1 second, what the last frame needed |
+| `Pressure` | the platform warned of low memory 1 second ago | what the last frame needed |
 
 A window trims once at each level until it draws again, and waits 30 seconds
-before it repeats one. A buffer shrinks only if it holds more than twice what
-is kept and more than 4 KiB. "Recent" is a high-water mark that falls by a
-sixteenth with each frame. A window that keeps drawing never trims, and its one
-timer allocates nothing.
+before it repeats one. "Recent" is a high-water mark that falls by a sixteenth
+with each frame. A visible window that keeps drawing trims only under pressure.
+A warning stays in force until the full trim it asks for, also if that has to
+wait out the 30 seconds. Nothing checks whether memory is still low by then.
+
+`crates/gpui/src/app/memory.rs` has one timer for all windows. Each time it runs,
+it trims every window that is due and then the arenas once, in one app update,
+at most ten times a second. If the app is in use just then, it tries again a
+second later. A window that keeps drawing allocates nothing more in its frames.
+The timer itself allocates each time it is set, about every 10 seconds for such
+a window, and an app whose windows all rest has none.
 
 ### What it trims
 
-- The arenas for elements and events, the lists of a frame and its scene, and
-  the renderer's staging buffer and path lists.
-- The GPU instance buffer, down to 2 MiB. It grows up to 256 MiB.
+- The lists of a frame and its scene, and the renderer's staging buffer and path
+  lists. Each shrinks only if it holds more than twice what is kept and more
+  than 4 KiB. A window has two frames that take turns, and a full trim sizes both
+  by the one on screen.
+- The arenas for elements and events. They drop every chunk past those kept.
+- The GPU instance buffer, to the next power of two, so it can halve, but not
+  below 2 MiB. It grows up to 256 MiB. A frame that outgrows it halfway counts
+  with all of its bytes.
 - Glyph and SVG tiles of the atlas. A window stamps the tiles it shows every 64
-  draws and before a trim. An idle trim removes those not seen for 256 draws, a
-  deeper one all that are not on screen. If a glyph goes, the atlas generation
-  changes, so cached glyph runs and replayed views are built again. Images stay,
-  because the window already limits those.
-- The heap of glibc, with `malloc_trim(0)` on a background thread, 2 seconds
-  after a trim and at most every 30 seconds. Other allocators are left alone.
+  draws and before a trim. An idle trim removes those last stamped more than 256
+  draws ago. As stamps are samples, a tile may have been on screen up to 63 draws
+  after its last one. A full trim removes all that are not on screen. If a glyph
+  goes, the atlas generation changes, so cached glyph runs and replayed views are
+  built again. Images stay, because the window already limits those.
+- The heap of glibc, with `malloc_trim(0)` on a background thread, no sooner than
+  2 seconds after a trim. One job covers all trims until it runs, and it checks
+  when it runs that the last one started at least 30 seconds ago. Other
+  allocators are left alone.
 
 ### Low memory on Linux
 
@@ -770,15 +785,18 @@ these that works:
 
 1. A trigger on `/proc/pressure/memory`: tasks waited for memory for 200 ms
    within 2 seconds. The kernel wakes the thread, so it never wakes on its own.
-   Linux 6.5 and later allow this without privileges.
+   Linux 6.4 and later allow this without privileges.
 2. The averages in that file, every 10 seconds: 10% for `some`, 5% for `full`.
 3. `MemAvailable` in `/proc/meminfo`, every 10 seconds: 5% of `MemTotal`.
 
 If the app's cgroup v2 has a limit in `memory.high` or `memory.max`, its
 `memory.pressure` is watched the same way. Without a trigger, it also has to use
 90% of the limit. Files that are missing, unreadable, or malformed count as no
-pressure. While memory stays low, a warning comes at most every 10 seconds.
-Windows trim after the app's own observers ran.
+pressure, with one exception: a cgroup that uses 90% of its limit counts as low
+if its `memory.pressure` can't be read. When a cgroup is removed, its trigger
+reports an error together with an event. That is no warning: only this trigger is
+dropped, and the one for the system stays. While memory stays low, a warning
+comes at most every 10 seconds. Windows trim after the app's own observers ran.
 
 ### Turning it off
 
@@ -799,4 +817,7 @@ window allocates nothing, and the devtools tests hold it to that.
   screen (up to 64 MiB per window) are not trimmed.
 - Limits of a parent cgroup are not read. The kernel's stall information for the
   whole system still covers them in part.
-- The monitor does not notice a cgroup limit that is set after the app started.
+- The monitor does not notice a cgroup limit that is set after the app started,
+  or another cgroup that the app is moved to.
+- Without a trigger the monitor wakes every 10 seconds, also when the trims are
+  turned off.

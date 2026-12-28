@@ -126,7 +126,8 @@ for _ in 0..20 {
 tape.assert_zero_alloc(5);
 ```
 
-`assert_zero_alloc` allows no allocation at all, which a window that draws nothing reaches.
+`assert_zero_alloc` allows no allocation at all, which a window that draws nothing reaches. A step
+doesn't move the clock, so it leaves out timers, such as the one with which GPUI gives memory back.
 `assert_steady` takes a `StepBudget` instead, for steps that draw. Both fail if `CountingAlloc` isn't
 installed or no step is left after the warmup. How long a draw takes doesn't change the count, up to
 1 hour per draw: `Host::record` first makes room in the frame statistics of every window that is open

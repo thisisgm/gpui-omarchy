@@ -74,6 +74,7 @@ mod context;
 mod entity_map;
 #[cfg(any(test, feature = "test-support"))]
 mod headless_app_context;
+mod memory;
 #[cfg(any(test, feature = "test-support"))]
 mod test_app;
 #[cfg(any(test, feature = "test-support"))]
@@ -1037,6 +1038,7 @@ pub struct App {
     pub(crate) event_arena: Arena,
     /// Whether windows give memory back while they rest; see [`crate::rest`].
     pub(crate) reclaims_memory: bool,
+    trim_timer: memory::TrimTimer,
     heap_trim: HeapTrim,
     #[cfg(any(test, feature = "test-support"))]
     effect_flushes: usize,
@@ -1209,6 +1211,7 @@ impl App {
                 reclaims_memory: rest::reclaim_enabled(
                     std::env::var_os(rest::DISABLE_RECLAIM_VARIABLE).as_deref(),
                 ),
+                trim_timer: memory::TrimTimer::default(),
                 heap_trim: HeapTrim::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 effect_flushes: 0,
@@ -1764,6 +1767,13 @@ impl App {
         self.effect_flushes
     }
 
+    /// Turns the trims of idle, hidden, and pressured windows on or off, as
+    /// `GPUI_DISABLE_MEMORY_RECLAIM` does. Call it before the first window opens.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_reclaims_memory(&mut self, reclaims_memory: bool) {
+        self.reclaims_memory = reclaims_memory;
+    }
+
     /// Returns the window handles ordered by their appearance on screen, front to back.
     ///
     /// The first window in the returned list is the active/topmost window of the application.
@@ -2102,40 +2112,13 @@ impl App {
 
     /// Observes memory-pressure warnings so applications can release expendable caches. iOS,
     /// Android and Linux send them, and Linux repeats one at most every 10 seconds while memory
-    /// stays low. Windows then trim their own buffers. Dropping the subscription removes the
-    /// observer.
+    /// stays low. Windows trim their own buffers a second later. Dropping the subscription removes
+    /// the observer.
     pub fn on_memory_warning(&self, mut callback: impl FnMut(&mut App) + 'static) -> Subscription {
         self.memory_warning_observers.insert(Box::new(move |cx| {
             callback(cx);
             true
         }))
-    }
-
-    pub(crate) fn reclaim_under_pressure(&mut self) {
-        if !self.reclaims_memory {
-            return;
-        }
-        for window in self.windows() {
-            // Fails for a window that is closed or being updated, which has better things to do.
-            window
-                .update(self, |_, window, cx| window.memory_pressure(cx))
-                .ok();
-        }
-        // The observers may have freed something too.
-        self.schedule_heap_trim();
-    }
-
-    /// Returns freed memory to the system soon, from a background thread.
-    pub(crate) fn schedule_heap_trim(&mut self) {
-        let executor = self.background_executor.clone();
-        if let Some(delay) = self.heap_trim.schedule(executor.now()) {
-            self.background_executor
-                .spawn(async move {
-                    executor.timer(delay).await;
-                    rest::trim_heap();
-                })
-                .detach();
-        }
     }
 
     /// Returns the appearance of the application's windows.

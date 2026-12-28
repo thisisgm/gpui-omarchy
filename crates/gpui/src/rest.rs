@@ -9,26 +9,32 @@
 //! | `Active`      | the window draws                 | nothing                        |
 //! | `VisibleIdle` | 10 s without a frame             | to what recent frames needed   |
 //! | `Hidden`      | the platform hides the window    | to the last frame, after 1 s   |
-//! | `Pressure`    | the system has run low for 1 s   | to the last frame              |
+//! | `Pressure`    | a warning of low memory, 1 s ago | to the last frame              |
 //!
-//! A window trims once at each level until it draws again, and waits 30 s before it repeats one.
+//! A window trims once at each level until it draws again, and waits 30 s before it repeats one. It
+//! can also start out hidden. A warning about low memory stays in force until the full trim it asks
+//! for, even if that has to wait, and also trims a window that keeps drawing.
 
 use std::{
     cmp::Reverse,
     collections::{HashMap, VecDeque},
     ffi::OsStr,
     hash::{BuildHasher, Hash},
-    mem::size_of,
+    mem::{self, size_of},
+    sync::Arc,
     time::Duration,
 };
 
 use gpui_scheduler::Instant;
+use parking_lot::Mutex;
+
+use crate::BackgroundExecutor;
 
 /// How long a visible window goes without a frame before it counts as idle.
 const IDLE_DELAY: Duration = Duration::from_secs(10);
 
-/// How long a window stays hidden, or the system low on memory, before a trim. Passing over a
-/// workspace shouldn't cost the window its buffers.
+/// How long a window stays hidden before a trim, because passing over a workspace shouldn't cost it
+/// its buffers. A warning of low memory waits as long, so that the app can free its caches first.
 const SETTLE_DELAY: Duration = Duration::from_secs(1);
 
 /// The least time between two trims of the same kind.
@@ -78,10 +84,10 @@ pub(crate) struct Rest {
 }
 
 impl Rest {
-    pub(crate) fn new(now: Instant) -> Self {
+    pub(crate) fn new(now: Instant, visible: bool) -> Self {
         Self {
             last_activity: now,
-            hidden_since: None,
+            hidden_since: (!visible).then_some(now),
             pressure_since: None,
             trimmed: None,
             last_trim: None,
@@ -98,7 +104,8 @@ impl Rest {
         self.hidden_since = (!visible).then(|| self.hidden_since.unwrap_or(now));
     }
 
-    /// The system is low on memory. A signal is used up by the next full trim.
+    /// The system is low on memory. A signal lasts until the next full trim uses it up, even if
+    /// memory is no longer low by then.
     pub(crate) fn signal_pressure(&mut self, now: Instant) {
         if self.trimmed != Some(TrimLevel::Full) {
             self.pressure_since.get_or_insert(now);
@@ -253,6 +260,13 @@ impl<const N: usize> BufferMarks<N> {
         }
     }
 
+    /// Takes over what the last frame of `latest` used. The most that recent ones did stays.
+    pub(crate) fn expect_same_use(&mut self, latest: &Self) {
+        for (mark, latest) in self.0.iter_mut().zip(&latest.0) {
+            mark.last = latest.last;
+        }
+    }
+
     pub(crate) fn trim(&self, buffers: [&mut dyn TrimBuffer; N], level: TrimLevel) {
         for (mark, buffer) in self.0.iter().zip(buffers) {
             trim_buffer(buffer, mark.target(level));
@@ -261,22 +275,53 @@ impl<const N: usize> BufferMarks<N> {
 }
 
 /// Returns freed heap memory to the system, off the main thread and at most once per cooldown.
-#[derive(Debug, Default)]
-pub(crate) struct HeapTrim {
-    /// The last one started, or the one that is still to come.
-    scheduled: Option<Instant>,
+#[derive(Default)]
+pub(crate) struct HeapTrim(Arc<Mutex<HeapTrimState>>);
+
+#[derive(Default)]
+struct HeapTrimState {
+    /// A job has still to trim, and covers all that is freed until then.
+    is_waiting: bool,
+    last_trim: Option<Instant>,
 }
 
 impl HeapTrim {
-    /// How long to wait before a heap trim, or `None` if one that is still to come covers this.
-    pub(crate) fn schedule(&mut self, now: Instant) -> Option<Duration> {
-        let at = match self.scheduled {
-            Some(scheduled) if scheduled > now => return None,
-            Some(scheduled) => (scheduled + TRIM_COOLDOWN).max(now + HEAP_TRIM_DELAY),
-            None => now + HEAP_TRIM_DELAY,
-        };
-        self.scheduled = Some(at);
-        Some(at - now)
+    /// Returns a job that calls `trim` soon, or `None` while an earlier one has still to do so.
+    pub(crate) fn request(
+        &self,
+        executor: BackgroundExecutor,
+        trim: impl FnOnce() + Send + 'static,
+    ) -> Option<impl Future<Output = ()> + Send + 'static> {
+        if mem::replace(&mut self.0.lock().is_waiting, true) {
+            return None;
+        }
+        let state = self.0.clone();
+        Some(async move {
+            executor.timer(HEAP_TRIM_DELAY).await;
+            // A busy thread pool can run this late, so the cooldown is only checked now.
+            loop {
+                let wait = state.lock().start(executor.now());
+                if wait.is_zero() {
+                    break;
+                }
+                executor.timer(wait).await;
+            }
+            trim();
+        })
+    }
+}
+
+impl HeapTrimState {
+    /// Counts a trim as started, unless the cooldown lasts longer. Then it returns how much.
+    fn start(&mut self, now: Instant) -> Duration {
+        let wait = self.last_trim.map_or(Duration::ZERO, |last| {
+            (last + TRIM_COOLDOWN).saturating_duration_since(now)
+        });
+        if wait.is_zero() {
+            self.is_waiting = false;
+            self.last_trim = Some(now);
+        }
+        wait
     }
 }
 
@@ -296,12 +341,13 @@ pub(crate) fn trim_heap() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestDispatcher;
 
     const SECOND: Duration = Duration::from_secs(1);
 
     fn at_rest() -> (Rest, Instant) {
         let start = Instant::now();
-        (Rest::new(start), start)
+        (Rest::new(start, true), start)
     }
 
     #[test]
@@ -338,7 +384,21 @@ mod tests {
     }
 
     #[test]
-    fn a_window_that_keeps_drawing_never_trims() {
+    fn a_window_that_opens_hidden_trims_after_a_second() {
+        let start = Instant::now();
+        let mut rest = Rest::new(start, false);
+        assert_eq!(rest.state(start), RestState::Hidden);
+        rest.activity(start);
+        assert_eq!(rest.next_deadline(), Some(start + SETTLE_DELAY));
+        assert_eq!(rest.poll(start + SETTLE_DELAY), Some(TrimLevel::Full));
+
+        let mut rest = Rest::new(start, false);
+        rest.set_visible(true, start + SETTLE_DELAY / 2);
+        assert_eq!(rest.poll(start + SETTLE_DELAY), None);
+    }
+
+    #[test]
+    fn a_visible_window_that_keeps_drawing_never_trims_by_itself() {
         let (mut rest, start) = at_rest();
         for tick in 0..10_000 {
             let now = start + Duration::from_millis(16) * tick;
@@ -440,16 +500,47 @@ mod tests {
     }
 
     #[test]
-    fn heap_trims_are_30_seconds_apart_and_never_lost() {
-        let mut heap = HeapTrim::default();
-        let start = Instant::now();
-        assert_eq!(heap.schedule(start), Some(HEAP_TRIM_DELAY));
-        assert_eq!(heap.schedule(start), None, "the first one is still to come");
-        // A trim that comes too early is put off, and covers those until then.
-        let now = start + SECOND * 5;
-        assert_eq!(heap.schedule(now), Some(SECOND * 27));
-        assert_eq!(heap.schedule(now + SECOND * 20), None);
-        assert_eq!(heap.schedule(now + SECOND * 100), Some(HEAP_TRIM_DELAY));
+    fn heap_trims_run_30_seconds_apart_even_if_their_threads_are_late() {
+        let executor = BackgroundExecutor::new(Arc::new(TestDispatcher::new(0)));
+        let start = executor.now();
+        let heap = HeapTrim::default();
+        let trims = Arc::new(Mutex::new(Vec::new()));
+        let request = || {
+            let (executor, trims) = (executor.clone(), trims.clone());
+            heap.request(executor.clone(), move || {
+                trims.lock().push(executor.now() - start)
+            })
+        };
+        let run = |job| executor.spawn(job).detach();
+        let at = |second| {
+            executor.advance_clock(start + SECOND * second - executor.now());
+            executor.run_until_parked();
+        };
+
+        // The first job finds no free thread for 5 s, and then waits its 2 s.
+        let late = request().expect("no other job waits");
+        at(5);
+        run(late);
+        at(6);
+        request().map(run);
+        at(8);
+        assert_eq!(*trims.lock(), [SECOND * 7]);
+        request().map(run);
+        assert!(request().is_none(), "one job covers both");
+        at(36);
+        assert_eq!(trims.lock().len(), 1);
+        at(37);
+        assert_eq!(*trims.lock(), [SECOND * 7, SECOND * 37]);
+
+        // One that starts long after the cooldown still lets the next one wait for all of it.
+        at(60);
+        let late = request().expect("no other job waits");
+        at(100);
+        run(late);
+        at(103);
+        request().map(run);
+        at(200);
+        assert_eq!(trims.lock()[2..], [SECOND * 102, SECOND * 132]);
     }
 
     #[test]

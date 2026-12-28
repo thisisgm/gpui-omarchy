@@ -1,5 +1,5 @@
 use super::*;
-use crate::{RenderSvgParams, TestAppContext, WindowHandle, red};
+use crate::{HeadlessWindows, RenderSvgParams, TestAppContext, WindowHandle, red};
 
 const SECOND: Duration = Duration::from_secs(1);
 const SPIKE: usize = 5_000;
@@ -29,13 +29,28 @@ fn draw(cx: &mut TestAppContext, window: WindowHandle<Quads>, quads: usize) {
         .unwrap();
 }
 
-/// Draws one large frame, then small ones into both of the window's frames.
-fn spike(cx: &mut TestAppContext) -> WindowHandle<Quads> {
-    let window = cx.add_window(|_, _| Quads(1));
-    for quads in [SPIKE, SPIKE, 1, 1] {
+/// Draws a large frame into both of the window's frames, then a single small one, so the frame that
+/// is off screen last held a large one.
+fn draw_spike(cx: &mut TestAppContext, window: WindowHandle<Quads>) {
+    for quads in [SPIKE, SPIKE, 1] {
         draw(cx, window, quads);
     }
+    let before = capacity(cx, window);
+    assert!(before.is_spiked(), "{before:?}");
+}
+
+fn spike(cx: &mut TestAppContext) -> WindowHandle<Quads> {
+    let window = cx.add_window(|_, _| Quads(1));
+    draw_spike(cx, window);
     window
+}
+
+/// Tells the app that memory is low, as the platform does.
+fn warn(cx: &TestAppContext) {
+    let callback = &cx.test_platform().memory_warning_callback;
+    let mut warn = callback.take().expect("the app listens for warnings");
+    warn();
+    callback.replace(Some(warn));
 }
 
 /// Moves the clock and runs what is due.
@@ -134,13 +149,7 @@ fn a_window_that_draws_keeps_its_buffers(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_memory_warning_trims_a_window_that_draws(cx: &mut TestAppContext) {
     let window = spike(cx);
-    let mut warn = cx
-        .test_platform()
-        .memory_warning_callback
-        .borrow_mut()
-        .take()
-        .expect("the app listens for warnings");
-    warn();
+    warn(cx);
     draw(cx, window, 1);
     pass(cx, SECOND / 2);
     assert!(
@@ -153,17 +162,103 @@ fn a_memory_warning_trims_a_window_that_draws(cx: &mut TestAppContext) {
     assert!(after.is_small(), "{after:?}");
 
     // The next one has to wait, however often the system warns.
-    for quads in [SPIKE, SPIKE, 1, 1] {
-        draw(cx, window, quads);
-    }
+    draw_spike(cx, window);
     for _ in 0..29 {
-        warn();
+        warn(cx);
         draw(cx, window, 1);
         pass(cx, SECOND);
         assert!(capacity(cx, window).is_spiked());
     }
     pass(cx, SECOND);
     assert!(capacity(cx, window).is_small());
+}
+
+#[gpui::test]
+fn one_small_frame_is_enough_to_give_both_frames_back(cx: &mut TestAppContext) {
+    let hidden = spike(cx);
+    cx.test_window(hidden.into())
+        .simulate_visibility_change(WindowVisibility::Hidden);
+    pass(cx, SECOND);
+    let after = capacity(cx, hidden);
+    assert!(after.is_small(), "hidden: {after:?}");
+
+    let pressured = spike(cx);
+    warn(cx);
+    pass(cx, SECOND);
+    let after = capacity(cx, pressured);
+    assert!(after.is_small(), "low on memory: {after:?}");
+}
+
+#[gpui::test]
+fn a_window_that_opens_hidden_gives_a_spike_back_after_a_second(cx: &mut TestAppContext) {
+    let windows = HeadlessWindows::new(cx.foreground_executor().clone(), cx.executor());
+    cx.test_platform().headless_windows.replace(Some(windows));
+    let window = spike(cx);
+    let visibility = window.update(cx, |_, window, _| window.visibility());
+    assert_eq!(visibility.unwrap(), WindowVisibility::Hidden);
+    pass(cx, SECOND / 2);
+    assert!(capacity(cx, window).is_spiked());
+    pass(cx, SECOND / 2);
+    let after = capacity(cx, window);
+    assert!(after.is_small(), "{after:?}");
+}
+
+#[gpui::test]
+fn a_timer_that_finds_the_app_in_use_tries_again(cx: &mut TestAppContext) {
+    let window = spike(cx);
+    // Runs the tasks that are due while the app is borrowed, for longer than any retry waits.
+    cx.update(|cx| cx.background_executor().advance_clock(SECOND * 15));
+    assert!(capacity(cx, window).is_spiked(), "nothing could trim it");
+
+    draw_spike(cx, window);
+    cx.test_window(window.into())
+        .simulate_visibility_change(WindowVisibility::Hidden);
+    pass(cx, SECOND);
+    let after = capacity(cx, window);
+    assert!(after.is_small(), "{after:?}");
+}
+
+/// The end of an app update visits every window, so one update for each window would take quadratic
+/// time.
+#[gpui::test]
+fn many_windows_trim_in_as_many_updates_as_one(cx: &mut TestAppContext) {
+    let flushes = |cx: &TestAppContext| cx.read(|cx| cx.effect_flushes());
+    let mut counts = Vec::new();
+    let mut all_small = true;
+    for count in [1, 8, 32] {
+        let mut cx = cx.new_app();
+        let windows: Vec<_> = (0..count).map(|_| spike(&mut cx)).collect();
+        let before = flushes(&cx);
+        warn(&cx);
+        let warned = flushes(&cx);
+        pass(&cx, SECOND);
+        let trimmed = flushes(&cx);
+        for window in windows {
+            all_small &= capacity(&mut cx, window).is_small();
+        }
+        counts.push((count, warned - before, trimmed - warned));
+        cx.quit();
+    }
+    println!("updates as (windows, for the warning, for the trims): {counts:?}");
+    assert_eq!(counts, [(1, 1, 1), (8, 1, 1), (32, 1, 1)]);
+    assert!(all_small);
+}
+
+#[gpui::test]
+fn windows_that_hide_one_after_another_share_a_pass(cx: &mut TestAppContext) {
+    let windows: Vec<_> = (0..32).map(|_| spike(cx)).collect();
+    for window in &windows {
+        cx.test_window((*window).into())
+            .simulate_visibility_change(WindowVisibility::Hidden);
+        pass(cx, Duration::from_millis(1));
+    }
+    let before = cx.read(|cx| cx.effect_flushes());
+    pass(cx, SECOND * 2);
+    let passes = cx.read(|cx| cx.effect_flushes()) - before;
+    assert_eq!(passes, 2, "the first window, then all others");
+    for window in windows {
+        assert!(capacity(cx, window).is_small());
+    }
 }
 
 #[gpui::test]

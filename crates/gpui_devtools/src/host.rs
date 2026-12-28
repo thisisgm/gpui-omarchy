@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{
     AnyWindowHandle, App, AssetSource, Entity, HeadlessAppContext, Pixels,
     PlatformHeadlessRenderer, PlatformTextSystem, Point, Render, Size, Window, WindowAppearance,
-    WindowId, point, px,
+    WindowId, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{HeadlessBackend, WgpuHeadlessRenderer};
 use image::RgbaImage;
@@ -373,6 +373,19 @@ impl Host {
         self.cx
             .test_window(window)
             .simulate_appearance_change(appearance);
+        self.settle()
+    }
+
+    /// Hides a window from the user or shows it again, as a change of workspace does.
+    pub fn set_visibility(
+        &mut self,
+        window: AnyWindowHandle,
+        visibility: WindowVisibility,
+    ) -> Result<()> {
+        self.ensure_open(window)?;
+        self.cx
+            .test_window(window)
+            .simulate_visibility_change(visibility);
         self.settle()
     }
 

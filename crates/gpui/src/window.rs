@@ -29,7 +29,7 @@ use crate::{
     WindowVisibility, point,
     prelude::*,
     px, rems,
-    rest::{BufferMarks, TrimBuffer, TrimLevel},
+    rest::{BufferMarks, Rest, TrimBuffer, TrimLevel},
     size, transparent_black,
 };
 
@@ -1405,6 +1405,12 @@ impl Frame {
         marks.record(buffers);
     }
 
+    /// Makes a full trim keep what `latest` needed, instead of what this frame last did.
+    pub(crate) fn expect_same_use(&mut self, latest: &Self) {
+        self.scene.expect_same_use(&latest.scene);
+        self.buffer_marks.expect_same_use(&latest.buffer_marks);
+    }
+
     /// Gives back capacity that recent frames didn't need. What the frame holds stays the same.
     pub(crate) fn trim_buffers(&mut self, level: TrimLevel) {
         self.scene.trim_to_high_water(level);
@@ -1738,7 +1744,8 @@ pub struct Window {
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
-    memory: memory::WindowMemory,
+    /// Decides when the window gives memory back.
+    rest: Rest,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -3047,7 +3054,7 @@ impl Window {
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
-            memory: memory::WindowMemory::new(cx.background_executor().now()),
+            rest: Rest::new(cx.background_executor().now(), visibility.is_visible()),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),

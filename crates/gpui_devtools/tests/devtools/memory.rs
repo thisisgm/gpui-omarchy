@@ -90,7 +90,7 @@ fn a_hidden_window_gives_a_spike_back_and_looks_the_same_when_it_returns() -> Re
     let large = show(&mut cx, true)?;
     assert!(small != large);
     show(&mut cx, true)?;
-    assert!(show(&mut cx, false)? == small);
+    // Once, so the frame that is off screen last held the spike.
     assert!(show(&mut cx, false)? == small);
     let spiked_quads = quad_capacity(&mut cx, handle)?;
     let spiked = resident_mib()?;

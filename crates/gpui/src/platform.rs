@@ -44,7 +44,7 @@ use crate::{
     Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
     RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
     ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, TrimLevel, Window,
-    WindowControlArea, hash, point, px, size,
+    WindowControlArea, hash, point, px, size, trim_buffer,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
@@ -2320,7 +2320,10 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         self.remove_tiles(|key, last_used| {
             !matches!(key, AtlasKey::Image(_)) && last_used < oldest_kept
         });
-        before - self.tiles_by_key.len()
+        let left = self.tiles_by_key.len();
+        trim_buffer(&mut self.tiles_by_key, left);
+        trim_buffer(&mut self.last_used, left);
+        before - left
     }
 
     /// Removes each tile for which `predicate` returns true, given its key and last use.
