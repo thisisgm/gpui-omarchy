@@ -30,7 +30,14 @@ use x11rb::{
 };
 
 use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
+    cell::RefCell,
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
@@ -331,8 +338,7 @@ pub struct X11WindowState {
     visibility: WindowVisibility,
     hovered: bool,
     pub(super) redraw_requested: bool,
-    // Set by a present, so the refresh timer ticks again before it parks.
-    presented: bool,
+    present_state: PresentState,
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
@@ -875,7 +881,7 @@ impl X11WindowState {
                 visibility: WindowVisibility::Hidden,
                 hovered: false,
                 redraw_requested: false,
-                presented: false,
+                present_state: PresentState::default(),
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
@@ -1213,6 +1219,7 @@ impl X11WindowStatePtr {
         run_expose(
             &self.state,
             |state| {
+                state.present_state.request_exposed_pixels();
                 if let Some(renderer) = &mut state.renderer {
                     renderer.invalidate_damage();
                 }
@@ -1246,7 +1253,11 @@ impl X11WindowStatePtr {
     // Whether the last refresh tick presented or left a redraw pending.
     pub(crate) fn take_frame_owed(&self) -> bool {
         let mut state = self.state.borrow_mut();
-        std::mem::take(&mut state.presented) || state.redraw_requested
+        state.present_state.take_presented() || state.redraw_requested
+    }
+
+    pub(super) fn present_retry_at(&self) -> Option<Instant> {
+        self.state.borrow().present_state.retry_at()
     }
 
     pub fn handle_input(&self, input: PlatformInput) -> DispatchEventResult {
@@ -1881,14 +1892,16 @@ impl PlatformWindow for X11Window {
         run_draw_pass(
             &self.0.state,
             |inner| {
-                inner.presented = true;
                 let Some(renderer) = &mut inner.renderer else {
-                    return false;
+                    return None;
                 };
                 let device_lost = renderer.device_lost();
+                if !device_lost && !inner.present_state.can_present(Instant::now) {
+                    return inner.present_state.retry_at().map(FrameWake::Retry);
+                }
                 let x_screen_index = inner.x_screen_index;
                 let visual_id = inner.visual_id;
-                draw_with_recovery(
+                let rebuild = draw_with_recovery(
                     renderer,
                     &mut inner.redraw_requested,
                     device_lost,
@@ -1910,9 +1923,16 @@ impl PlatformWindow for X11Window {
                         presented = renderer.draw(scene);
                         renderer.needs_redraw()
                     },
-                )
+                );
+                inner.present_state.finish(presented, rebuild, Instant::now)
             },
-            || self.schedule_frame(),
+            |wake| match wake {
+                FrameWake::Rebuild => self.schedule_frame(),
+                FrameWake::Retry(deadline) => {
+                    let client = self.0.state.borrow().client.clone();
+                    client.schedule_present_retry(self.0.x_window, deadline);
+                }
+            },
         );
         if presented {
             FrameSubmission::Presented(None)
@@ -2273,23 +2293,91 @@ fn draw_with_recovery<R>(
     false
 }
 
-fn run_expose<S>(state: &RefCell<S>, invalidate: impl FnOnce(&mut S), refresh: impl FnOnce()) {
+pub(super) fn run_expose<S>(
+    state: &RefCell<S>,
+    invalidate: impl FnOnce(&mut S),
+    refresh: impl FnOnce(),
+) {
     invalidate(&mut state.borrow_mut());
     refresh();
 }
 
-fn run_draw_pass<S>(
+// Two refresh-length retries, then double the wait. After six retries the
+// window parks. Fresh demand can try again after the final cooldown.
+const PRESENT_RETRY_INTERVAL: Duration = Duration::from_micros(16_667);
+const MAX_PRESENT_FAILURES: u8 = 7;
+
+#[derive(Clone, Copy)]
+pub(super) enum FrameWake {
+    Rebuild,
+    Retry(Instant),
+}
+
+#[derive(Default)]
+pub(super) struct PresentState {
+    presented: bool,
+    failures: u8,
+    not_before: Option<Instant>,
+}
+
+impl PresentState {
+    pub(super) fn take_presented(&mut self) -> bool {
+        std::mem::take(&mut self.presented)
+    }
+
+    pub(super) fn can_present(&self, now: impl FnOnce() -> Instant) -> bool {
+        self.not_before.is_none_or(|deadline| now() >= deadline)
+    }
+
+    pub(super) fn retry_at(&self) -> Option<Instant> {
+        self.not_before
+            .filter(|_| self.failures < MAX_PRESENT_FAILURES)
+    }
+
+    pub(super) fn request_exposed_pixels(&mut self) {
+        // A new Expose after parking owes one attempt at the current cooldown.
+        if self.failures == MAX_PRESENT_FAILURES {
+            self.failures -= 1;
+        }
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        presented: bool,
+        rebuild: bool,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<FrameWake> {
+        if presented {
+            self.presented = true;
+            self.failures = 0;
+            self.not_before = None;
+        }
+        if rebuild {
+            return Some(FrameWake::Rebuild);
+        }
+        if presented {
+            return None;
+        }
+
+        self.failures = (self.failures + 1).min(MAX_PRESENT_FAILURES);
+        let factor = 1 << self.failures.saturating_sub(2);
+        self.not_before = Some(now() + PRESENT_RETRY_INTERVAL * factor);
+        self.retry_at().map(FrameWake::Retry)
+    }
+}
+
+pub(super) fn run_draw_pass<S>(
     state: &RefCell<S>,
-    draw_step: impl FnOnce(&mut S) -> bool,
-    schedule_frame: impl FnOnce(),
+    draw_step: impl FnOnce(&mut S) -> Option<FrameWake>,
+    schedule_frame: impl FnOnce(FrameWake),
 ) {
-    let needs_recovery_frame = {
+    let wake = {
         let mut inner = state.borrow_mut();
         draw_step(&mut inner)
     };
-    // An Expose draw can run while the refresh timer is parked, so wake it after releasing state.
-    if needs_recovery_frame {
-        schedule_frame();
+    // An Expose can run while the refresh timer is parked.
+    if let Some(wake) = wake {
+        schedule_frame(wake);
     }
 }
 
@@ -2317,8 +2405,9 @@ mod draw_recovery_tests {
                         false
                     },
                 )
+                .then_some(FrameWake::Rebuild)
             },
-            || {
+            |_| {
                 assert!(state.try_borrow_mut().is_ok());
                 scheduled.set(true);
             },
@@ -2359,8 +2448,9 @@ mod draw_recovery_tests {
             &state,
             |(renderer, force)| {
                 draw_with_recovery(renderer, force, false, |_| unreachable!(), |_| false)
+                    .then_some(FrameWake::Rebuild)
             },
-            || scheduled.set(scheduled.get() + 1),
+            |_| scheduled.set(scheduled.get() + 1),
         );
         assert!(!state.borrow().1);
         assert_eq!(scheduled.get(), 0);
@@ -2369,8 +2459,9 @@ mod draw_recovery_tests {
             &state,
             |(renderer, force)| {
                 draw_with_recovery(renderer, force, false, |_| unreachable!(), |_| true)
+                    .then_some(FrameWake::Rebuild)
             },
-            || {
+            |_| {
                 assert!(state.try_borrow_mut().is_ok());
                 scheduled.set(scheduled.get() + 1);
             },

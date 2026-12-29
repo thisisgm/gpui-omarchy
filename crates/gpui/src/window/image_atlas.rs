@@ -2,8 +2,11 @@ use crate::{
     AtlasKey, AtlasTextureId, DevicePixels, ImageId, PlatformAtlas, RenderImage, RenderImageParams,
     Size,
 };
-use gpui_util::collections::FxHashMap;
-use std::{collections::hash_map::Entry, sync::Arc};
+use gpui_util::collections::{FxHashMap, FxHashSet};
+use std::{
+    collections::hash_map::Entry,
+    sync::{Arc, Weak},
+};
 
 pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
@@ -27,7 +30,21 @@ struct ResidentImageTile {
     bytes: usize,
     last_used_frame: u64,
     animation_over_budget: bool,
-    drop_requested: bool,
+}
+
+struct LiveImage {
+    weak: Weak<RenderImage>,
+    tile_count: usize,
+    svg_tiles: FxHashSet<PaintedImageKey>,
+}
+
+impl LiveImage {
+    fn remove_tile(&mut self, key: &PaintedImageKey) {
+        self.tile_count -= 1;
+        if key.svg_size.is_some() {
+            self.svg_tiles.remove(key);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -42,7 +59,11 @@ pub(super) struct WindowImageAtlasCache {
     frame_counter: u64,
     pub(super) max_inactive_bytes: usize,
     resident_tiles: FxHashMap<PaintedImageKey, ResidentImageTile>,
-    live_images: FxHashMap<ImageId, std::sync::Weak<RenderImage>>,
+    live_images: FxHashMap<ImageId, LiveImage>,
+    #[cfg(test)]
+    drop_work: usize,
+    #[cfg(test)]
+    prune_work: usize,
 }
 
 impl WindowImageAtlasCache {
@@ -52,6 +73,10 @@ impl WindowImageAtlasCache {
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
             live_images: FxHashMap::default(),
+            #[cfg(test)]
+            drop_work: 0,
+            #[cfg(test)]
+            prune_work: 0,
         }
     }
 
@@ -62,65 +87,74 @@ impl WindowImageAtlasCache {
         texture_id: AtlasTextureId,
         bytes: usize,
     ) {
-        self.live_images
+        let image = self
+            .live_images
             .entry(data.id)
-            .or_insert_with(|| Arc::downgrade(data));
+            .or_insert_with(|| LiveImage {
+                weak: Arc::downgrade(data),
+                tile_count: 0,
+                svg_tiles: FxHashSet::default(),
+            });
         let frame_count = data.frame_count();
         let animation_over_budget =
             frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
         let entry = self.resident_tiles.entry(params);
-        let drop_requested = match &entry {
-            Entry::Occupied(entry) => entry.get().drop_requested,
-            Entry::Vacant(_) => false,
-        };
+        if matches!(&entry, Entry::Vacant(_)) {
+            image.tile_count += 1;
+            if params.svg_size.is_some() {
+                image.svg_tiles.insert(params);
+            }
+        }
         entry.insert_entry(ResidentImageTile {
             texture_id,
             bytes,
             last_used_frame: self.frame_counter,
             animation_over_budget,
-            drop_requested,
         });
     }
 
-    pub(super) fn request_drop(
+    pub(super) fn drop_now(
         &mut self,
         data: &RenderImage,
         sprite_atlas: &dyn PlatformAtlas,
-        rendered_painted: &[PaintedImageKey],
-        next_painted: &[PaintedImageKey],
-    ) {
+    ) -> bool {
+        let image = self.live_images.remove(&data.id);
+        let had_tiles = image.as_ref().is_some_and(|image| image.tile_count != 0);
+        #[cfg(test)]
+        {
+            self.drop_work += 1;
+        }
         for frame_index in 0..data.frame_count() {
-            let image = RenderImageParams {
-                image_id: data.id,
-                frame_index,
-            };
             let key = PaintedImageKey {
-                image,
+                image: RenderImageParams {
+                    image_id: data.id,
+                    frame_index,
+                },
                 svg_size: None,
             };
-            if rendered_painted.contains(&key) || next_painted.contains(&key) {
-                if let Some(tile) = self.resident_tiles.get_mut(&key) {
-                    tile.drop_requested = true;
-                }
-            } else {
-                self.resident_tiles.remove(&key);
-                sprite_atlas.remove(&key.atlas_key());
+            self.resident_tiles.remove(&key);
+            sprite_atlas.remove(&key.atlas_key());
+            #[cfg(test)]
+            {
+                self.drop_work += 1;
             }
         }
-        if data.svg.is_some() {
-            self.resident_tiles.retain(|key, tile| {
-                if key.image.image_id != data.id || key.svg_size.is_none() {
-                    return true;
-                }
-                if rendered_painted.contains(key) || next_painted.contains(key) {
-                    tile.drop_requested = true;
-                    return true;
-                }
+        if let Some(image) = image {
+            for key in image.svg_tiles {
+                self.resident_tiles.remove(&key);
                 sprite_atlas.remove(&key.atlas_key());
-                false
-            });
+                #[cfg(test)]
+                {
+                    self.drop_work += 1;
+                }
+            }
         }
-        self.prune_dead_live_images();
+        had_tiles
+    }
+
+    #[cfg(test)]
+    pub(super) fn drop_stats(&self) -> (usize, usize, usize) {
+        (self.live_images.len(), self.drop_work, self.prune_work)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -153,17 +187,18 @@ impl WindowImageAtlasCache {
             }
         }
 
-        let live_images = &self.live_images;
+        let live_images = &mut self.live_images;
         let mut has_inactive = false;
         self.resident_tiles.retain(|params, tile| {
             if tile.last_used_frame == current_frame {
                 return true;
             }
-            let image_dropped = live_images
-                .get(&params.image.image_id)
-                .is_some_and(|weak| weak.strong_count() == 0);
-            if tile.drop_requested || tile.animation_over_budget || image_dropped {
+            let image = live_images
+                .get_mut(&params.image.image_id)
+                .expect("resident image");
+            if tile.animation_over_budget || image.weak.strong_count() == 0 {
                 sprite_atlas.remove(&params.atlas_key());
+                image.remove_tile(params);
                 return false;
             }
             has_inactive = true;
@@ -214,6 +249,10 @@ impl WindowImageAtlasCache {
                     for params in keys {
                         self.resident_tiles.remove(&params);
                         sprite_atlas.remove(&params.atlas_key());
+                        self.live_images
+                            .get_mut(&params.image.image_id)
+                            .expect("resident image")
+                            .remove_tile(&params);
                     }
                     total_inactive_bytes = total_inactive_bytes.saturating_sub(retained_bytes);
                 }
@@ -232,32 +271,37 @@ impl WindowImageAtlasCache {
         if !self
             .live_images
             .values()
-            .any(|weak| weak.strong_count() == 0)
+            .any(|image| image.weak.strong_count() == 0)
         {
             return;
         }
-        let live_images = &self.live_images;
+        let painted: FxHashSet<_> = rendered_painted
+            .iter()
+            .chain(next_painted)
+            .copied()
+            .collect();
+        let live_images = &mut self.live_images;
         self.resident_tiles.retain(|params, _| {
-            let image_dropped = live_images
-                .get(&params.image.image_id)
-                .is_some_and(|weak| weak.strong_count() == 0);
-            if !image_dropped || rendered_painted.contains(params) || next_painted.contains(params)
-            {
+            let image = live_images
+                .get_mut(&params.image.image_id)
+                .expect("resident image");
+            if image.weak.strong_count() > 0 || painted.contains(params) {
                 return true;
             }
             sprite_atlas.remove(&params.atlas_key());
+            image.remove_tile(params);
             false
         });
         self.prune_dead_live_images();
     }
 
     fn prune_dead_live_images(&mut self) {
-        let resident_tiles = &self.resident_tiles;
-        self.live_images.retain(|image_id, weak| {
-            weak.strong_count() > 0
-                || resident_tiles
-                    .keys()
-                    .any(|params| params.image.image_id == *image_id)
-        });
+        // Dead images with painted tiles stay tracked until those tiles can be reaped.
+        #[cfg(test)]
+        {
+            self.prune_work += self.live_images.len();
+        }
+        self.live_images
+            .retain(|_, image| image.tile_count != 0 || image.weak.strong_count() > 0);
     }
 }

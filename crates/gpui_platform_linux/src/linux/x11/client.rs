@@ -139,6 +139,7 @@ struct RefreshDemand {
     // Id of the live timer; a superseded timer sees another id and drops itself.
     timer: Option<u64>,
     requested: bool,
+    retry_only: bool,
     next_timer: u64,
 }
 
@@ -149,17 +150,27 @@ impl RefreshDemand {
         self.next_timer = self.next_timer.wrapping_add(1);
         self.timer = Some(id);
         self.requested = false;
+        self.retry_only = false;
         id
     }
 
     // Records demand; returns an id only when a parked window needs a new timer.
     fn request(&mut self) -> Option<u64> {
-        if self.timer.is_some() {
+        if self.timer.is_some() && !self.retry_only {
             self.requested = true;
             None
         } else {
             Some(self.start())
         }
+    }
+
+    fn request_retry(&mut self) -> Option<u64> {
+        if self.timer.is_some() {
+            return None;
+        }
+        let timer = self.start();
+        self.retry_only = true;
+        Some(timer)
     }
 
     // Returns false when the ticking timer is no longer the live one.
@@ -168,15 +179,18 @@ impl RefreshDemand {
             return false;
         }
         self.requested = false;
+        self.retry_only = false;
         true
     }
 
     // Returns whether the timer ticks again; it parks once a tick owes nothing.
-    fn end_tick(&mut self, id: u64, presented: bool) -> bool {
+    fn end_tick(&mut self, id: u64, frame_owed: bool, retry_pending: bool) -> bool {
         if self.timer != Some(id) {
             return false;
         }
-        let again = self.requested || presented;
+        let regular_demand = self.requested || frame_owed;
+        self.retry_only = retry_pending && !regular_demand;
+        let again = regular_demand || self.retry_only;
         self.requested = false;
         if !again {
             self.timer = None;
@@ -187,6 +201,7 @@ impl RefreshDemand {
     fn park(&mut self) {
         self.timer = None;
         self.requested = false;
+        self.retry_only = false;
     }
 }
 
@@ -346,6 +361,15 @@ impl X11ClientStatePtr {
             return;
         };
         client.0.borrow_mut().schedule_frame(x_window);
+    }
+
+    pub(super) fn schedule_present_retry(&self, x_window: xproto::Window, deadline: Instant) {
+        if let Some(client) = self.get_client() {
+            client
+                .0
+                .borrow_mut()
+                .arm_refresh_loop(x_window, Some(deadline));
+        }
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -2326,7 +2350,7 @@ impl X11ClientState {
             (true, Some(RefreshState::Hidden { refresh_rate })) => {
                 // A shown window ticks once, then parks unless a frame is owed.
                 let timer = window_ref.refresh_demand.start();
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer);
+                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer, None);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
                 };
@@ -2376,7 +2400,7 @@ impl X11ClientState {
                     return;
                 };
                 let timer = window_ref.refresh_demand.start();
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer);
+                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer, None);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
                 };
@@ -2399,18 +2423,33 @@ impl X11ClientState {
 
     // Wakes a parked refresh timer when GPUI owes the window a frame.
     fn schedule_frame(&mut self, x_window: xproto::Window) {
+        self.arm_refresh_loop(x_window, None);
+    }
+
+    fn arm_refresh_loop(&mut self, x_window: xproto::Window, retry_at: Option<Instant>) {
         let Some(window_ref) = self.windows.get_mut(&x_window) else {
             return;
         };
         // An unmapped or hidden window ticks once when it is shown.
-        let Some(RefreshState::PeriodicRefresh { refresh_rate, .. }) = window_ref.refresh_state
+        let Some(RefreshState::PeriodicRefresh {
+            refresh_rate,
+            ref mut event_loop_token,
+        }) = window_ref.refresh_state
         else {
             return;
         };
-        let Some(timer) = window_ref.refresh_demand.request() else {
+        let timer = if retry_at.is_some() {
+            window_ref.refresh_demand.request_retry()
+        } else {
+            window_ref.refresh_demand.request()
+        };
+        let Some(timer) = timer else {
             return;
         };
-        let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer);
+        if let Some(token) = event_loop_token.take() {
+            self.loop_handle.remove(token);
+        }
+        let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer, retry_at);
         if let Some(window_ref) = self.windows.get_mut(&x_window)
             && let Some(RefreshState::PeriodicRefresh {
                 event_loop_token: token,
@@ -2427,9 +2466,14 @@ impl X11ClientState {
         x_window: xproto::Window,
         refresh_rate: Duration,
         timer: u64,
+        retry_at: Option<Instant>,
     ) -> RegistrationToken {
+        let source = retry_at.map_or_else(
+            calloop::timer::Timer::immediate,
+            calloop::timer::Timer::from_deadline,
+        );
         self.loop_handle
-            .insert_source(calloop::timer::Timer::immediate(), {
+            .insert_source(source, {
                 let this = self.this.clone();
                 move |instant, (), _| {
                     let Some(client) = this.get_client() else {
@@ -2451,28 +2495,37 @@ impl X11ClientState {
                     };
                     // A present outside a tick, such as an expose, owes this tick nothing.
                     window.take_frame_owed();
-                    window.refresh(RequestFrameOptions {
-                        require_presentation: false,
-                        force_render: false,
-                        signal_at: PlatformFrameSignal::capture(|| instant),
-                        signal_source: FrameRequestSource::LocalSchedule,
-                    });
+                    window.refresh(refresh_frame_options(
+                        instant,
+                        window.present_retry_at(),
+                        Instant::now(),
+                    ));
                     client.process_x11_events(&xcb_connection).log_err();
 
                     // A present asks for the next tick, as a Wayland frame callback does.
-                    let presented = window.take_frame_owed();
-                    let again = {
+                    let frame_owed = window.take_frame_owed();
+                    let retry_at = window.present_retry_at();
+                    let (again, retry_only) = {
                         let mut state = client.0.borrow_mut();
-                        state.windows.get_mut(&x_window).is_some_and(|window_ref| {
-                            finish_refresh_tick(
-                                &mut window_ref.refresh_demand,
-                                &mut window_ref.refresh_state,
-                                timer,
-                                presented,
-                            )
-                        })
+                        let Some(window_ref) = state.windows.get_mut(&x_window) else {
+                            return calloop::timer::TimeoutAction::Drop;
+                        };
+                        let again = finish_refresh_tick(
+                            &mut window_ref.refresh_demand,
+                            &mut window_ref.refresh_state,
+                            timer,
+                            frame_owed,
+                            retry_at.is_some(),
+                        );
+                        (again, window_ref.refresh_demand.retry_only)
                     };
-                    refresh_timeout_action(again, instant, Instant::now(), refresh_rate)
+                    refresh_timeout_action(
+                        again,
+                        retry_at.filter(|_| retry_only),
+                        instant,
+                        Instant::now(),
+                        refresh_rate,
+                    )
                 }
             })
             .expect("Failed to initialize window refresh timer")
@@ -3743,9 +3796,9 @@ mod tests {
         let first = demand.start();
         assert!(demand.begin_tick(first));
         // The first paint presents, so one more tick follows it.
-        assert!(demand.end_tick(first, true));
+        assert!(demand.end_tick(first, true, false));
         assert!(demand.begin_tick(first));
-        assert!(!demand.end_tick(first, false));
+        assert!(!demand.end_tick(first, false, false));
         assert_eq!(demand.timer, None);
         assert!(!demand.requested);
     }
@@ -3755,7 +3808,7 @@ mod tests {
         let mut demand = RefreshDemand::default();
         let first = demand.start();
         assert!(demand.begin_tick(first));
-        assert!(!demand.end_tick(first, false));
+        assert!(!demand.end_tick(first, false, false));
         let woken = demand.request();
         assert!(woken.is_some_and(|woken| woken != first));
         // Further demand before the tick rides the timer already armed.
@@ -3769,11 +3822,11 @@ mod tests {
         let timer = demand.start();
         assert!(demand.begin_tick(timer));
         assert_eq!(demand.request(), None);
-        assert!(demand.end_tick(timer, false));
+        assert!(demand.end_tick(timer, false, false));
         // Demand before a tick is served by that tick, which then parks.
         assert_eq!(demand.request(), None);
         assert!(demand.begin_tick(timer));
-        assert!(!demand.end_tick(timer, false));
+        assert!(!demand.end_tick(timer, false, false));
         assert_eq!(demand.timer, None);
     }
 
@@ -3786,10 +3839,10 @@ mod tests {
         let new = demand.start();
         assert_ne!(old, new);
         assert!(!demand.begin_tick(old));
-        assert!(!demand.end_tick(old, true));
+        assert!(!demand.end_tick(old, true, false));
         assert_eq!(demand.timer, Some(new));
         assert!(demand.begin_tick(new));
-        assert!(demand.end_tick(new, true));
+        assert!(demand.end_tick(new, true, false));
     }
 
     #[test]
@@ -3808,16 +3861,16 @@ mod tests {
         let mut demand = RefreshDemand::default();
         let first = demand.start();
         assert!(demand.begin_tick(first));
-        assert!(!demand.end_tick(first, false));
+        assert!(!demand.end_tick(first, false, false));
         assert_eq!(demand.timer, None);
         // Recovery triggered during an Expose draw wakes the parked timer once.
         let recovery = demand.request().expect("recovery must arm a fresh timer");
         assert_ne!(recovery, first);
         assert!(demand.begin_tick(recovery));
         // The recovery tick presents a frame, so one follow-up tick settles and parks.
-        assert!(demand.end_tick(recovery, true));
+        assert!(demand.end_tick(recovery, true, false));
         assert!(demand.begin_tick(recovery));
-        assert!(!demand.end_tick(recovery, false));
+        assert!(!demand.end_tick(recovery, false, false));
         assert_eq!(demand.timer, None);
     }
 
@@ -3844,7 +3897,13 @@ mod tests {
             event_loop_token: Some(token_a),
         });
         assert!(demand.begin_tick(first));
-        assert!(finish_refresh_tick(&mut demand, &mut state, first, true));
+        assert!(finish_refresh_tick(
+            &mut demand,
+            &mut state,
+            first,
+            true,
+            false
+        ));
         assert!(matches!(
             state,
             Some(RefreshState::PeriodicRefresh {
@@ -3860,7 +3919,13 @@ mod tests {
             refresh_rate,
             event_loop_token: Some(token_b),
         });
-        assert!(!finish_refresh_tick(&mut demand, &mut state, first, false));
+        assert!(!finish_refresh_tick(
+            &mut demand,
+            &mut state,
+            first,
+            false,
+            false
+        ));
         assert!(matches!(
             state,
             Some(RefreshState::PeriodicRefresh {
@@ -3871,7 +3936,13 @@ mod tests {
 
         // Live idle tick parks and clears the stored token so drop will not remove it twice.
         assert!(demand.begin_tick(second));
-        assert!(!finish_refresh_tick(&mut demand, &mut state, second, false));
+        assert!(!finish_refresh_tick(
+            &mut demand,
+            &mut state,
+            second,
+            false,
+            false
+        ));
         assert!(matches!(
             state,
             Some(RefreshState::PeriodicRefresh {
@@ -3886,10 +3957,17 @@ mod tests {
         let rate = Duration::from_millis(16);
         let origin = Instant::now();
         assert!(matches!(
-            refresh_timeout_action(false, origin, origin + Duration::from_millis(20), rate),
+            refresh_timeout_action(
+                false,
+                None,
+                origin,
+                origin + Duration::from_millis(20),
+                rate
+            ),
             calloop::timer::TimeoutAction::Drop
         ));
-        let action = refresh_timeout_action(true, origin, origin + Duration::from_millis(20), rate);
+        let action =
+            refresh_timeout_action(true, None, origin, origin + Duration::from_millis(20), rate);
         assert!(matches!(
             action,
             calloop::timer::TimeoutAction::ToInstant(next) if next == origin + Duration::from_millis(32)
@@ -3897,14 +3975,28 @@ mod tests {
     }
 }
 
+fn refresh_frame_options(
+    instant: Instant,
+    retry_at: Option<Instant>,
+    now: Instant,
+) -> RequestFrameOptions {
+    RequestFrameOptions {
+        require_presentation: retry_at.is_some_and(|deadline| deadline <= now),
+        force_render: false,
+        signal_at: PlatformFrameSignal::capture(|| instant),
+        signal_source: FrameRequestSource::LocalSchedule,
+    }
+}
+
 fn finish_refresh_tick(
     refresh_demand: &mut RefreshDemand,
     refresh_state: &mut Option<RefreshState>,
     timer: u64,
-    presented: bool,
+    frame_owed: bool,
+    retry_pending: bool,
 ) -> bool {
     let live = refresh_demand.timer == Some(timer);
-    let again = refresh_demand.end_tick(timer, presented);
+    let again = refresh_demand.end_tick(timer, frame_owed, retry_pending);
     if live
         && !again
         && let Some(RefreshState::PeriodicRefresh {
@@ -3917,14 +4009,273 @@ fn finish_refresh_tick(
     again
 }
 
+#[cfg(test)]
+mod present_retry_tests {
+    use super::super::window::{FrameWake, PresentState, run_draw_pass, run_expose};
+    use super::*;
+    use gpui::{
+        AppContext, Context, FrameFeedbackEvent, Hitbox, HitboxBehavior, IntoElement, Render,
+        Styled, TestAppContext, Window, canvas, point, size,
+    };
+    use std::cell::Cell;
+
+    const RATE: Duration = Duration::from_micros(16_667);
+
+    #[derive(Default)]
+    struct RefreshHarness {
+        demand: RefCell<RefreshDemand>,
+        present: RefCell<PresentState>,
+        attempts: Cell<usize>,
+    }
+
+    impl RefreshHarness {
+        fn submit(&self, now: Instant, presented: bool) {
+            run_draw_pass(
+                &self.present,
+                |state| {
+                    if !state.can_present(|| now) {
+                        return state.retry_at().map(FrameWake::Retry);
+                    }
+                    self.attempts.set(self.attempts.get() + 1);
+                    state.finish(presented, false, || now)
+                },
+                |wake| {
+                    assert!(self.present.try_borrow().is_ok());
+                    let FrameWake::Retry(deadline) = wake else {
+                        unreachable!()
+                    };
+                    assert_eq!(self.present.borrow().retry_at(), Some(deadline));
+                    self.demand.borrow_mut().request_retry();
+                },
+            );
+        }
+
+        fn tick(
+            &self,
+            timer: u64,
+            now: Instant,
+            request_frame: impl FnOnce(RequestFrameOptions),
+        ) -> Option<Instant> {
+            assert!(self.demand.borrow_mut().begin_tick(timer));
+            self.present.borrow_mut().take_presented();
+            let retry_at = self.present.borrow().retry_at();
+            request_frame(refresh_frame_options(now, retry_at, now));
+            let mut demand = self.demand.borrow_mut();
+            let mut present = self.present.borrow_mut();
+            let frame_owed = present.take_presented();
+            let retry_at = present.retry_at();
+            let again = finish_refresh_tick(
+                &mut demand,
+                &mut None,
+                timer,
+                frame_owed,
+                retry_at.is_some(),
+            );
+            match refresh_timeout_action(
+                again,
+                retry_at.filter(|_| demand.retry_only),
+                now,
+                now + Duration::from_nanos(1),
+                RATE,
+            ) {
+                calloop::timer::TimeoutAction::ToInstant(next) => Some(next),
+                calloop::timer::TimeoutAction::Drop => None,
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    struct Surface {
+        left: Pixels,
+        painted: Rc<RefCell<Option<(u64, Hitbox)>>>,
+    }
+
+    impl Render for Surface {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let left = self.left;
+            let painted = self.painted.clone();
+            canvas(
+                move |_, window, _| {
+                    window.insert_hitbox(
+                        Bounds::new(point(left, Pixels::ZERO), size(px(40.), px(40.))),
+                        HitboxBehavior::Normal,
+                    )
+                },
+                move |_, hitbox, window, _| {
+                    painted.replace(Some((window.current_draw_id().unwrap(), hitbox)));
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn parked_expose_timeout_retries_same_draw_with_frozen_hitboxes(cx: &mut TestAppContext) {
+        let now = Instant::now();
+        let refresh = RefreshHarness::default();
+        let timer = refresh.demand.borrow_mut().start();
+        assert_eq!(refresh.tick(timer, now, |_| {}), None);
+        let painted = Rc::new(RefCell::new(None));
+        let handle = cx.add_window(|_, _| Surface {
+            left: px(0.),
+            painted: painted.clone(),
+        });
+        let native = cx.test_window(handle.into());
+        native.enable_frame_feedback();
+        let submitted = Rc::new(Cell::new(None));
+        let _subscription = handle
+            .update(cx, |_, window, cx| {
+                let submitted = submitted.clone();
+                window
+                    .observe_frame_feedback(cx, move |event, _, _| {
+                        if let FrameFeedbackEvent::Submitted { draw_id, .. } = event {
+                            submitted.set(Some(draw_id));
+                        }
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+        let expose = || {
+            native.simulate_frame_request(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+        };
+        expose();
+        let (original_draw, original_hit) = painted.borrow().clone().unwrap();
+        assert_eq!(submitted.get(), Some(original_draw));
+        handle
+            .update(cx, |view, _, _| {
+                view.left = px(100.);
+            })
+            .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx);
+        })
+        .unwrap();
+        let (pending_draw, pending_hit) = painted.borrow().clone().unwrap();
+        assert_ne!(pending_draw, original_draw);
+
+        native.skip_next_present();
+        run_expose(
+            &refresh.present,
+            PresentState::request_exposed_pixels,
+            || {
+                expose();
+                refresh.submit(now, false);
+            },
+        );
+        assert_eq!(submitted.get(), Some(original_draw));
+        let check_hits = |cx: &mut TestAppContext, old, new| {
+            handle
+                .update(cx, |_, window, _| {
+                    assert_eq!(
+                        original_hit.is_hovered_at(point(px(10.), px(10.)), window),
+                        old
+                    );
+                    assert_eq!(
+                        pending_hit.is_hovered_at(point(px(110.), px(10.)), window),
+                        new
+                    );
+                })
+                .unwrap();
+        };
+        check_hits(cx, true, false);
+
+        let timer = refresh
+            .demand
+            .borrow()
+            .timer
+            .expect("Expose timeout must arm a parked refresh timer");
+        let deadline = refresh
+            .present
+            .borrow()
+            .retry_at()
+            .expect("paced Expose retry");
+        assert_eq!(deadline, now + RATE);
+        refresh.submit(now + RATE / 2, false);
+        assert_eq!(refresh.attempts.get(), 1);
+        let next = refresh
+            .tick(timer, deadline, |options| {
+                native.simulate_frame_request(options);
+                refresh.submit(deadline, submitted.get() == Some(pending_draw));
+            })
+            .unwrap();
+        assert_eq!(submitted.get(), Some(pending_draw));
+        check_hits(cx, false, true);
+        assert_eq!(refresh.tick(timer, next, |_| {}), None);
+    }
+
+    #[test]
+    fn repeated_timeouts_back_off_park_and_reset_on_success() {
+        let refresh = RefreshHarness::default();
+        let timer = refresh.demand.borrow_mut().start();
+        let mut now = Instant::now();
+        for (attempt, factor) in [1, 1, 2, 4, 8, 16].into_iter().enumerate() {
+            let next = refresh.tick(timer, now, |_| refresh.submit(now, false));
+            assert_eq!(next, Some(now + RATE * factor));
+            if factor > 1 {
+                refresh.submit(now + RATE / 2, false);
+            }
+            assert_eq!(refresh.attempts.get(), attempt + 1);
+            now = next.unwrap();
+        }
+        assert_eq!(
+            refresh.tick(timer, now, |_| refresh.submit(now, false)),
+            None
+        );
+        assert_eq!(refresh.attempts.get(), 7);
+        assert!(refresh.demand.borrow().timer.is_none());
+        assert!(refresh.present.borrow().retry_at().is_none());
+        refresh.submit(now + RATE, false);
+        assert_eq!(refresh.attempts.get(), 7);
+
+        // Expose during the parked cooldown can still arm exactly one attempt.
+        let exposed_at = now + RATE;
+        run_expose(
+            &refresh.present,
+            PresentState::request_exposed_pixels,
+            || {
+                refresh.submit(exposed_at, false);
+            },
+        );
+        let timer = refresh.demand.borrow().timer.unwrap();
+        let deadline = refresh.present.borrow().retry_at().unwrap();
+        assert_eq!(deadline, now + RATE * 32);
+        assert_eq!(
+            refresh.tick(timer, deadline, |_| refresh.submit(deadline, false)),
+            None
+        );
+        assert_eq!(refresh.attempts.get(), 8);
+
+        now = deadline + RATE * 32;
+        let timer = refresh.demand.borrow_mut().request().unwrap();
+        let next = refresh
+            .tick(timer, now, |_| refresh.submit(now, true))
+            .unwrap();
+        assert_eq!(refresh.present.borrow().retry_at(), None);
+        assert_eq!(refresh.attempts.get(), 9);
+        assert_eq!(
+            refresh.tick(timer, next, |_| refresh.submit(next, false)),
+            Some(next + RATE),
+        );
+        assert!(refresh.demand.borrow().retry_only);
+    }
+}
+
 fn refresh_timeout_action(
     again: bool,
+    retry_at: Option<Instant>,
     mut instant: Instant,
     now: Instant,
     refresh_rate: Duration,
 ) -> calloop::timer::TimeoutAction {
     if !again {
         return calloop::timer::TimeoutAction::Drop;
+    }
+    if let Some(deadline) = retry_at {
+        return calloop::timer::TimeoutAction::ToInstant(deadline.max(now));
     }
     while instant < now {
         instant += refresh_rate;

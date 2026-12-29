@@ -17,8 +17,8 @@ workspace = true
 
 [features]
 default = ["image", "extra-image-formats", "font-kit", "wayland", "x11"]
-# DDS, OpenEXR, farbfeld, HDR, QOI and TGA decoding, with rayon for parallel decoders.
 image = ["dep:image"]
+# DDS, OpenEXR, farbfeld, HDR, QOI and TGA decoding, with rayon for parallel decoders.
 extra-image-formats = ["image", "image/dds", "image/exr", "image/ff", "image/hdr", "image/qoi", "image/rayon", "image/tga"]
 test-support = [
     "headless-renderer",

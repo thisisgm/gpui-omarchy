@@ -2792,7 +2792,9 @@ impl Window {
                 }
 
                 let should_draw = invalidator.is_dirty() || force_render;
-                let needs_present = request_frame_options.require_presentation
+                #[cfg(feature = "profiler")]
+                let retrying_present = needs_present.get() == PendingPresentation::Deferred;
+                let should_present = request_frame_options.require_presentation
                     || needs_present.get().is_pending()
                     || scene_animation_interval.get().is_some()
                     || sustain_present;
@@ -2821,7 +2823,7 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present {
+                } else if should_present {
                     handle
                         .update(&mut cx, |_, window, cx| {
                             window.tick_scene_animations(cx);
@@ -2862,7 +2864,11 @@ impl Window {
                     invalidator.wake_platform();
                 }
                 #[cfg(feature = "profiler")]
-                if !should_draw && !first_draw {
+                if !should_draw
+                    && !first_draw
+                    && !retrying_present
+                    && needs_present.get() != PendingPresentation::Deferred
+                {
                     profiler::journal::record_frame_skipped(
                         window_id,
                         Instant::now(),
@@ -8186,15 +8192,16 @@ impl Window {
         });
     }
 
-    /// Requests removal of every tile of an image. Tiles still referenced by the current
-    /// or pending scene stay resident until a later draw stops using them.
+    /// Immediately removes every tile of an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
-        self.image_atlas_cache.request_drop(
-            &data,
-            self.sprite_atlas.as_ref(),
-            &self.rendered_frame.painted_images,
-            &self.next_frame.painted_images,
-        );
+        if self
+            .image_atlas_cache
+            .drop_now(&data, self.sprite_atlas.as_ref())
+            && self.needs_present.get() == PendingPresentation::Deferred
+        {
+            // The deferred scene can still reference a tile whose slot is now free.
+            self.refresh();
+        }
 
         Ok(())
     }
@@ -11866,6 +11873,66 @@ mod tests {
                 .expect("completed no-render boundary");
             assert!(signal_index < skip_index);
         }
+    }
+
+    #[cfg(feature = "profiler")]
+    #[gpui::test]
+    fn test_deferred_presentation_retries_without_redraw_and_journals_once(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::profiler::journal::{
+            self, ForegroundJournalEntry as Entry, FrameSkipReason, IntervalBoundary as Boundary,
+        };
+
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let handle = cx.add_window(|_, _| EmptyView);
+        let native = cx.test_window(handle.into());
+        let request = || {
+            native.simulate_frame_request(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+        };
+        request();
+        let draw_id = |cx: &mut TestAppContext| {
+            cx.update_window(handle.into(), |_, window, _| window.rendered_frame.frame_id)
+                .unwrap()
+        };
+        let (journal, _guard) = journal::install_test_foreground_journal(64, 4);
+        let mut collector = journal.collector();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx);
+        })
+        .unwrap();
+        let pending_draw = draw_id(cx);
+        collector.collect_unseen();
+        let no_render = |entry: &Entry| {
+            matches!(entry, Entry::Boundary(Boundary::FrameSkipped(skip))
+                if skip.reason == FrameSkipReason::NoRenderNeeded)
+        };
+        native.skip_next_present();
+        request();
+        let failed = collector.collect_unseen().entries;
+        assert_eq!(failed.iter().filter(|entry| matches!(entry,
+            Entry::PresentationDeferred { window_id, .. } if *window_id == handle.window_id()
+        )).count(), 1);
+        assert!(!failed.iter().any(no_render));
+
+        request();
+        let recovered = collector.collect_unseen().entries;
+        assert_eq!(
+            recovered
+                .iter()
+                .filter(|entry| matches!(entry,
+                    Entry::Boundary(Boundary::Presented(presented))
+                        if presented.frame.window_id == handle.window_id()
+                ))
+                .count(),
+            1
+        );
+        assert!(!recovered.iter().any(no_render));
+        assert_eq!(draw_id(cx), pending_draw);
     }
 
     #[cfg(feature = "profiler")]
@@ -17536,7 +17603,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_drop_image_survives_repaint_until_inactive(cx: &mut TestAppContext) {
+    fn test_drop_image_evicts_a_painted_image_at_once(cx: &mut TestAppContext) {
         let image = make_test_render_image(2, 8, 8);
         let frame_index = Rc::new(Cell::new(0usize));
 
@@ -17556,23 +17623,16 @@ mod tests {
 
         cx.update(|window, _| window.drop_image(image.clone()).unwrap());
         assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
-        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 1)));
 
         view.update(cx, |_, cx| cx.notify());
         cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)));
-
-        view.update(cx, |view, cx| {
-            view.image = None;
-            cx.notify();
-        });
-        cx.update(|window, cx| window.draw(cx));
-        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)));
     }
 
     #[gpui::test]
-    fn test_app_drop_image_with_none_reaches_current_window_and_preserves_cached_paint(
+    fn test_app_drop_image_with_none_reaches_current_window_and_evicts_cached_paint(
         cx: &mut TestAppContext,
     ) {
         let image = make_test_render_image(1, 8, 8);
@@ -17597,12 +17657,12 @@ mod tests {
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         cx.update(|_, cx| cx.drop_image(image.clone(), None));
-        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |_, cx| cx.notify());
         cx.update(|window, cx| window.draw(cx));
         assert_eq!(child_render_count.get(), 1);
-        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |view, cx| {
             view.cached_child = None;
@@ -17611,6 +17671,62 @@ mod tests {
         cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
         drop(image);
+    }
+
+    #[gpui::test]
+    fn test_bulk_drop_evicts_painted_images_in_linear_work(cx: &mut TestAppContext) {
+        const N: usize = 1_024;
+        struct BulkImages(Rc<std::cell::RefCell<Vec<Arc<RenderImage>>>>);
+        impl Render for BulkImages {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let images = self.0.clone();
+                crate::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        for image in images.borrow().iter() {
+                            window
+                                .paint_image(
+                                    bounds,
+                                    bounds,
+                                    Corners::default(),
+                                    Arc::clone(image),
+                                    0,
+                                    false,
+                                )
+                                .unwrap();
+                        }
+                    },
+                )
+                .size(px(8.))
+            }
+        }
+        let images = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let window = cx.add_window(|_, _| BulkImages(images.clone()));
+        for count in [N, N / 2] {
+            images
+                .borrow_mut()
+                .extend((0..count).map(|_| make_test_render_image(1, 8, 8)));
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx);
+                assert_eq!(window.rendered_frame.painted_images.len(), count);
+                let (live, drops, prunes) = window.image_atlas_cache.drop_stats();
+                assert_eq!(live, count);
+                let mut remaining = 0;
+                for image in images.take() {
+                    let key = crate::RenderImageParams { image_id: image.id, frame_index: 0 };
+                    assert!(window.has_atlas_key(&key.into()));
+                    window.drop_image(image).unwrap();
+                    remaining += usize::from(window.has_atlas_key(&key.into()));
+                }
+                let (live, drop_work, prune_work) = window.image_atlas_cache.drop_stats();
+                assert_eq!(
+                    (remaining, live, drop_work - drops, prune_work - prunes),
+                    (0, 0, 2 * count, 0),
+                    "bulk clear must evict each tile and retire its weak entry with two direct probes",
+                );
+            }).unwrap();
+        }
     }
 
     #[gpui::test]
