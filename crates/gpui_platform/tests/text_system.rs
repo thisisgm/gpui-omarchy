@@ -214,17 +214,27 @@ fn rtl_word_keeps_cluster_order_across_font_changes() -> Result<()> {
         ..font("IBM Plex Sans")
     })?;
     for (text, expected) in [
-        ("אבأ", &[4, 2, 0][..]),
-        ("אבأגד 13", &[11, 12, 10, 8, 6, 4, 2, 0]),
-        ("ab אבأגד", &[0, 1, 2, 11, 9, 7, 5, 3]),
+        ("\u{5d0}\u{5d1}\u{623}", &[4, 2, 0][..]),
+        (
+            "\u{5d0}\u{5d1}\u{623}\u{5d2}\u{5d3} 13",
+            &[11, 12, 10, 8, 6, 4, 2, 0],
+        ),
+        (
+            "ab \u{5d0}\u{5d1}\u{623}\u{5d2}\u{5d3}",
+            &[0, 1, 2, 11, 9, 7, 5, 3],
+        ),
     ] {
         let runs = [FontRun {
             len: text.len(),
             font_id,
         }];
         let layout = system.layout_line(text, px(16.), &runs);
-        let hebrew = layout.font_id_for_index(text.find('א').unwrap()).unwrap();
-        let arabic = layout.font_id_for_index(text.find('أ').unwrap()).unwrap();
+        let hebrew = layout
+            .font_id_for_index(text.find('\u{5d0}').unwrap())
+            .unwrap();
+        let arabic = layout
+            .font_id_for_index(text.find('\u{623}').unwrap())
+            .unwrap();
         assert_ne!(hebrew, arabic);
         assert_visual_cluster_order(&layout);
         let mut indices = Vec::new();
@@ -236,6 +246,63 @@ fn rtl_word_keeps_cluster_order_across_font_changes() -> Result<()> {
         assert_eq!(indices, expected, "{text:?}");
     }
     Ok(())
+}
+
+fn assert_single_row_rtl_carets(wrap: Option<Pixels>, clamp: Option<usize>) -> Result<()> {
+    let system = std::sync::Arc::new(CosmicTextSystem::new_without_system_fonts("IBM Plex Sans"));
+    system.add_fonts(vec![
+        Cow::Borrowed(IBM_PLEX),
+        Cow::Borrowed(NOTO_ARABIC),
+        Cow::Borrowed(NOTO_HEBREW),
+    ])?;
+    let system = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(system)));
+    let text = "\u{5d0}\u{5d1}\u{623}";
+    let runs = [gpui::TextRun {
+        len: text.len(),
+        font: Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "Noto Sans Arabic".into(),
+                "Noto Sans Hebrew".into(),
+            ])),
+            ..font("IBM Plex Sans")
+        },
+        ..gpui::TextRun::default()
+    }];
+    let lines = system.shape_text(text.into(), px(16.), &runs, wrap, clamp)?;
+    let [line] = lines.as_slice() else {
+        panic!("expected one hard line")
+    };
+    assert_eq!(line.row_count(), 1);
+    let placed = line.placed(px(18.), gpui::TextAlign::Left, px(200.));
+    let left = gpui::point(px(-1.), px(1.));
+    let right = gpui::point(line.content_width() + px(1.), px(1.));
+    assert_eq!(
+        (
+            placed.index_for_position(left),
+            placed.index_for_position(right),
+            placed.closest_index_for_position(left),
+            placed.closest_index_for_position(right),
+            placed.position_for_index(6, gpui::WrapAffinity::Upstream),
+        ),
+        (
+            Err(6),
+            Err(0),
+            Err(6),
+            Err(0),
+            Some(gpui::point(px(0.), px(0.)))
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn r2_unwrapped_rtl_caret_edges() -> Result<()> {
+    assert_single_row_rtl_carets(None, None)
+}
+
+#[test]
+fn r2_clamped_rtl_caret_edges() -> Result<()> {
+    assert_single_row_rtl_carets(Some(px(200.)), Some(1))
 }
 
 #[test]

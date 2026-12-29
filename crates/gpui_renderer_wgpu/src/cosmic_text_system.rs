@@ -1484,9 +1484,11 @@ impl CosmicTextSystemState {
         for run in font_runs {
             let run_end = offs + run.len;
 
-            if previous_font != Some(run.font_id) {
+            if previous_font != Some(run.font_id)
+                && let Some(font) = self.current_font(run.font_id)
+            {
                 previous_font = Some(run.font_id);
-                let metrics = self.loaded_font(run.font_id).font.metrics();
+                let metrics = font.font.metrics();
                 if metrics.units_per_em > 0 {
                     let upem = f32::from(metrics.units_per_em);
                     max_ascent = max_ascent.max(f32::from(font_size) * (metrics.ascent / upem));
@@ -3681,21 +3683,20 @@ mod tests {
 
                     let left = line.position_for_index(trailing, line_height).unwrap();
                     let right = line.position_for_index(3, line_height).unwrap();
-                    for (position, expected) in [
-                        (left, Ok(trailing)),
-                        (point(Pixels::ZERO, left.y), Ok(trailing)),
-                        (point(right.x + px(0.1), right.y), Ok(3)),
-                        (point(width - px(0.1), right.y), Ok(text.len())),
-                        (point(width, right.y), Err(text.len())),
-                        (point(width + px(0.1), right.y), Err(text.len())),
+                    // The last leading digit has the rightmost directional caret.
+                    for (position, expected_layout, expected_line) in [
+                        (left, trailing, Ok(trailing)),
+                        (point(Pixels::ZERO, left.y), trailing, Ok(trailing)),
+                        (point(right.x + px(0.1), right.y), 3, Ok(3)),
+                        (point(width - px(0.1), right.y), text.len(), Ok(3)),
+                        (point(width, right.y), text.len(), Err(3)),
+                        (point(width + px(0.1), right.y), text.len(), Err(3)),
                     ] {
                         let layout_hit = layout.closest_index_for_x(position.x);
                         let line_hit = line.closest_index_for_position(position, line_height);
-                        if layout_hit != expected.unwrap_or_else(|index| index)
-                            || line_hit != expected
-                        {
+                        if layout_hit != expected_layout || line_hit != expected_line {
                             edge_misses.push(format!(
-                                "{script}, width {wrap_width:?}, x {:?}: layout {layout_hit}, line {line_hit:?}, expected {expected:?}",
+                                "{script}, width {wrap_width:?}, x {:?}: layout {layout_hit}, expected {expected_layout}, line {line_hit:?}, expected {expected_line:?}",
                                 position.x
                             ));
                         }
@@ -3711,8 +3712,8 @@ mod tests {
                         Pixels::ZERO
                     };
                     assert_eq!(caret.y, row_y, "{text}");
-                    // Wrapped RTL carets sit on the right edge of their glyph.
-                    let dx = if wrapped && index == 5 {
+                    // RTL carets sit on the right edge of their glyph.
+                    let dx = if index == 5 {
                         assert_eq!(
                             line.closest_index_for_position(
                                 point(caret.x + px(0.1), caret.y),

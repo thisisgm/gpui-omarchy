@@ -52,9 +52,11 @@ fn reflow(case: &&str, cx: &mut BenchAppContext) {
     let word = match case.trim_start_matches("cold-") {
         "label" => "Repeated label",
         "ascii" => "cafe au lait ",
-        "accented" => "café au lait ",
+        "accented" => "caf\u{e9} au lait ",
         "combining" => "cafe\u{301} au lait ",
-        "cjk" => "春眠不覺曉處處聞啼鳥夜來風",
+        "cjk" => {
+            "\u{6625}\u{7720}\u{4e0d}\u{89ba}\u{66c9}\u{8655}\u{8655}\u{805e}\u{557c}\u{9ce5}\u{591c}\u{4f86}\u{98a8}"
+        }
         _ => unreachable!(),
     };
     let text = SharedString::from(word.repeat(if *case == "cold-label" { 1 } else { 256 }));

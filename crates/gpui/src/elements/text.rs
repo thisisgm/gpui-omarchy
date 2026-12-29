@@ -1539,6 +1539,7 @@ impl Element for InteractiveText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Styled as _;
 
     #[crate::test]
     fn text_measurement_depends_only_on_its_inputs(cx: &mut crate::TestAppContext) {
@@ -1609,6 +1610,63 @@ mod tests {
             let mut changed = TextLayout::default().measurement("Other text".into(), None, window);
             assert!(!changed.reuse_measurement(&mut next));
         });
+    }
+
+    fn clamped_ellipsis_lines(
+        text: &str,
+        clamp: usize,
+        nowrap: bool,
+        cx: &mut crate::VisualTestContext,
+    ) -> Vec<SharedString> {
+        use crate::ParentElement as _;
+
+        let mut parent = crate::div()
+            .w(crate::px(200.))
+            .line_clamp(clamp)
+            .text_ellipsis();
+        if nowrap {
+            parent = parent.whitespace_nowrap();
+        }
+        let text = StyledText::new(text);
+        let layout = text.layout().clone();
+        cx.draw(
+            Point::default(),
+            crate::size(crate::px(200.), crate::px(100.)),
+            |_, _| parent.child(text),
+        );
+        layout
+            .0
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .map(|line| line.text.clone())
+            .collect()
+    }
+
+    #[crate::test]
+    fn r2_wrapped_ellipsis_requires_hidden_content(cx: &mut crate::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        let actual = ["hello\n", "hello\r\n", "hello\nworld"]
+            .map(|text| clamped_ellipsis_lines(text, 1, false, cx));
+        assert_eq!(
+            actual,
+            [
+                vec![SharedString::from("hello")],
+                vec![SharedString::from("hello")],
+                vec![SharedString::from("hello\u{2026}")]
+            ]
+        );
+    }
+
+    #[crate::test]
+    fn r2_nowrap_ellipsis_requires_hidden_content(cx: &mut crate::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        assert_eq!(
+            clamped_ellipsis_lines("a\nb\n", 2, true, cx),
+            vec![SharedString::from("a"), SharedString::from("b")]
+        );
     }
 
     #[test]

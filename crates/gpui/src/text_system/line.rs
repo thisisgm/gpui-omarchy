@@ -1,7 +1,8 @@
 use crate::{
-    App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, PlacedLine, Point, PrecisePixels,
-    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, TextTrim,
-    UnderlineStyle, Window, WrappedLineLayout, black, fill, point, size, underline_y_offset,
+    App, Bounds, ContentMask, DevicePixels, Half, Hsla, LineLayout, Pixels, PlacedLine, Point,
+    PrecisePixels, RenderGlyphParams, Result, ScaledPixels, ShapedGlyph, SharedString,
+    StrikethroughStyle, TextAlign, TextTrim, UnderlineStyle, Window, WrappedLineLayout, black,
+    fill, point, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -643,14 +644,32 @@ fn paint_line(
             window.set_text_fade_row(bounds);
             window.record_text_row(record, bounds);
             let content_mask = window.snapped_content_mask();
+            let scale = window.scale_factor();
+            let cull_glyph_runs = !bounds.scale(scale).intersects(&content_mask.bounds)
+                && window.can_cull_glyph_runs();
             let mut current_underline = None;
             let mut current_strikethrough = None;
-            let mut max_glyph_size = size(Pixels::ZERO, Pixels::ZERO);
             let mut run_start = 0;
             let mut run_end = 0;
             let mut color = black();
             for (font_id, glyphs) in row.runs() {
-                max_glyph_size = text_system.bounding_box(font_id, layout.font_size).size;
+                let skip_glyphs = cull_glyph_runs
+                    && cull_glyph_run(
+                        window,
+                        glyphs,
+                        placed.origin + baseline_offset,
+                        start_x,
+                        text_system.bounding_box(font_id, layout.font_size),
+                        layout.font_size,
+                        content_mask,
+                    );
+                if skip_glyphs
+                    && !decoration_runs
+                        .iter()
+                        .any(|run| run.underline.is_some() || run.strikethrough.is_some())
+                {
+                    continue;
+                }
                 for glyph in glyphs {
                     let glyph_origin = point(
                         placed.origin.x + (glyph.position.x - start_x),
@@ -723,9 +742,8 @@ fn paint_line(
                     if let Some((mut underline_origin, underline_style, underline_range)) =
                         finished_underline
                     {
-                        if underline_origin.x == glyph_origin.x {
-                            underline_origin.x -= max_glyph_size.width.half();
-                        };
+                        underline_origin.x =
+                            decoration_start(underline_origin.x, glyph_origin.x, layout.font_size);
                         paint_underline(
                             underline_range,
                             underline_origin,
@@ -738,9 +756,11 @@ fn paint_line(
                     if let Some((mut strikethrough_origin, strikethrough_style)) =
                         finished_strikethrough
                     {
-                        if strikethrough_origin.x == glyph_origin.x {
-                            strikethrough_origin.x -= max_glyph_size.width.half();
-                        };
+                        strikethrough_origin.x = decoration_start(
+                            strikethrough_origin.x,
+                            glyph_origin.x,
+                            layout.font_size,
+                        );
                         window.paint_strikethrough(
                             strikethrough_origin,
                             glyph_origin.x - strikethrough_origin.x,
@@ -748,29 +768,31 @@ fn paint_line(
                         );
                     }
 
-                    let origin =
-                        glyph_origin + baseline_offset + point(Pixels::ZERO, glyph.position.y);
-                    let painted = if glyph.is_emoji {
-                        window.paint_emoji_in_mask(
-                            origin,
-                            font_id,
-                            glyph.id,
-                            layout.font_size,
-                            content_mask,
-                        )
-                    } else {
-                        window.paint_glyph_in_mask(
-                            origin,
-                            font_id,
-                            glyph.id,
-                            layout.font_size,
-                            color,
-                            content_mask,
-                        )
-                    };
-                    if painted.is_err() {
-                        window.exit_text_unit(unit);
-                        return painted;
+                    if !skip_glyphs {
+                        let origin =
+                            glyph_origin + baseline_offset + point(Pixels::ZERO, glyph.position.y);
+                        let painted = if glyph.is_emoji {
+                            window.paint_emoji_in_mask(
+                                origin,
+                                font_id,
+                                glyph.id,
+                                layout.font_size,
+                                content_mask,
+                            )
+                        } else {
+                            window.paint_glyph_in_mask(
+                                origin,
+                                font_id,
+                                glyph.id,
+                                layout.font_size,
+                                color,
+                                content_mask,
+                            )
+                        };
+                        if painted.is_err() {
+                            window.exit_text_unit(unit);
+                            return painted;
+                        }
                     }
                 }
             }
@@ -778,9 +800,8 @@ fn paint_line(
             if let Some((mut underline_start, underline_style, underline_range)) =
                 current_underline.take()
             {
-                if last_line_end_x == underline_start.x {
-                    underline_start.x -= max_glyph_size.width.half()
-                };
+                underline_start.x =
+                    decoration_start(underline_start.x, last_line_end_x, layout.font_size);
                 paint_underline(
                     underline_range,
                     underline_start,
@@ -793,9 +814,8 @@ fn paint_line(
             if let Some((mut strikethrough_start, strikethrough_style)) =
                 current_strikethrough.take()
             {
-                if last_line_end_x == strikethrough_start.x {
-                    strikethrough_start.x -= max_glyph_size.width.half()
-                };
+                strikethrough_start.x =
+                    decoration_start(strikethrough_start.x, last_line_end_x, layout.font_size);
                 window.paint_strikethrough(
                     strikethrough_start,
                     last_line_end_x - strikethrough_start.x,
@@ -806,6 +826,69 @@ fn paint_line(
         }
         Ok(())
     })
+}
+
+fn decoration_start(start: Pixels, end: Pixels, font_size: Pixels) -> Pixels {
+    if start == end {
+        start - font_size.half()
+    } else {
+        start
+    }
+}
+
+fn cull_glyph_run(
+    window: &mut Window,
+    glyphs: &[ShapedGlyph],
+    baseline: Point<Pixels>,
+    start_x: Pixels,
+    font_bounds: Bounds<Pixels>,
+    font_size: Pixels,
+    mask: ContentMask<ScaledPixels>,
+) -> bool {
+    let scale = window.scale_factor();
+    if !scale.is_finite()
+        || scale <= 0.
+        || !font_size.0.is_finite()
+        || font_size <= Pixels::ZERO
+        || font_bounds.is_empty()
+    {
+        return false;
+    }
+    let mut min = glyphs[0].position;
+    let mut max = min;
+    for glyph in glyphs {
+        let position = glyph.position;
+        if glyph.is_emoji || !position.x.0.is_finite() || !position.y.0.is_finite() {
+            return false;
+        }
+        min.x = min.x.min(position.x);
+        min.y = min.y.min(position.y);
+        max.x = max.x.max(position.x);
+        max.y = max.y.max(position.y);
+    }
+
+    // Include either sign of the font bounds plus room for overhang, hinting and raster rounding.
+    let pad = font_size * 2. + crate::px(4. / scale);
+    let margin = point(
+        font_bounds.left().abs().max(font_bounds.right().abs()) + pad,
+        font_bounds.top().abs().max(font_bounds.bottom().abs()) + pad,
+    );
+    let row_offset = point(start_x, Pixels::ZERO);
+    let bounds = Bounds::from_corners(
+        baseline + (min - row_offset) - margin,
+        baseline + (max - row_offset) + margin,
+    );
+    let scaled = bounds.scale(scale);
+    if !scaled.top().0.is_finite()
+        || !scaled.bottom().0.is_finite()
+        || !scaled.left().0.is_finite()
+        || !scaled.right().0.is_finite()
+        || scaled.intersects(&mask.bounds)
+    {
+        return false;
+    }
+    window.record_clipped_paint_bounds(bounds);
+    true
 }
 
 fn has_background(decoration_runs: &[DecorationRun]) -> bool {
@@ -822,7 +905,6 @@ fn paint_line_background(
     window.paint_layer(|window| {
         let line_height = line.line_height;
         let mut decoration = DecorationCursor::new(decoration_runs);
-        let text_system = window.text_system().clone();
         for placed in line.rows() {
             let row = placed.row;
             let start_x = row.start_x();
@@ -830,11 +912,9 @@ fn paint_line_background(
             let bounds = Bounds::new(placed.origin, size(placed.alignment_width, line_height));
             let unit = window.enter_text_unit(bounds, false);
             let mut current_background = None;
-            let mut max_glyph_size = size(Pixels::ZERO, Pixels::ZERO);
             let mut run_start = 0;
             let mut run_end = 0;
-            for (font_id, glyphs) in row.runs() {
-                max_glyph_size = text_system.bounding_box(font_id, row.layout.font_size).size;
+            for (_, glyphs) in row.runs() {
                 for glyph in glyphs {
                     let glyph_origin = point(
                         placed.origin.x + (glyph.position.x - start_x),
@@ -866,9 +946,11 @@ fn paint_line_background(
                     }
 
                     if let Some((mut background_origin, background_color)) = finished_background {
-                        if background_origin.x == glyph_origin.x {
-                            background_origin.x -= max_glyph_size.width.half();
-                        };
+                        background_origin.x = decoration_start(
+                            background_origin.x,
+                            glyph_origin.x,
+                            row.layout.font_size,
+                        );
                         window.paint_quad(fill(
                             Bounds {
                                 origin: background_origin,
@@ -881,9 +963,7 @@ fn paint_line_background(
             }
             if let Some((mut origin, color)) = current_background {
                 let right = placed.origin.x + row.width();
-                if right == origin.x {
-                    origin.x -= max_glyph_size.width.half();
-                }
+                origin.x = decoration_start(origin.x, right, row.layout.font_size);
                 window.paint_quad(fill(
                     Bounds::new(origin, size(right - origin.x, line_height)),
                     color,
@@ -1358,12 +1438,7 @@ mod tests {
                 true,
                 window,
             );
-            let half_width = cx
-                .text_system()
-                .bounding_box(line.runs[0].font_id, line.font_size)
-                .size
-                .width
-                / 2.;
+            let half_width = line.font_size.half();
             let origin = point(px(40.25), px(10.25));
             let line_height = px(20.);
             let y = origin.y + underline_y_offset(line_height, line.ascent, line.descent);
@@ -1427,12 +1502,7 @@ mod tests {
                     zero_advance,
                     window,
                 );
-                let half_width = cx
-                    .text_system()
-                    .bounding_box(line.runs[0].font_id, line.font_size)
-                    .size
-                    .width
-                    / 2.;
+                let half_width = line.font_size.half();
                 let origin = point(px(40.25), px(10.25));
                 let line_height = px(20.);
                 let y = origin.y + underline_y_offset(line_height, line.ascent, line.descent);

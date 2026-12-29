@@ -1802,20 +1802,20 @@ impl WindowGlyphCache {
         sprite_atlas: &Rc<dyn PlatformAtlas>,
         visible: impl FnOnce(Bounds<DevicePixels>) -> bool,
     ) -> Result<(Bounds<DevicePixels>, Option<AtlasTile>)> {
-        if let Some(&entry) = self.entries.get(&params) {
-            return Ok((
-                entry.raster_bounds,
-                entry.tile.filter(|_| visible(entry.raster_bounds)),
-            ));
+        let cached = self.entries.get(&params).copied();
+        let raster_bounds = if let Some(entry) = cached {
+            entry.raster_bounds
+        } else {
+            text_system.raster_bounds(&params)?
+        };
+        let show = !raster_bounds.is_zero() && visible(raster_bounds);
+        if let Some(entry) = cached
+            && (!show || entry.tile.is_some())
+        {
+            return Ok((raster_bounds, entry.tile.filter(|_| show)));
         }
 
-        let raster_bounds = text_system.raster_bounds(&params)?;
-        if !raster_bounds.is_zero() && !visible(raster_bounds) {
-            return Ok((raster_bounds, None));
-        }
-        let tile = if raster_bounds.is_zero() {
-            None
-        } else {
+        let tile = if show {
             let tile = sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
                     let (size, bytes) =
@@ -1824,6 +1824,8 @@ impl WindowGlyphCache {
                 })?
                 .context("missing atlas tile for glyph")?;
             Some(tile)
+        } else {
+            None
         };
 
         if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
@@ -6554,6 +6556,10 @@ impl Window {
                     && mask.right() >= hitbox.bounds.right()
                     && mask.bottom() >= hitbox.bounds.bottom()
             })
+    }
+
+    pub(crate) fn can_cull_glyph_runs(&self) -> bool {
+        self.present_scope.is_none() && !self.mirror.enabled && self.text_fade_clip.is_none()
     }
 
     pub(crate) fn record_clipped_paint_bounds(&mut self, bounds: Bounds<Pixels>) {

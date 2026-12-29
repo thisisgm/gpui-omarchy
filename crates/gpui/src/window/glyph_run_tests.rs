@@ -12,12 +12,18 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 // Raster bounds that differ by glyph, subpixel variant, scale, dilation and emoji, so a stale tile
 // or offset shows.
-struct Glyphs;
+#[derive(Default)]
+struct Glyphs {
+    raster_bounds_calls: AtomicUsize,
+}
 
 impl PlatformTextSystem for Glyphs {
     fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> Result<()> {
@@ -42,6 +48,7 @@ impl PlatformTextSystem for Glyphs {
         NoopTextSystem.glyph_for_char(font_id, ch)
     }
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        self.raster_bounds_calls.fetch_add(1, Ordering::Relaxed);
         let id = params.glyph_id.0 as i32;
         let scale = (params.scale_factor * 2.) as i32;
         let (variant, dilation) = (params.subpixel_variant.x as i32, params.dilation as i32);
@@ -71,11 +78,8 @@ impl PlatformTextSystem for Glyphs {
         let area = raster_bounds.size.width.0 * raster_bounds.size.height.0;
         Ok((raster_bounds.size, vec![0; area as usize]))
     }
-    fn layout_line(&self, _: &str, font_size: Pixels, _: &[FontRun]) -> LineLayout {
-        LineLayout {
-            font_size,
-            ..LineLayout::default()
-        }
+    fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        NoopTextSystem.layout_line(text, font_size, runs)
     }
     fn recommended_rendering_mode(&self, font_id: FontId, _: Pixels) -> TextRenderingMode {
         if font_id.0 == 1 {
@@ -144,6 +148,13 @@ fn by_glyph(window: &mut Window, line: &LineLayout, origin: Point<Pixels>, color
 // Paints into a cleared scene and returns every sprite the paint pushed, read before anything else
 // draws.
 fn sprites(cx: &mut VisualTestContext, paint: impl FnOnce(&mut Window) + 'static) -> Vec<String> {
+    sprites_with_app(cx, |window, _| paint(window))
+}
+
+fn sprites_with_app(
+    cx: &mut VisualTestContext,
+    paint: impl FnOnce(&mut Window, &mut crate::App) + 'static,
+) -> Vec<String> {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let out = Rc::clone(&seen);
     cx.update(|window, _| window.next_frame.scene.clear());
@@ -153,14 +164,14 @@ fn sprites(cx: &mut VisualTestContext, paint: impl FnOnce(&mut Window) + 'static
         move |_, _| {
             canvas(
                 |_, _, _| (),
-                move |_, _, window, _| {
+                move |_, _, window, cx| {
                     let scene = &window.next_frame.scene;
                     let from = (
                         scene.monochrome_sprites.len(),
                         scene.subpixel_sprites.len(),
                         scene.polychrome_sprites.len(),
                     );
-                    paint(window);
+                    paint(window, cx);
                     let scene = &window.next_frame.scene;
                     let mono = scene.monochrome_sprites[from.0..]
                         .iter()
@@ -242,8 +253,11 @@ impl crate::Render for CachedGlyphRoot {
 fn evicting_a_glyph_repaints_cached_views() {
     use crate::AppContext as _;
 
-    let mut app =
-        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        Arc::new(Glyphs::default()),
+    );
     let renders = Rc::new(Cell::new(0));
     let (_, cx) =
         app.add_window_view(|_, cx| CachedGlyphRoot(cx.new(|_| CachedGlyph(renders.clone()))));
@@ -310,8 +324,11 @@ fn mid_paint_glyph_eviction_schedules_refresh_for_cached_views() {
         }
     }
 
-    let mut app =
-        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        Arc::new(Glyphs::default()),
+    );
     let renders = Rc::new(Cell::new(0));
     let evict_once = Rc::new(Cell::new(false));
     let (_, cx) = app.add_window_view(|_, cx| MidPaintEvictRoot {
@@ -357,8 +374,11 @@ fn mid_paint_glyph_eviction_schedules_refresh_for_cached_views() {
 #[test]
 fn a_glyph_run_pushes_the_sprites_its_glyphs_push_one_by_one_and_resolves_only_when_its_key_moves()
 {
-    let mut app =
-        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        Arc::new(Glyphs::default()),
+    );
     let cx = app.add_empty_window();
     let run = Rc::new(GlyphRun::new(line()));
     let at = |x: f32, y: f32| point(px(x), px(y));
@@ -477,8 +497,11 @@ fn a_glyph_run_pushes_the_sprites_its_glyphs_push_one_by_one_and_resolves_only_w
 
 #[test]
 fn negative_glyph_origins_keep_their_subpixel_variant() {
-    let mut app =
-        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        Arc::new(Glyphs::default()),
+    );
     let cx = app.add_empty_window();
     cx.simulate_scale_factor_change(1.);
     let glyph = ShapedGlyph {
@@ -523,8 +546,11 @@ fn negative_glyph_origins_keep_their_subpixel_variant() {
 
 #[test]
 fn a_glyph_run_moved_to_another_atlas_looks_its_tiles_up_there() {
-    let mut app =
-        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        Arc::new(Glyphs::default()),
+    );
     let run = Rc::new(GlyphRun::new(line()));
     let origin = point(px(10.), px(20.));
     let color = gray(0.2);
@@ -564,8 +590,11 @@ fn every_atlas_and_every_clear_gets_its_own_generation() {
 
 #[test]
 fn a_glyph_run_looks_a_removed_glyph_tile_up_again() {
-    let mut app =
-        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));
+    let mut app = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        Arc::new(Glyphs::default()),
+    );
     let cx = app.add_empty_window();
     let run = Rc::new(GlyphRun::new(line()));
     let origin = point(px(10.), px(20.));
@@ -624,4 +653,187 @@ fn a_glyph_run_looks_a_removed_glyph_tile_up_again() {
         2,
         "the removal did not make the run look its tiles up again"
     );
+}
+
+fn wrapped_glyph_line(ids: &[u32]) -> crate::WrappedLine {
+    let mut layout = crate::WrappedLineLayout::default();
+    layout.unwrapped_layout = Arc::new(LineLayout {
+        font_size: px(14.),
+        width: px(8.) * ids.len(),
+        ascent: px(11.),
+        descent: px(3.),
+        len: ids.len(),
+        runs: vec![ShapedRun {
+            font_id: FontId(2),
+            glyphs: ids
+                .iter()
+                .enumerate()
+                .map(|(index, &id)| ShapedGlyph {
+                    id: GlyphId(id),
+                    position: point(px(8.) * index, Pixels::ZERO),
+                    index,
+                    is_emoji: false,
+                })
+                .collect(),
+        }],
+    });
+    crate::WrappedLine {
+        layout: Arc::new(layout),
+        text: "x".repeat(ids.len()).into(),
+        decoration_runs: Vec::new(),
+    }
+}
+
+#[test]
+fn r2_offscreen_wrapped_line_keeps_raster_keys_cold() {
+    let backend = Arc::new(Glyphs::default());
+    let mut app =
+        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, backend.clone());
+    let (_, mut cx) = app.add_window_view(|_, _| crate::EmptyView);
+    let ids: Vec<_> = (1..=48).collect();
+    let items = sprites_with_app(&mut cx, move |window, cx| {
+        let line = wrapped_glyph_line(&ids);
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: Bounds::new(Point::default(), size(px(80.), px(80.))),
+            }),
+            |window| {
+                let outer = window.next_frame.scene.begin_replay_bounds();
+                line.paint(
+                    point(px(0.), px(3000.)),
+                    px(14.),
+                    crate::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .unwrap();
+                let coverage = window.next_frame.scene.end_replay_bounds(outer);
+                assert!(!coverage.is_empty());
+                assert!(coverage.top() >= crate::ScaledPixels(2900.));
+            },
+        );
+    });
+    assert!(items.is_empty());
+    assert_eq!(backend.raster_bounds_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn r2_edge_ink_stays_visible_and_clipped_bounds_stay_cached() {
+    let backend = Arc::new(Glyphs::default());
+    let mut app =
+        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, backend.clone());
+    let (_, mut cx) = app.add_window_view(|_, _| crate::EmptyView);
+    cx.simulate_scale_factor_change(1.);
+    let draw = |cx: &mut VisualTestContext, left| {
+        sprites_with_app(cx, move |window, cx| {
+            let line = wrapped_glyph_line(&[2, 3]);
+            let mask = ContentMask {
+                bounds: Bounds::new(Point::default(), size(px(16.), px(32.))),
+            };
+            window.with_content_mask(Some(mask), |window| {
+                line.paint(
+                    point(px(left), px(4.)),
+                    px(14.),
+                    crate::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .unwrap();
+                if left == 17. {
+                    let sprites = &window.next_frame.scene.monochrome_sprites;
+                    assert_eq!(
+                        sprites.last().unwrap().bounds.left(),
+                        crate::ScaledPixels(15.)
+                    );
+                }
+            });
+        })
+    };
+    let first = draw(&mut cx, 17.);
+    assert_eq!(first.len(), 1);
+    assert_eq!(backend.raster_bounds_calls.load(Ordering::Relaxed), 2);
+
+    // Replace the shared bounds cache to expose any repeated lookup by the window.
+    cx.update(|window, _| {
+        window.text_system = Rc::new(crate::WindowTextSystem::new(Arc::new(
+            crate::TextSystem::new(backend.clone()),
+        )));
+    });
+    assert_eq!(draw(&mut cx, 17.), first);
+    assert_eq!(backend.raster_bounds_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        draw(&mut cx, 4.).len(),
+        2,
+        "a clipped entry can acquire a tile"
+    );
+    assert_eq!(backend.raster_bounds_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn r2_cached_offscreen_text_repaints_when_moved_into_mask() {
+    use crate::{AppContext as _, ParentElement as _, div};
+
+    struct CachedText(Rc<Cell<usize>>);
+    impl crate::Render for CachedText {
+        fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+            self.0.set(self.0.get() + 1);
+            crate::StyledText::new("cached text")
+        }
+    }
+
+    struct Root {
+        child: crate::Entity<CachedText>,
+        top: Rc<Cell<Pixels>>,
+    }
+    impl crate::Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+            let mut style = div()
+                .absolute()
+                .top(self.top.get())
+                .left(px(4.))
+                .w(px(140.))
+                .h(px(24.));
+            div()
+                .relative()
+                .size_full()
+                .child(self.child.clone().cached(style.style().clone()))
+        }
+    }
+
+    let backend = Arc::new(Glyphs::default());
+    let mut app =
+        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, backend.clone());
+    let top = Rc::new(Cell::new(px(3000.)));
+    let renders = Rc::new(Cell::new(0));
+    let (root, cx) = app.add_window_view(|_, cx| Root {
+        child: cx.new(|_| CachedText(renders.clone())),
+        top: top.clone(),
+    });
+    cx.update(|window, cx| {
+        let sprites =
+            |window: &Window| format!("{:?}", window.rendered_frame.scene.monochrome_sprites);
+        assert!(window.rendered_frame.scene.monochrome_sprites.is_empty());
+        let cold_calls = backend.raster_bounds_calls.load(Ordering::Relaxed);
+        let before = renders.get();
+        window.draw(cx);
+        assert_eq!(renders.get(), before, "offscreen text was replayed");
+
+        root.update(cx, |_, cx| {
+            top.set(px(4.));
+            cx.notify();
+        });
+        window.draw(cx);
+        assert!(renders.get() > before, "revealed text must repaint");
+        assert!(!window.rendered_frame.scene.monochrome_sprites.is_empty());
+        let revealed = sprites(window);
+        window.refresh();
+        window.draw(cx);
+        assert_eq!(sprites(window), revealed);
+        assert_eq!(
+            cold_calls, 0,
+            "offscreen cached paint must keep raster keys cold"
+        );
+    });
 }

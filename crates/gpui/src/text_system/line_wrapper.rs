@@ -582,8 +582,7 @@ impl LineWrapper {
             .sum()
     }
 
-    /// Replace the hidden suffix at a hard break with an affix. Only the last
-    /// visible row may need to be shortened to make room for the affix.
+    /// Keep the rows before the hard break, with an affix if content is hidden.
     pub(crate) fn truncate_at_hard_break(
         &mut self,
         text: &str,
@@ -594,18 +593,28 @@ impl LineWrapper {
     ) -> (SharedString, Vec<TextRun>) {
         let visible = &text[..hard_break];
         let visible = visible.strip_suffix('\r').unwrap_or(visible);
+        let has_hidden_content = !text[hard_break + 1..].trim().is_empty();
         let mut cut = visible.len();
         if let Some(width) = width {
             let row_start = visible.rfind('\n').map_or(0, |ix| ix + 1);
-            let mut row_width: Pixels = affix.chars().map(|c| self.width_for_char(c)).sum();
+            let affix_width: Pixels = affix.chars().map(|c| self.width_for_char(c)).sum();
+            let mut row_width = Pixels::ZERO;
+            let mut affix_cut = row_start;
             for (ix, grapheme) in visible[row_start..].grapheme_indices(true) {
                 row_width += self.width_for_grapheme(grapheme);
-                if row_width > width {
-                    cut = row_start + ix;
+                if row_width + affix_width <= width {
+                    affix_cut = row_start + ix + grapheme.len();
+                } else if has_hidden_content || row_width > width {
+                    cut = affix_cut;
                     break;
                 }
             }
         }
+        let affix = if has_hidden_content || cut < visible.len() {
+            affix
+        } else {
+            ""
+        };
 
         let truncated = SharedString::from(format!("{}{affix}", &text[..cut]));
         let runs = truncate_runs(runs, cut..text.len(), affix, TruncateFrom::End);
