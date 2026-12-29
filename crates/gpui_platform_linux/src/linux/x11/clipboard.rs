@@ -47,7 +47,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardItem, Image, ImageFormat};
 use gpui_util::collections::FxHashMap;
 use strum::IntoEnumIterator;
 
@@ -81,15 +81,15 @@ x11rb::atom_manager! {
         // HTML: b"text/html",
         // URI_LIST: b"text/uri-list",
 
-        PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
-        JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
-        WEBP_MIME: ImageFormat::mime_type(ImageFormat::Webp).as_bytes(),
-        GIF__MIME: ImageFormat::mime_type(ImageFormat::Gif ).as_bytes(),
-        SVG__MIME: ImageFormat::mime_type(ImageFormat::Svg ).as_bytes(),
-        BMP__MIME: ImageFormat::mime_type(ImageFormat::Bmp ).as_bytes(),
-        TIFF_MIME: ImageFormat::mime_type(ImageFormat::Tiff).as_bytes(),
-        ICO__MIME: ImageFormat::mime_type(ImageFormat::Ico ).as_bytes(),
-        PNM__MIME: ImageFormat::mime_type(ImageFormat::Pnm ).as_bytes(),
+        PNG__MIME: b"image/png",
+        JPEG_MIME: b"image/jpeg",
+        WEBP_MIME: b"image/webp",
+        GIF__MIME: b"image/gif",
+        SVG__MIME: b"image/svg+xml",
+        BMP__MIME: b"image/bmp",
+        TIFF_MIME: b"image/tiff",
+        ICO__MIME: b"image/ico",
+        PNM__MIME: b"image/x-portable-anymap",
         // This is just some random name for the property on our window, into which
         // the clipboard owner writes the data we requested.
         ARBOARD_CLIPBOARD,
@@ -995,18 +995,19 @@ impl Clipboard {
         self.inner.write(data, selection, wait)
     }
 
-    fn image_format_atom(&self, format: ImageFormat) -> Atom {
-        match format {
-            ImageFormat::Png => self.inner.atoms.PNG__MIME,
-            ImageFormat::Jpeg => self.inner.atoms.JPEG_MIME,
-            ImageFormat::Webp => self.inner.atoms.WEBP_MIME,
-            ImageFormat::Gif => self.inner.atoms.GIF__MIME,
-            ImageFormat::Svg => self.inner.atoms.SVG__MIME,
-            ImageFormat::Bmp => self.inner.atoms.BMP__MIME,
-            ImageFormat::Tiff => self.inner.atoms.TIFF_MIME,
-            ImageFormat::Ico => self.inner.atoms.ICO__MIME,
-            ImageFormat::Pnm => self.inner.atoms.PNM__MIME,
-        }
+    fn image_format_atom(&self, format: &ImageFormat) -> Option<Atom> {
+        Some(match format.mime_type() {
+            "image/png" => self.inner.atoms.PNG__MIME,
+            "image/jpeg" => self.inner.atoms.JPEG_MIME,
+            "image/webp" => self.inner.atoms.WEBP_MIME,
+            "image/gif" => self.inner.atoms.GIF__MIME,
+            "image/svg+xml" => self.inner.atoms.SVG__MIME,
+            "image/bmp" => self.inner.atoms.BMP__MIME,
+            "image/tiff" => self.inner.atoms.TIFF_MIME,
+            "image/ico" => self.inner.atoms.ICO__MIME,
+            "image/x-portable-anymap" => self.inner.atoms.PNM__MIME,
+            _ => return None,
+        })
     }
 
     #[allow(unused)]
@@ -1016,17 +1017,17 @@ impl Clipboard {
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let format = self.image_format_atom(image.format);
+        let format = self.image_format_atom(&image.format).ok_or(Error::ConversionFailure)?;
         let data = vec![ClipboardData {
             bytes: image.bytes,
-            format: self.inner.atoms.PNG__MIME,
+            format,
         }];
         self.inner.write(data, selection, wait)
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
         let image_entries = ImageFormat::iter()
-            .map(|format| (self.image_format_atom(format), format))
+            .filter_map(|format| self.image_format_atom(&format).map(|atom| (atom, format)))
             .collect::<Vec<_>>();
 
         let text_format_atoms: &[Atom] = &[
@@ -1053,13 +1054,7 @@ impl Clipboard {
 
         for (format_atom, image_format) in image_entries {
             if result.format == format_atom {
-                let bytes = result.bytes;
-                let id = hash(&bytes);
-                return Ok(ClipboardItem::new_image(&Image {
-                    id,
-                    format: image_format,
-                    bytes,
-                }));
+                return Ok(ClipboardItem::new_image(&Image::from_bytes(image_format, result.bytes)));
             }
         }
 

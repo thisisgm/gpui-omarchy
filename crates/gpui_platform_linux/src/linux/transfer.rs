@@ -1,6 +1,6 @@
 use gpui::{
     ClipboardEntry, ClipboardItem, ClipboardReadError, ExternalPaths, Image, ImageFormat,
-    MimePayload, MimeRepresentation, SelectionIntent, hash,
+    MimePayload, MimeRepresentation, SelectionIntent,
 };
 #[cfg(feature = "wayland")]
 use std::sync::OnceLock;
@@ -18,7 +18,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use strum::IntoEnumIterator;
 use url::Url;
 
 pub(crate) const URI_LIST: &str = "text/uri-list";
@@ -297,11 +296,16 @@ pub(crate) fn paths(payload: &MimePayload) -> Result<ExternalPaths, ClipboardRea
 pub(crate) fn decode(
     representations: Vec<MimeRepresentation>,
 ) -> Result<ClipboardItem, ClipboardReadError> {
-    decode_offered(representations, Vec::new())
+    decode_offered(
+        representations,
+        Vec::new(),
+        &gpui::ClipboardImagePreferences::default(),
+    )
 }
 pub(crate) fn decode_offered(
     representations: Vec<MimeRepresentation>,
     offered_types: Vec<String>,
+    image_preferences: &gpui::ClipboardImagePreferences,
 ) -> Result<ClipboardItem, ClipboardReadError> {
     let intent = representations
         .iter()
@@ -336,21 +340,37 @@ pub(crate) fn decode_offered(
     } else if let Some(bytes) = payload.get("STRING") {
         let text: String = bytes.iter().map(|byte| *byte as char).collect();
         entries.push(ClipboardEntry::String(text.into()));
-    } else if let Some((format, bytes)) = ImageFormat::iter()
-        .find_map(|format| payload.get(format.mime_type()).map(|bytes| (format, bytes)))
+    } else if let Some((format, entry)) = payload
+        .representations()
+        .iter()
+        .filter_map(|entry| {
+            ImageFormat::from_mime_type(entry.mime_type()).map(|format| (format, entry))
+        })
+        .min_by_key(|(format, _)| image_preferences.rank(format))
     {
-        let bytes = bytes.to_vec();
-        entries.push(ClipboardEntry::Image(Image {
-            id: hash(&bytes),
+        entries.push(ClipboardEntry::Image(Image::from_bytes(
             format,
-            bytes,
-        }));
+            entry.bytes().to_vec(),
+        )));
     }
     Ok(ClipboardItem { entries })
 }
 
 #[cfg(any(feature = "wayland", test))]
 pub(crate) fn selected_types(offered: &[String], arbitrary: bool) -> Vec<String> {
+    selected_types_with(
+        offered,
+        arbitrary,
+        &gpui::ClipboardImagePreferences::default(),
+    )
+}
+
+#[cfg(any(feature = "wayland", test))]
+pub(crate) fn selected_types_with(
+    offered: &[String],
+    arbitrary: bool,
+    image_preferences: &gpui::ClipboardImagePreferences,
+) -> Vec<String> {
     let preferred = [GNOME_FILES, URI_LIST]
         .into_iter()
         .find(|mime| offered.iter().any(|offered| offered == mime));
@@ -359,12 +379,14 @@ pub(crate) fn selected_types(offered: &[String], arbitrary: bool) -> Vec<String>
             .into_iter()
             .find(|mime| offered.iter().any(|offered| offered == mime))
     });
-    let preferred = preferred.or_else(|| {
-        ImageFormat::iter()
-            .map(|format| format.mime_type())
-            .find(|mime| offered.iter().any(|offered| offered == mime))
+    let preferred = preferred.map(str::to_owned).or_else(|| {
+        offered
+            .iter()
+            .filter_map(|mime| ImageFormat::from_mime_type(mime).map(|format| (mime, format)))
+            .min_by_key(|(_, format)| image_preferences.rank(format))
+            .map(|(mime, _)| mime.clone())
     });
-    let mut types: Vec<_> = preferred.into_iter().map(str::to_owned).collect();
+    let mut types: Vec<_> = preferred.into_iter().collect();
     if arbitrary {
         for mime in offered {
             if types.len() >= TYPE_LIMIT {
@@ -373,7 +395,10 @@ pub(crate) fn selected_types(offered: &[String], arbitrary: bool) -> Vec<String>
             let standard = mime == GNOME_FILES
                 || mime == URI_LIST
                 || TEXT_TYPES.contains(&mime.as_str())
-                || ImageFormat::iter().any(|format| format.mime_type() == mime);
+                || image_preferences
+                    .formats()
+                    .iter()
+                    .any(|format| format.mime_type() == mime);
             if !standard
                 && !mime.starts_with("pid/")
                 && !REQUEST_TARGETS.contains(&mime.as_str())
@@ -657,10 +682,30 @@ mod tests {
         );
         let item = ClipboardItem::new_image(&Image {
             id: 1,
-            format: ImageFormat::Png,
+            format: ImageFormat::PNG,
             bytes: vec![1, 2, 3],
         });
         assert!(decode(snapshot(&item).unwrap().representations().to_vec()).unwrap().entries().iter().any(|entry| matches!(entry, ClipboardEntry::Image(image) if image.bytes == vec![1, 2, 3])));
+    }
+
+    #[test]
+    fn clipboard_decodes_preferred_and_unlisted_image_types() {
+        let custom = ImageFormat::from_mime_type("image/vnd.example+raster").unwrap();
+        let preferences = gpui::ClipboardImagePreferences::new(std::slice::from_ref(&custom));
+        let representations = vec![
+            MimeRepresentation::new("image/png", &b"png"[..]),
+            MimeRepresentation::new("IMAGE/vnd.Example+Raster; version=1", &b"custom"[..]),
+        ];
+
+        let item = decode_offered(representations.clone(), vec![], &preferences).unwrap();
+        assert!(item.entries().iter().any(|entry| {
+            matches!(entry, ClipboardEntry::Image(image) if image.format == custom && image.bytes() == b"custom")
+        }));
+
+        let item = decode(vec![representations[1].clone()]).unwrap();
+        assert!(item.entries().iter().any(|entry| {
+            matches!(entry, ClipboardEntry::Image(image) if image.format == custom)
+        }));
     }
 }
 

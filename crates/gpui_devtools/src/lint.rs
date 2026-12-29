@@ -17,8 +17,8 @@ use std::collections::HashMap;
 
 use accesskit::{NodeId, TreeUpdate};
 use anyhow::{Context as _, Result};
+use gpui::BgraImage;
 use gpui::{NodeDebugInfo, PaintedText, Scene, Window};
-use image::RgbaImage;
 
 pub use config::{LintConfig, Suppression};
 pub(crate) use hover::targets as hover_targets;
@@ -53,14 +53,14 @@ pub struct LintInput<'a> {
     /// Device pixels for each logical pixel.
     pub scale_factor: f32,
     /// The rendered frame in device pixels. Without it, contrast isn't checked.
-    pub pixels: Option<&'a RgbaImage>,
+    pub pixels: Option<&'a BgraImage>,
 }
 
 impl<'a> LintInput<'a> {
     /// Reads the frame that `window` drew last.
     ///
     /// Fails if [`Window::set_a11y_inspected`] wasn't on for that frame.
-    pub fn from_window(window: &'a Window, pixels: Option<&'a RgbaImage>) -> Result<Self> {
+    pub fn from_window(window: &'a Window, pixels: Option<&'a BgraImage>) -> Result<Self> {
         let update = window
             .last_a11y_update()
             .filter(|_| window.is_a11y_active())

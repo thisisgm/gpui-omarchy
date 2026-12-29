@@ -6,6 +6,7 @@ use gpui::{
 };
 use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
+use std::cell::RefCell;
 use std::{borrow::Cow, ops, sync::Arc};
 #[cfg(not(target_family = "wasm"))]
 use std::{
@@ -50,14 +51,14 @@ struct ReclaimPollState {
 }
 
 pub struct WgpuAtlas {
-    state: Mutex<AtlasState<WgpuAtlasTextures>>,
+    state: RefCell<AtlasState<WgpuAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl Drop for WgpuAtlas {
     fn drop(&mut self) {
-        self.state.lock().backend.reclaim_poll.lock().stopped = true;
+        self.state.get_mut().backend.reclaim_poll.lock().stopped = true;
     }
 }
 
@@ -108,7 +109,7 @@ impl WgpuAtlas {
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         WgpuAtlas {
-            state: Mutex::new(state),
+            state: RefCell::new(state),
             glyphs_invalidated,
         }
     }
@@ -123,7 +124,7 @@ impl WgpuAtlas {
 
     /// Flushes pending uploads; copies above the direct threshold record into `encoder` before the frame draws.
     pub fn before_frame(&self, encoder: &mut wgpu::CommandEncoder) {
-        self.state.lock().backend.flush_uploads(encoder);
+        self.state.borrow_mut().backend.flush_uploads(encoder);
     }
 
     /// Tells what became of tiles that a frame may still draw. Returns a different value than
@@ -134,7 +135,7 @@ impl WgpuAtlas {
         uploads: &mut UploadedAreas,
         wanted: impl FnOnce((u64, u64)) -> bool,
     ) -> (u64, u64) {
-        let state = self.state.lock();
+        let state = self.state.borrow();
         let removals = (state.generation(), state.backend.dropped_texture_count);
         uploads.clear();
         if wanted(removals) {
@@ -146,13 +147,13 @@ impl WgpuAtlas {
     }
 
     pub fn take_dropped_textures(&self) -> bool {
-        std::mem::take(&mut self.state.lock().backend.dropped_textures)
+        std::mem::take(&mut self.state.borrow_mut().backend.dropped_textures)
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub fn schedule_reclaim_poll(&self) {
         let (device, queue, reclaim_poll) = {
-            let lock = self.state.lock();
+            let lock = self.state.borrow();
             (
                 Arc::clone(&lock.backend.device),
                 Arc::clone(&lock.backend.queue),
@@ -255,7 +256,7 @@ impl WgpuAtlas {
     /// The memory of every texture that holds a tile.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn occupied_bytes(&self) -> usize {
-        let state = self.state.lock();
+        let state = self.state.borrow();
         let storage = &state.backend.storage;
         [
             &storage.monochrome_textures,
@@ -273,7 +274,7 @@ impl WgpuAtlas {
         &self,
         remove: impl FnOnce(&mut AtlasState<WgpuAtlasTextures>) -> R,
     ) -> R {
-        let mut state = self.state.lock();
+        let mut state = self.state.borrow_mut();
         #[cfg(not(target_family = "wasm"))]
         let dropped_before = state.backend.dropped_texture_count;
         let result = remove(&mut state);
@@ -295,7 +296,7 @@ impl WgpuAtlas {
     /// replays a paint from before the image was dropped, so callers must skip
     /// those sprites rather than assume the texture exists.
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
-        let lock = self.state.lock();
+        let lock = self.state.borrow();
         let texture = lock.backend.storage.get(id)?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
@@ -306,7 +307,7 @@ impl WgpuAtlas {
     /// Clears all cached textures and tiles, forcing them to be recreated.
     /// Use this for incremental recovery when the device is still valid.
     pub fn clear(&self) {
-        self.state.lock().clear(|textures| {
+        self.state.borrow_mut().clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
@@ -316,7 +317,7 @@ impl WgpuAtlas {
     /// Handles device lost by clearing all textures and cached tiles.
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
-        self.state.lock().clear(|textures| {
+        self.state.borrow_mut().clear(|textures| {
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
             textures.max_texture_size = textures.device.limits().max_texture_dimension_2d;
@@ -335,7 +336,7 @@ impl WgpuAtlas {
 
 impl PlatformAtlas for WgpuAtlas {
     fn max_texture_dimension(&self) -> DevicePixels {
-        DevicePixels(self.state.lock().backend.max_texture_size as i32)
+        DevicePixels(self.state.borrow().backend.max_texture_size as i32)
     }
 
     fn get_or_insert_with<'a>(
@@ -343,7 +344,7 @@ impl PlatformAtlas for WgpuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
     fn get_or_insert_svg_with<'a>(
@@ -351,7 +352,7 @@ impl PlatformAtlas for WgpuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<gpui::SvgAtlasRaster<'a>>>,
     ) -> Result<Option<gpui::SvgAtlasTile>> {
-        self.state.lock().get_or_insert_svg_with(key, build)
+        self.state.borrow_mut().get_or_insert_svg_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -363,7 +364,7 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn mark_used(&self, draw_id: u64, tiles: &mut dyn Iterator<Item = AtlasTile>) {
-        self.state.lock().mark_used(draw_id, tiles);
+        self.state.borrow_mut().mark_used(draw_id, tiles);
     }
 
     fn evict_unused(&self, oldest_kept: u64) -> usize {
@@ -371,7 +372,7 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.lock().texture_bytes(texture_id)
+        self.state.borrow().texture_bytes(texture_id)
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
@@ -379,11 +380,11 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn generation(&self) -> Option<u64> {
-        Some(self.state.lock().generation())
+        Some(self.state.borrow().generation())
     }
 
     fn snapshot_generation(&self) -> Option<u64> {
-        Some(self.state.lock().snapshot_generation())
+        Some(self.state.borrow().snapshot_generation())
     }
 }
 
@@ -791,7 +792,7 @@ mod tests {
 
     fn flush(atlas: &WgpuAtlas) {
         let (device, queue) = {
-            let lock = atlas.state.lock();
+            let lock = atlas.state.borrow();
             (lock.backend.device.clone(), lock.backend.queue.clone())
         };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -1185,7 +1186,7 @@ mod tests {
 
         assert_ne!(wide_tile.texture_id, small_tile.texture_id);
         {
-            let lock = atlas.state.lock();
+            let lock = atlas.state.borrow();
             let wide_texture = lock
                 .backend
                 .storage
@@ -1245,7 +1246,7 @@ mod tests {
 
         let live_polychrome_textures = atlas
             .state
-            .lock()
+            .borrow()
             .backend
             .storage
             .polychrome_textures
@@ -1288,7 +1289,7 @@ mod tests {
         assert_eq!(keeper_tile.texture_id, transient_tile.texture_id);
 
         atlas.remove(&transient_key);
-        let pending_uploads = &atlas.state.lock().backend.pending_uploads;
+        let pending_uploads = &atlas.state.borrow().backend.pending_uploads;
         assert_eq!(pending_uploads.len(), 1);
         assert!(pending_uploads.contains_key(&(keeper_tile.texture_id, keeper_tile.tile_id.0)));
         Ok(())

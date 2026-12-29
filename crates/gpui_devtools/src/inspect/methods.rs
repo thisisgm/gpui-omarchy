@@ -447,16 +447,17 @@ impl<'a> Session<'a> {
             return Err(invalid("the path must be absolute"));
         }
         let image = self.host.pixels(window)?;
-        let (width, height) = image.dimensions();
+        let width = u32::from(image.size().width);
+        let height = u32::from(image.size().height);
         Ok(match params.path {
             Some(path) => {
-                write_png(&path, &image)?;
+                write_png(&path, image)?;
                 json!({ "width": width, "height": height, "path": path })
             }
             None => json!({
                 "width": width,
                 "height": height,
-                "png_base64": BASE64_STANDARD.encode(encode_png(&image)?),
+                "png_base64": BASE64_STANDARD.encode(encode_png(image)?),
             }),
         })
     }

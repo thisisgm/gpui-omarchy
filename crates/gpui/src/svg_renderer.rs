@@ -4,7 +4,6 @@ use crate::{
     swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::FxHashMap;
-use image::Frame;
 use parking_lot::Mutex;
 use resvg::tiny_skia::Pixmap;
 use skrifa::{FontRef, MetadataProvider};
@@ -660,14 +659,14 @@ impl SvgRenderer {
             size => size,
         };
         let pixmap = rasterize_tree(&svg.0, raster_size, MAX_SIZE)?;
-        let mut buffer =
-            image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
-
-        for pixel in buffer.chunks_exact_mut(4) {
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let mut pixels = pixmap.take();
+        for pixel in pixels.chunks_exact_mut(4) {
             swap_rgba_pa_to_bgra(pixel);
         }
 
-        let mut image = RenderImage::new(SmallVec::from_const([Frame::new(buffer)]));
+        let mut image =
+            RenderImage::from_bgra(width, height, pixels).expect("pixmap contains packed pixels");
         image.svg_display_size = Some(requested.resolve(svg.intrinsic_size()).map(crate::px));
         Ok(Arc::new(image))
     }

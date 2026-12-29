@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use accesskit::NodeId;
+use gpui::BgraImage;
 use gpui::{DrawOrder, Hsla, Quad, Rgba, TransformationMatrix};
-use image::RgbaImage;
 use serde_json::json;
 
 use super::{Pass, Rule, Severity};
@@ -232,7 +232,7 @@ fn is_disabled(pass: &Pass, position: (f32, f32)) -> bool {
 
 /// Compares a group of glyphs of one color with what is around them. Returns `None` if they
 /// don't show, or nothing is around them.
-fn measure(pixels: &RgbaImage, group: &[Ink], quads: &[Quad]) -> Option<Measurement> {
+fn measure(pixels: &BgraImage, group: &[Ink], quads: &[Quad]) -> Option<Measurement> {
     let first = group.first()?;
     let bounds = group.iter().fold(first.bounds, |all, ink| {
         let (x, y) = (all.x.min(ink.bounds.x), all.y.min(ink.bounds.y));
@@ -254,9 +254,11 @@ fn measure(pixels: &RgbaImage, group: &[Ink], quads: &[Quad]) -> Option<Measurem
     let mut outside: HashMap<[u8; 3], (u32, Rgb)> = HashMap::new();
     let range =
         |from: f32, to: f32, end: u32| (from.max(0.) as u32)..(to.ceil().max(0.) as u32).min(end);
-    for y in range(around.y, around.bottom(), pixels.height()) {
-        for x in range(around.x, around.right(), pixels.width()) {
-            let [red, green, blue, _] = pixels.get_pixel(x, y).0;
+    let width = u32::from(pixels.size().width);
+    let height = u32::from(pixels.size().height);
+    for y in range(around.y, around.bottom(), height) {
+        for x in range(around.x, around.right(), width) {
+            let [blue, green, red, _] = pixels.pixels()[y as usize * width as usize + x as usize];
             let color = [red, green, blue].map(f32::from);
             let center = (x as f32 + 0.5, y as f32 + 0.5);
             if group.iter().any(|ink| ink.bounds.contains(center)) {

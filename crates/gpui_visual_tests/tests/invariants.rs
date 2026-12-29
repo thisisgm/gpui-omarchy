@@ -301,11 +301,11 @@ fn shifted_cache_matches_fresh_pixels_even_at_the_viewport_edge() -> Result<()> 
         let shifted = cx.update_window(window.into(), |_, window, cx| {
             window.draw(cx);
             assert_eq!(window.frame_cache_stats().hits, 1, "scale {scale}");
-            let actual = window.render_to_image()?;
+            let actual = window.render_to_image()?.into_rgba();
             window.refresh();
             window.draw(cx);
             assert_eq!(window.frame_cache_stats().misses, 1);
-            let fresh = window.render_to_image()?;
+            let fresh = window.render_to_image()?.into_rgba();
             Ok::<_, anyhow::Error>((actual, fresh))
         })??;
         mismatches.extend(compare(

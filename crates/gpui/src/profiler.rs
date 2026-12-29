@@ -1520,6 +1520,8 @@ impl WindowProfiler {
                 next_frame_scheduled,
                 scene_animating,
             );
+        } else {
+            journal::record_presentation_deferred(self.window_id, present.end);
         }
     }
 

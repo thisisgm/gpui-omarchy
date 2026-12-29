@@ -1,5 +1,7 @@
 use crate::linux::transfer::{self, BYTE_LIMIT, Cancel, TRANSFER_TIMEOUT, TYPE_LIMIT};
-use gpui::{ClipboardItem, ClipboardReadError, MimePayload, MimeRepresentation};
+use gpui::{
+    ClipboardImagePreferences, ClipboardItem, ClipboardReadError, MimePayload, MimeRepresentation,
+};
 use std::{
     fs::File,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
@@ -176,6 +178,7 @@ pub(crate) struct ReadRequest<T: ReceiveData> {
     pub _offer: DataOffer<T>,
     pub _permit: transfer::TransferPermit,
     pub slot: ReadSlot,
+    pub image_preferences: ClipboardImagePreferences,
 }
 impl<T: ReceiveData> ReadRequest<T> {
     pub fn run(self) -> Result<ReadCompletion, ClipboardReadError> {
@@ -190,7 +193,11 @@ impl<T: ReceiveData> ReadRequest<T> {
             representations.push(MimeRepresentation::new(mime, data));
         }
         transfer::check(&self.cancel, self.deadline)?;
-        let item = transfer::decode_offered(representations, self._offer.mime_types)?;
+        let item = transfer::decode_offered(
+            representations,
+            self._offer.mime_types,
+            &self.image_preferences,
+        )?;
         {
             let mut output = self.slot.0.lock().unwrap();
             transfer::check(&self.cancel, self.deadline)?;
@@ -350,6 +357,7 @@ impl<T: ReceiveData> Selection<T> {
     pub fn prepare(
         &mut self,
         connection: &Connection,
+        image_preferences: ClipboardImagePreferences,
     ) -> Result<Option<ReadRequest<T>>, ClipboardReadError> {
         if self.receiving || self.ready().is_some() {
             return Ok(None);
@@ -357,7 +365,7 @@ impl<T: ReceiveData> Selection<T> {
         let Some(offer) = self.offer.clone() else {
             return Ok(None);
         };
-        let types = transfer::selected_types(&offer.mime_types, true);
+        let types = transfer::selected_types_with(&offer.mime_types, true, &image_preferences);
         if types.is_empty() {
             return Err(ClipboardReadError::UnsupportedContent);
         }
@@ -378,6 +386,7 @@ impl<T: ReceiveData> Selection<T> {
             _offer: offer,
             _permit: permit,
             slot,
+            image_preferences,
         }))
     }
 }
@@ -764,6 +773,7 @@ mod pending_read_tests {
             _offer: selection.offer.clone().unwrap(),
             _permit: pool.acquire().unwrap(),
             slot,
+            image_preferences: ClipboardImagePreferences::default(),
         }
         .run()
         .unwrap()
@@ -867,6 +877,7 @@ mod pending_read_tests {
                 _offer: selection.offer.clone().unwrap(),
                 _permit: permit.unwrap(),
                 slot: ReadSlot::default(),
+                image_preferences: ClipboardImagePreferences::default(),
             };
             awaiting_publication.push(request.run().unwrap());
         }

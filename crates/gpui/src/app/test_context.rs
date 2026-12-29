@@ -1419,7 +1419,6 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::Arc;
 
     async fn read(cx: &TestAppContext, url: &str) -> Option<(String, Vec<u8>)> {
         cx.update(|cx| cx.read_credentials(url)).await.unwrap()
@@ -1577,7 +1576,7 @@ mod tests {
     struct FeedbackRenderer {
         fails: Rc<Cell<bool>>,
         calls: Rc<Cell<usize>>,
-        atlas: Arc<HeadlessAtlas>,
+        atlas: Rc<HeadlessAtlas>,
     }
 
     impl PlatformHeadlessRenderer for FeedbackRenderer {
@@ -1585,7 +1584,7 @@ mod tests {
             &mut self,
             _: &Scene,
             _: Size<DevicePixels>,
-        ) -> anyhow::Result<image::RgbaImage> {
+        ) -> anyhow::Result<crate::BgraImage> {
             anyhow::bail!("feedback regression must use actual submission, not image capture")
         }
 
@@ -1595,7 +1594,7 @@ mod tests {
             Ok(())
         }
 
-        fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
             self.atlas.clone()
         }
     }
@@ -1613,7 +1612,7 @@ mod tests {
                 let renderer: Box<dyn PlatformHeadlessRenderer> = Box::new(FeedbackRenderer {
                     fails: fails.clone(),
                     calls: calls.clone(),
-                    atlas: Arc::new(HeadlessAtlas::default()),
+                    atlas: Rc::new(HeadlessAtlas::default()),
                 });
                 Ok(Some(renderer))
             })),

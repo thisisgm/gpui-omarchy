@@ -208,7 +208,7 @@ impl Harness {
                 .first()
                 .context("the script closed every window")?;
             if let Some(path) = &options.snap {
-                write_png(path, &host.pixels(window)?)?;
+                write_png(path, host.pixels(window)?)?;
             }
             if let Some(path) = &options.tree {
                 write_json(path, &host.tree(window)?)?;

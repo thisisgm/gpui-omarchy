@@ -181,7 +181,7 @@ impl SceneRenderer {
             Ok(RenderedImage {
                 frame: frame.name,
                 file_stem: variant.file_stem(scene, frame),
-                image: cx.capture_screenshot(window)?,
+                image: crate::compare::screenshot_rgba(cx.capture_screenshot(window)?)?,
             })
         })
     }
@@ -265,7 +265,9 @@ impl SceneRenderer {
                     })?;
                 }
                 settle(cx, window)?;
-                images.push(cx.capture_screenshot(window)?);
+                images.push(crate::compare::screenshot_rgba(
+                    cx.capture_screenshot(window)?,
+                )?);
             }
             Ok(images)
         })

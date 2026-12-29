@@ -4190,22 +4190,27 @@ impl WaylandClientStatePtr {
         };
         let mut state = client.borrow_mut();
         let connection = state.clipboard.connection.clone();
+        let image_preferences = state.common.borrow().clipboard_images.borrow().clone();
         let background = state.common.borrow().background_executor.clone();
         let foreground = state.common.borrow().foreground_executor.clone();
         let request = if primary {
-            state.clipboard.primary.prepare(&connection).map(|request| {
-                request.map(|request| {
-                    (
-                        request.generation,
-                        background.spawn(async move { request.run() }),
-                    )
+            state
+                .clipboard
+                .primary
+                .prepare(&connection, image_preferences)
+                .map(|request| {
+                    request.map(|request| {
+                        (
+                            request.generation,
+                            background.spawn(async move { request.run() }),
+                        )
+                    })
                 })
-            })
         } else {
             state
                 .clipboard
                 .selection
-                .prepare(&connection)
+                .prepare(&connection, image_preferences)
                 .map(|request| {
                     request.map(|request| {
                         (

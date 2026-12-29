@@ -20,7 +20,6 @@ use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowH
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
-    sync::Arc,
     time::Duration,
 };
 
@@ -80,12 +79,12 @@ impl HeadlessWindows {
             Some(create_renderer) => create_renderer()?,
             None => None,
         };
-        let sprite_atlas: Arc<dyn PlatformAtlas> = cfg_select! {
+        let sprite_atlas: Rc<dyn PlatformAtlas> = cfg_select! {
             any(test, feature = "headless-renderer") => match &renderer {
                 Some(renderer) => renderer.sprite_atlas(),
-                None => Arc::new(HeadlessAtlas::default()),
+                None => Rc::new(HeadlessAtlas::default()),
             },
-            _ => Arc::new(HeadlessAtlas::default()),
+            _ => Rc::new(HeadlessAtlas::default()),
         };
         Ok(Box::new(HeadlessWindow {
             #[cfg(any(test, feature = "headless-renderer"))]
@@ -118,7 +117,7 @@ struct HeadlessWindow {
     foreground_executor: ForegroundExecutor,
     background_executor: BackgroundExecutor,
     appearance: WindowAppearance,
-    sprite_atlas: Arc<dyn PlatformAtlas>,
+    sprite_atlas: Rc<dyn PlatformAtlas>,
     state: Rc<RefCell<HeadlessWindowState>>,
     _lease: Rc<()>,
 }
@@ -427,7 +426,9 @@ impl PlatformWindow for HeadlessWindow {
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn draw(&self, _scene: &Scene) {}
+    fn draw(&self, _scene: &Scene) -> crate::DrawOutcome {
+        crate::DrawOutcome::Presented
+    }
 
     #[cfg(any(test, feature = "headless-renderer"))]
     fn trim_memory(&self, level: TrimLevel) {
@@ -437,7 +438,7 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     #[cfg(any(test, feature = "headless-renderer"))]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<crate::BgraImage> {
         let size: Size<DevicePixels> = self.content_size().to_device_pixels(self.scale_factor());
         match self.renderer.borrow_mut().as_mut() {
             Some(renderer) => renderer.render_scene_to_image(scene, size),
@@ -445,7 +446,7 @@ impl PlatformWindow for HeadlessWindow {
         }
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.sprite_atlas.clone()
     }
 

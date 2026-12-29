@@ -2,13 +2,13 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use accesskit::ActionRequest;
 use anyhow::{Context as _, Result, bail, ensure};
+use gpui::BgraImage;
 use gpui::{
     AnyWindowHandle, App, AssetSource, Entity, HeadlessAppContext, Pixels,
     PlatformHeadlessRenderer, PlatformTextSystem, Point, Render, Size, Window, WindowAppearance,
     WindowId, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{HeadlessBackend, WgpuHeadlessRenderer};
-use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -236,7 +236,7 @@ impl Host {
     }
 
     /// Rasterizes the frame that `window` drew last, in device pixels.
-    pub fn pixels(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {
+    pub fn pixels(&mut self, window: AnyWindowHandle) -> Result<BgraImage> {
         ensure!(self.draws_pixels(), "the noop backend draws no pixels");
         self.cx.capture_screenshot(window)
     }

@@ -97,7 +97,7 @@ fn draw(
 ) -> anyhow::Result<Drawn> {
     let storage = !renderer.core.uses_texture_instance_data;
     renderer.core.compact_sprites = CompactSprites::new(compact && storage);
-    let image = renderer.render_scene_to_image(scene, device_size(SIZE.0, SIZE.1))?;
+    let image = renderer.render_rgba(scene, device_size(SIZE.0, SIZE.1))?;
     let runs = renderer.core.compact_sprites.runs.iter();
     Ok(Drawn {
         image,

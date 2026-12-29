@@ -78,7 +78,7 @@ fn fade_image(label: FadeLabel, mode: TextRenderingMode) -> Result<RgbaImage> {
     cx.simulate_window_scale_factor_change(window.into(), 1.);
     cx.simulate_window_subpixel_rendering_support(window.into(), true);
     cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
-    let image = cx.capture_screenshot(window.into())?;
+    let image = cx.capture_screenshot(window.into())?.into_rgba();
     cx.update_window(window.into(), |_, window, _| {
         let expected = if label.short {
             "M"
@@ -224,7 +224,7 @@ fn wave4b2a_cap_height_centers_capitals_in_a_fixed_line() -> Result<()> {
     let window = cx.open_window(size(px(180.), px(40.)), |_, cx| cx.new(|_| Pill))?;
     cx.simulate_window_scale_factor_change(window.into(), 1.);
     cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
-    let image = cx.capture_screenshot(window.into())?;
+    let image = cx.capture_screenshot(window.into())?.into_rgba();
     let center = |x| {
         let rows: Vec<_> = (0..40)
             .filter(|&y| (x..x + 90).any(|x| image.get_pixel(x, y).0[0] < 100))
@@ -310,7 +310,7 @@ fn wave4b2a_present_pixels_pointer_and_accesskit_share_bounds() -> Result<()> {
         })?;
         cx.simulate_window_scale_factor_change(window.into(), 1.);
         cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
-        let image = cx.capture_screenshot(window.into())?;
+        let image = cx.capture_screenshot(window.into())?.into_rgba();
         let blue = |x, y| image.get_pixel(x, y).0 == [0x30, 0x80, 0xc0, 255];
         assert!(
             blue(60, 20) && blue(99, 39),
@@ -385,7 +385,7 @@ fn wave4b2a_present_pixels_pointer_and_accesskit_share_bounds() -> Result<()> {
                 window.refresh();
                 window.draw(cx);
             })?;
-            let image = cx.capture_screenshot(window.into())?;
+            let image = cx.capture_screenshot(window.into())?.into_rgba();
             if let Some(control) = &identity {
                 assert_eq!(&image, control);
             } else {
@@ -457,7 +457,7 @@ fn wave4b2a_cached_subtrees_rebuild_when_the_presentation_changes() -> Result<()
             assert_eq!(count.hits, 0);
             assert_eq!(count.misses, 2);
         })?;
-        let image = cx.capture_screenshot(window.into())?;
+        let image = cx.capture_screenshot(window.into())?.into_rgba();
         assert_eq!(image.get_pixel(50, 12).0, expected);
         Ok(())
     };

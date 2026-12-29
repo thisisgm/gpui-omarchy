@@ -59,9 +59,13 @@ fn failed_present_freezes_hitboxes_until_success(cx: &mut TestAppContext) {
     draw_and_present(cx, handle.into(), at_right);
     cx.update_window(handle.into(), |_, window, cx| {
         assert!(window.mouse_hit_test.ids.is_empty());
+        assert!(window.needs_present.get() == super::PendingPresentation::Deferred);
+        let pending_draw = window.rendered_frame.frame_id;
         let frozen = window.pointer_frame().hit_test(at_left);
         assert_eq!(frozen.ids[0], original);
         window.present(cx);
+        assert!(!window.needs_present.get().is_pending());
+        assert_eq!(window.rendered_frame.frame_id, pending_draw);
         assert_eq!(window.mouse_hit_test.ids.len(), 1);
         assert_ne!(window.mouse_hit_test.ids[0], original);
         let updated = window.pointer_frame().hit_test(at_left);

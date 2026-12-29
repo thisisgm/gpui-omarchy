@@ -87,7 +87,7 @@ impl Render for Root {
 struct Harness {
     app: HeadlessAppContext,
     handle: WindowHandle<Root>,
-    atlas: Arc<dyn PlatformAtlas>,
+    atlas: Rc<dyn PlatformAtlas>,
     hits: Rc<RefCell<usize>>,
 }
 
@@ -169,7 +169,10 @@ impl Harness {
     }
 
     fn image(&mut self) -> RgbaImage {
-        self.app.capture_screenshot(self.handle.into()).unwrap()
+        self.app
+            .capture_screenshot(self.handle.into())
+            .unwrap()
+            .into_rgba()
     }
 
     fn has_leaving_node(&mut self) -> bool {

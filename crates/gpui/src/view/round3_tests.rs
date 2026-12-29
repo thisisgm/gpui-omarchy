@@ -144,7 +144,7 @@ fn bmp(channel: u8) -> Vec<u8> {
 }
 
 fn image_load(cx: &mut TestAppContext, plain: bool) {
-    let image = Arc::new(Image::from_bytes(ImageFormat::Bmp, bmp(u8::from(plain))));
+    let image = Arc::new(Image::from_bytes(ImageFormat::BMP, bmp(u8::from(plain))));
     let (handle, sibling, _) = open_memo(
         cx,
         Rc::new(move || {

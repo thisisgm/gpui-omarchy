@@ -6,7 +6,6 @@ use crate::{
     Window, WindowBounds, WindowHandle, WindowOptions, app::GpuiMode,
 };
 use anyhow::anyhow;
-use image::RgbaImage;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
 /// A test context that uses native windows and rendering instead of mocked rendering.
@@ -389,7 +388,7 @@ impl VisualTestAppContext {
     /// This renders the scene to an offscreen texture and reads the pixels directly,
     /// which does not require the window to be visible on screen.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {
+    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
         self.update_window(window, |_, window, _cx| window.render_to_image())?
     }
 

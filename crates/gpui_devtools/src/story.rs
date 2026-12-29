@@ -316,7 +316,7 @@ fn write_cell(
     let stem = context.file_stem();
     let png = if host.draws_pixels() {
         let name = format!("{stem}.png");
-        write_png(&out.join(&name), &host.pixels(window)?)?;
+        write_png(&out.join(&name), host.pixels(window)?)?;
         Some(name)
     } else {
         None

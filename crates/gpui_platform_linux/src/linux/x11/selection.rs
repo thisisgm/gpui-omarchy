@@ -1,8 +1,13 @@
 use crate::linux::transfer::{self, BYTE_LIMIT, TRANSFER_TIMEOUT, TYPE_LIMIT};
 use futures::channel::oneshot;
-use gpui::{ClipboardChange, ClipboardItem, ClipboardReadError, MimePayload, MimeRepresentation};
+use gpui::{
+    ClipboardChange, ClipboardImagePreferences, ClipboardItem, ClipboardReadError, MimePayload,
+    MimeRepresentation,
+};
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
+    rc::Rc,
     sync::{Arc, Mutex, atomic::Ordering},
     time::Instant,
 };
@@ -18,13 +23,17 @@ use x11rb::{
 pub(super) const CHUNK: usize = 64 * 1024;
 const INCR_THRESHOLD: usize = 256 * 1024;
 const MAX_TRANSFERS: usize = 16;
-fn preferred_mime_types() -> Vec<String> {
-    use strum::IntoEnumIterator;
+fn preferred_mime_types(image_preferences: &ClipboardImagePreferences) -> Vec<String> {
     let mut names = vec![
         transfer::GNOME_FILES.to_owned(),
         transfer::URI_LIST.to_owned(),
     ];
-    names.extend(gpui::ImageFormat::iter().map(|format| format.mime_type().to_owned()));
+    names.extend(
+        image_preferences
+            .formats()
+            .iter()
+            .map(|format| format.mime_type().to_owned()),
+    );
     names.extend(
         [
             "UTF8_STRING",
@@ -136,6 +145,7 @@ struct DecodeInput {
     representations: Vec<MimeRepresentation>,
     offered_types: Vec<String>,
     permit: ReceivePermit,
+    image_preferences: ClipboardImagePreferences,
 }
 type DecodeSlot = Arc<Mutex<Option<DecodeInput>>>;
 pub(crate) struct DecodeJob {
@@ -161,7 +171,13 @@ impl DecodeJob {
         let input = self.slot.lock().unwrap().take();
         let (result, permit) = if let Some(input) = input {
             let result = transfer::check(&self.cancel, self.deadline)
-                .and_then(|()| transfer::decode_offered(input.representations, input.offered_types))
+                .and_then(|()| {
+                    transfer::decode_offered(
+                        input.representations,
+                        input.offered_types,
+                        &input.image_preferences,
+                    )
+                })
                 .and_then(|item| transfer::check(&self.cancel, self.deadline).map(|()| item));
             (result, Some(input.permit))
         } else {
@@ -231,6 +247,7 @@ pub(crate) struct Clipboard<W: SelectionWire = Server> {
     pub changes: Vec<ClipboardChange>,
     pub decode_jobs: Vec<DecodeJob>,
     budget: ReceiveBudget,
+    image_preferences: Rc<RefCell<ClipboardImagePreferences>>,
     handover: Option<(Instant, Vec<oneshot::Sender<()>>)>,
     handover_sent: bool,
     handover_checked: bool,
@@ -250,7 +267,11 @@ impl Clipboard<Server> {
     ) -> anyhow::Result<calloop::RegistrationToken> {
         self.wire.register_event_wakeup(handle, drain)
     }
-    pub fn new(connection: Arc<XCBConnection>, root: Window) -> anyhow::Result<Self> {
+    pub fn new(
+        connection: Arc<XCBConnection>,
+        root: Window,
+        image_preferences: Rc<RefCell<ClipboardImagePreferences>>,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             wire: Server::new(connection, root)?,
             window: NONE,
@@ -268,6 +289,7 @@ impl Clipboard<Server> {
             changes: Vec::new(),
             decode_jobs: Vec::new(),
             budget: ReceiveBudget::default(),
+            image_preferences,
             handover: None,
             handover_sent: false,
             handover_checked: false,
@@ -337,11 +359,14 @@ impl<W: SelectionWire> Clipboard<W> {
             .iter()
             .map(|name| self.wire.atom(name))
             .collect::<Result<_, _>>()?;
-        for name in preferred_mime_types().iter().chain(
-            ["CLIPBOARD_MANAGER", "SAVE_TARGETS"]
-                .map(str::to_owned)
-                .iter(),
-        ) {
+        for name in preferred_mime_types(&self.image_preferences.borrow())
+            .iter()
+            .chain(
+                ["CLIPBOARD_MANAGER", "SAVE_TARGETS"]
+                    .map(str::to_owned)
+                    .iter(),
+            )
+        {
             self.wire.atom(name)?;
         }
         if self.window == NONE {
@@ -1004,7 +1029,7 @@ impl<W: SelectionWire> Clipboard<W> {
             };
             incoming.names.push((atom, name));
         }
-        let preferred = preferred_mime_types();
+        let preferred = preferred_mime_types(&self.image_preferences.borrow());
         if let Some((atom, name)) = preferred
             .iter()
             .find_map(|name| incoming.names.iter().find(|(_, offered)| offered == name))
@@ -1056,6 +1081,7 @@ impl<W: SelectionWire> Clipboard<W> {
                         .filter(|name| !name.is_empty())
                         .collect(),
                     permit: incoming.permit,
+                    image_preferences: self.image_preferences.borrow().clone(),
                 })));
                 self.wire.destroy(window);
                 let selection = &mut self.selections[primary as usize];
@@ -1076,7 +1102,7 @@ impl<W: SelectionWire> Clipboard<W> {
         Ok(())
     }
     fn desired_types(&self) -> anyhow::Result<Vec<(Atom, String)>> {
-        let names = preferred_mime_types();
+        let names = preferred_mime_types(&self.image_preferences.borrow());
         names
             .into_iter()
             .map(|name| self.wire.atom(&name).map(|atom| (atom, name)))

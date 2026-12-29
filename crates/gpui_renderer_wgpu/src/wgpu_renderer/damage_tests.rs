@@ -6,9 +6,8 @@ use crate::damage::BLUR_STEPS;
 use crate::test_allocator::{Allocated, allocated_by};
 use gpui::{
     AtlasKey, AtlasTile, BackdropBlur, ContentMask, Corners, Edges, Hsla, ImageId, PathBuilder,
-    PlatformAtlas as _, PlatformHeadlessRenderer as _, Point, PolychromeSprite, Quad,
-    RenderGlyphParams, RenderImageParams, Shadow, SpriteAnimationId, TransformationMatrix,
-    Underline, hsla, point, px, radians,
+    PlatformAtlas as _, Point, PolychromeSprite, Quad, RenderGlyphParams, RenderImageParams,
+    Shadow, SpriteAnimationId, TransformationMatrix, Underline, hsla, point, px, radians,
 };
 use std::{borrow::Cow, ffi::OsStr};
 
@@ -333,7 +332,7 @@ impl Ui {
 /// A window whose presents are compared with one another.
 struct Screen {
     renderer: WgpuHeadlessRenderer,
-    atlas: Arc<WgpuAtlas>,
+    atlas: Rc<WgpuAtlas>,
     damage: DamageTracker,
     shown: Option<image::RgbaImage>,
 }
@@ -375,7 +374,7 @@ impl Screen {
     ) -> anyhow::Result<Coverage> {
         self.damage.record(scene, size, &self.atlas);
         let rects = self.damage.rects();
-        let image = self.renderer.render_scene_to_image(scene, size)?;
+        let image = self.renderer.render_rgba(scene, size)?;
         let shown = self.shown.as_ref();
         let shown = shown.filter(|shown| shown.dimensions() == image.dimensions());
         assert!(shown.is_some() || rects.is_empty(), "{rects:?}");

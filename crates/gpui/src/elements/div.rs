@@ -6548,15 +6548,13 @@ mod tests {
 
         let cx = cx.add_empty_window();
         check(cx, |handle| {
-            crate::img(Arc::new(crate::RenderImage::new(SmallVec::from_const([
-                image::Frame::new(image::RgbaImage::new(1, 1)),
-            ]))))
-            .id("image")
-            .size_full()
-            .p(px(12.))
-            .overflow_scroll()
-            .track_scroll(handle)
-            .into_any_element()
+            crate::img(Arc::new(crate::RenderImage::for_test(1, 1, 1)))
+                .id("image")
+                .size_full()
+                .p(px(12.))
+                .overflow_scroll()
+                .track_scroll(handle)
+                .into_any_element()
         });
         check(cx, |handle| {
             crate::svg()

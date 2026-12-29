@@ -3865,8 +3865,8 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
-        let _ = self.draw_with_feedback(scene);
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
+        self.submit_frame(scene).outcome()
     }
 
     fn trim_memory(&self, level: TrimLevel) {
@@ -3876,7 +3876,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     #[cfg(feature = "test-support")]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui_renderer_wgpu::RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
         use anyhow::Context as _;
 
         let mut state = self.borrow_mut();
@@ -4020,11 +4020,11 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().frame_presented = Some(callback);
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         match &self.borrow().renderer {
             Some(renderer) => renderer.sprite_atlas().clone(),
             // GPUI asks again after `finish_opening`, and paints nothing before it.
-            None => Arc::new(HeadlessAtlas::default()),
+            None => Rc::new(HeadlessAtlas::default()),
         }
     }
 

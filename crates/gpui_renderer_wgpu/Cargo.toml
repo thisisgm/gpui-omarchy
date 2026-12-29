@@ -19,7 +19,7 @@ default = []
 bench-support = ["gpui/bench-support", "headless-renderer"]
 font-kit = ["dep:font-kit"]
 # `WgpuHeadlessRenderer`: draws scenes into an offscreen texture without a surface.
-headless-renderer = ["gpui/headless-renderer", "dep:image"]
+headless-renderer = ["gpui/headless-renderer"]
 test-support = ["gpui/test-support", "headless-renderer"]
 
 [dependencies]
@@ -29,7 +29,6 @@ bytemuck.workspace = true
 cosmic-text = "0.19.0"
 etagere.workspace = true
 itertools.workspace = true
-image = { workspace = true, optional = true }
 log.workspace = true
 parking_lot.workspace = true
 profiling.workspace = true

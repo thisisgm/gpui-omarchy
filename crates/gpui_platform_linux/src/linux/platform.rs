@@ -119,6 +119,7 @@ pub(crate) struct LinuxCommon {
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
     pub(crate) menus: Vec<OwnedMenu>,
+    pub(crate) clipboard_images: Rc<RefCell<gpui::ClipboardImagePreferences>>,
     app_name: Option<String>,
     app_id: Option<String>,
     system_notifications: crate::linux::system_notifications::SystemNotificationState,
@@ -183,6 +184,7 @@ impl LinuxCommon {
             callbacks,
             signal,
             menus: Vec::new(),
+            clipboard_images: Rc::new(RefCell::new(gpui::ClipboardImagePreferences::default())),
             app_name: None,
             app_id: None,
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
@@ -1396,6 +1398,10 @@ impl Platform for LinuxPlatform {
 
     fn on_native_drag(&self, callback: Box<dyn FnMut(gpui::NativeDragEvent)>) {
         self.common.borrow_mut().callbacks.native_drag = Some(callback);
+    }
+
+    fn set_clipboard_image_preferences(&self, preferences: gpui::ClipboardImagePreferences) {
+        self.common.borrow().clipboard_images.replace(preferences);
     }
 
     fn read_from_clipboard_async(

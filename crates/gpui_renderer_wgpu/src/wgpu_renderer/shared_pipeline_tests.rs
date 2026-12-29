@@ -2,7 +2,6 @@
 
 use super::tests::{assert_pixel, device_size, renderer_with_own_pipelines, solid_quad};
 use super::*;
-use gpui::PlatformHeadlessRenderer as _;
 use wgpu::{CompositeAlphaMode, TextureFormat};
 
 fn core(
@@ -10,7 +9,7 @@ fn core(
     format: TextureFormat,
     alpha: CompositeAlphaMode,
 ) -> WgpuRendererCore {
-    let atlas = Arc::new(WgpuAtlas::from_context(context));
+    let atlas = Rc::new(WgpuAtlas::from_context(context));
     WgpuRendererCore::new(context, atlas, format, alpha)
 }
 
@@ -30,10 +29,10 @@ fn windows_of_one_kind_share_one_set_of_pipelines() -> anyhow::Result<()> {
     let mut scene = Scene::default();
     scene.insert_primitive(solid_quad(0., 0., 16., 16., gpui::red()));
     scene.finish();
-    let image = first.render_scene_to_image(&scene, device_size(16, 16))?;
+    let image = first.render_rgba(&scene, device_size(16, 16))?;
     assert_pixel(&image, 8, 8, [255, 0, 0, 255]);
     drop(first);
-    assert!(second.render_scene_to_image(&scene, device_size(16, 16))? == image);
+    assert!(second.render_rgba(&scene, device_size(16, 16))? == image);
 
     let transparent = core(&context, format, CompositeAlphaMode::PreMultiplied);
     let other_format = match format {

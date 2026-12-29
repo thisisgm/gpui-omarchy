@@ -6,6 +6,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -55,7 +56,7 @@ fn svg_atlas_hits_parse_once_at_truncating_sizes(cx: &mut TestAppContext) {
     {
         source.0.store(0, Ordering::Relaxed);
         cx.update(|window, _| {
-            window.sprite_atlas = Arc::new(LimitedAtlas {
+            window.sprite_atlas = Rc::new(LimitedAtlas {
                 inner: HeadlessAtlas::default(),
                 limit,
             });
@@ -156,7 +157,7 @@ fn svg_mixed_image_paints_in_a_device_limited_atlas(cx: &mut TestAppContext) {
     assert_eq!(image.size(0), size(DevicePixels(1200), DevicePixels(60)));
     let cx = cx.add_empty_window();
     cx.update(|window, _| {
-        window.sprite_atlas = Arc::new(LimitedAtlas {
+        window.sprite_atlas = Rc::new(LimitedAtlas {
             inner: HeadlessAtlas::default(),
             limit: 1024,
         });

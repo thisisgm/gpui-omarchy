@@ -144,9 +144,9 @@ async fn next_frame(window: WindowHandle<Swatch>, cx: &mut AsyncApp) {
     panic!("the headless window runs no frames");
 }
 
-fn pixels(rgba: &[u8]) -> impl Iterator<Item = u32> {
-    rgba.chunks_exact(4)
-        .map(|pixel| u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]))
+fn pixels(bgra: &[u8]) -> impl Iterator<Item = u32> {
+    bgra.chunks_exact(4)
+        .map(|pixel| u32::from_be_bytes([0, pixel[2], pixel[1], pixel[0]]))
 }
 
 /// The bottom right pixel, away from the text and in the last row and column read back.
@@ -180,10 +180,16 @@ fn a_headless_app_draws_offscreen_on_the_software_backend() {
                     .update(cx, |_, window, _| window.render_to_image())
                     .expect("the window is open")
                     .expect("draw offscreen");
-                assert_eq!(image.dimensions(), (320, 240));
-                assert_eq!(corner(image.as_raw()), RED);
+                assert_eq!(
+                    (
+                        u32::from(image.size().width),
+                        u32::from(image.size().height)
+                    ),
+                    (320, 240)
+                );
+                assert_eq!(corner(image.as_bytes()), RED);
                 assert!(
-                    pixels(image.as_raw()).any(|pixel| pixel == 0),
+                    pixels(image.as_bytes()).any(|pixel| pixel == 0),
                     "the platform's text system draws no text"
                 );
                 assert!(
@@ -203,8 +209,14 @@ fn a_headless_app_draws_offscreen_on_the_software_backend() {
                     .update(cx, |_, window, _| window.render_to_image())
                     .expect("the window is open")
                     .expect("draw offscreen");
-                assert_eq!(image.dimensions(), (100, 50));
-                assert_eq!(corner(image.as_raw()), BLUE);
+                assert_eq!(
+                    (
+                        u32::from(image.size().width),
+                        u32::from(image.size().height)
+                    ),
+                    (100, 50)
+                );
+                assert_eq!(corner(image.as_bytes()), BLUE);
             });
         },
     );
@@ -280,14 +292,20 @@ fn visual_tests_capture_input_and_virtual_time_without_a_display() {
                 cx.capture_screenshot(window).expect("draw offscreen")
             };
             let image = capture(&mut cx);
-            assert_eq!(image.dimensions(), (320, 240));
-            assert_eq!(corner(image.as_raw()), RED);
+            assert_eq!(
+                (
+                    u32::from(image.size().width),
+                    u32::from(image.size().height)
+                ),
+                (320, 240)
+            );
+            assert_eq!(corner(image.as_bytes()), RED);
 
             cx.simulate_click(window, point(px(100.), px(100.)), Modifiers::none());
-            assert_eq!(corner(capture(&mut cx).as_raw()), GREEN);
+            assert_eq!(corner(capture(&mut cx).as_bytes()), GREEN);
 
             cx.advance_clock(DELAY);
-            assert_eq!(corner(capture(&mut cx).as_raw()), BLUE);
+            assert_eq!(corner(capture(&mut cx).as_bytes()), BLUE);
         },
     );
 }

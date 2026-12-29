@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use gpui::BgraImage;
 use image::{ImageFormat, RgbaImage};
 use serde::Serialize;
 
@@ -32,13 +33,16 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
-pub(crate) fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
+pub(crate) fn encode_png(image: BgraImage) -> Result<Vec<u8>> {
     let mut png = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut png, ImageFormat::Png)?;
+    let size = image.size();
+    let rgba = RgbaImage::from_raw_bgra(size.width.into(), size.height.into(), image.into_bytes())
+        .context("converting screenshot for PNG output")?;
+    rgba.write_to(&mut png, ImageFormat::Png)?;
     Ok(png.into_inner())
 }
 
-pub(crate) fn write_png(path: &Path, image: &RgbaImage) -> Result<()> {
+pub(crate) fn write_png(path: &Path, image: BgraImage) -> Result<()> {
     create(path)?
         .write_all(&encode_png(image)?)
         .with_context(|| format!("writing {}", path.display()))

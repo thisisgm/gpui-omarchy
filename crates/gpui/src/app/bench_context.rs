@@ -1044,7 +1044,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                         .get(window.window_id())
                         .and_then(Option::as_deref)
                         .expect("renderer session window must remain open");
-                    !window.invalidator.is_dirty() && !window.needs_present.get()
+                    !window.invalidator.is_dirty() && !window.needs_present.get().is_pending()
                 };
                 let dispatch_frames = |cx: &Self| {
                     check_deadline();
@@ -1732,8 +1732,14 @@ mod tests {
         );
     }
 
+    fn blank_image(size: crate::Size<crate::DevicePixels>) -> Result<crate::BgraImage> {
+        let width = size.width.0.max(1) as u32;
+        let height = size.height.0.max(1) as u32;
+        crate::BgraImage::from_bgra(width, height, vec![0; width as usize * height as usize * 4])
+    }
+
     struct RecordingRenderer {
-        atlas: Arc<dyn crate::PlatformAtlas>,
+        atlas: Rc<dyn crate::PlatformAtlas>,
         next_frame_ms: u64,
         frame_times: Vec<Duration>,
         vertex_invocations: Vec<u64>,
@@ -1743,7 +1749,7 @@ mod tests {
     impl RecordingRenderer {
         fn new(first_frame_ms: u64) -> Self {
             Self {
-                atlas: Arc::new(crate::HeadlessAtlas::default()),
+                atlas: Rc::new(crate::HeadlessAtlas::default()),
                 next_frame_ms: first_frame_ms,
                 frame_times: Vec::new(),
                 vertex_invocations: Vec::new(),
@@ -1757,11 +1763,8 @@ mod tests {
             &mut self,
             _scene: &crate::Scene,
             size: crate::Size<crate::DevicePixels>,
-        ) -> Result<image::RgbaImage> {
-            Ok(image::RgbaImage::new(
-                size.width.0.max(1) as u32,
-                size.height.0.max(1) as u32,
-            ))
+        ) -> Result<crate::BgraImage> {
+            blank_image(size)
         }
 
         fn render_scene(
@@ -1777,7 +1780,7 @@ mod tests {
             Ok(())
         }
 
-        fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+        fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
             self.atlas.clone()
         }
 
@@ -1916,7 +1919,7 @@ mod tests {
     #[test]
     fn bench_renderer_skips_unsupported_gpu_stats_without_failing() {
         struct UnsupportedRenderer {
-            atlas: Arc<dyn crate::PlatformAtlas>,
+            atlas: Rc<dyn crate::PlatformAtlas>,
         }
 
         impl PlatformHeadlessRenderer for UnsupportedRenderer {
@@ -1924,11 +1927,8 @@ mod tests {
                 &mut self,
                 _scene: &crate::Scene,
                 size: crate::Size<crate::DevicePixels>,
-            ) -> Result<image::RgbaImage> {
-                Ok(image::RgbaImage::new(
-                    size.width.0.max(1) as u32,
-                    size.height.0.max(1) as u32,
-                ))
+            ) -> Result<crate::BgraImage> {
+                blank_image(size)
             }
 
             fn render_scene(
@@ -1939,7 +1939,7 @@ mod tests {
                 Ok(())
             }
 
-            fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+            fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
                 self.atlas.clone()
             }
         }
@@ -1947,7 +1947,7 @@ mod tests {
         let platform = bench_platform(
             Some(Box::new(|| {
                 Ok(Some(Box::new(UnsupportedRenderer {
-                    atlas: Arc::new(crate::HeadlessAtlas::default()),
+                    atlas: Rc::new(crate::HeadlessAtlas::default()),
                 })))
             })),
             Arc::new(crate::NoopTextSystem::new()),

@@ -286,6 +286,21 @@ impl Application {
         self
     }
 
+    /// Replaces the raster decoder for resources and in-memory images.
+    pub fn with_image_decoder(self, decoder: Arc<dyn crate::ImageDecoder>) -> Self {
+        self.0.borrow_mut().image_decoder = decoder;
+        self
+    }
+
+    /// Prefers these clipboard image representations without filtering other formats.
+    pub fn with_clipboard_image_preferences(self, formats: &[crate::ImageFormat]) -> Self {
+        self.0
+            .borrow()
+            .platform
+            .set_clipboard_image_preferences(crate::ClipboardImagePreferences::new(formats));
+        self
+    }
+
     /// Sets the HTTP client for the application.
     pub fn with_http_client(self, http_client: Arc<dyn HttpClient>) -> Self {
         let mut context_lock = self.0.borrow_mut();
@@ -1055,6 +1070,7 @@ pub struct App {
     // assets
     pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
     asset_source: Arc<dyn AssetSource>,
+    image_decoder: Arc<dyn crate::ImageDecoder>,
     pub(crate) svg_renderer: SvgRenderer,
     file_system: Arc<dyn crate::file_system::FileSystem>,
     http_client: Arc<dyn HttpClient>,
@@ -1147,6 +1163,7 @@ impl App {
                 active_drag_session: None,
                 last_drag_id: 0,
                 platform_owned_drag: None,
+                image_decoder: Arc::new(crate::DefaultImageDecoder),
                 file_system: Arc::new(crate::file_system::LocalFileSystem::new(
                     background_executor.clone(),
                 )),
@@ -2442,6 +2459,17 @@ impl App {
         self.restart_arguments = arguments;
     }
 
+    /// The raster decoder used for this application's image assets.
+    pub fn image_decoder(&self) -> &Arc<dyn crate::ImageDecoder> {
+        &self.image_decoder
+    }
+
+    /// Installs a raster decoder before loading images in tests and benchmarks.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
+        self.image_decoder = decoder;
+    }
+
     /// Returns the HTTP client for the application.
     pub fn http_client(&self) -> Arc<dyn HttpClient> {
         self.http_client.clone()
@@ -2562,8 +2590,10 @@ impl App {
                     if this.pending_effects.is_empty() {
                         for window in this.windows.values_mut().flatten() {
                             window.reap_dropped_images();
+                            // The platform already paces retries for a deferred scene.
                             if window.invalidator.is_dirty()
                                 || window.needs_present.get()
+                                    == crate::window::PendingPresentation::Ready
                                 || !window.next_frame_callbacks.borrow().is_empty()
                             {
                                 window.platform_window.schedule_frame();
@@ -3768,7 +3798,7 @@ impl App {
         self.platform.can_select_mixed_files_and_dirs()
     }
 
-    /// Removes an image from the sprite atlas on all windows.
+    /// Requests removal of an image from the sprite atlas on all windows.
     ///
     /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
     /// This is a no-op if the image is not in the sprite atlas.

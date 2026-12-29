@@ -836,14 +836,10 @@ impl X11WindowState {
 
             if let Some(image) = params.icon {
                 // https://specifications.freedesktop.org/wm-spec/1.4/ar01s05.html#id-1.6.13
-                let property_size = 2 + (image.width() * image.height()) as usize;
-                let mut property_data: Vec<u32> = Vec::with_capacity(property_size);
-                property_data.push(image.width());
-                property_data.push(image.height());
-                property_data.extend(image.pixels().map(|px| {
-                    let [r, g, b, a]: [u8; 4] = px.0;
-                    u32::from_le_bytes([b, g, r, a])
-                }));
+                let size = image.size();
+                let mut property_data = Vec::with_capacity(2 + image.pixels().len());
+                property_data.extend([u32::from(size.width), u32::from(size.height)]);
+                property_data.extend(image.pixels().iter().copied().map(u32::from_le_bytes));
 
                 check_reply(
                     || "X11 ChangeProperty32 for _NET_ICON_NAME failed.",
@@ -1860,7 +1856,7 @@ impl PlatformWindow for X11Window {
     }
 
     #[cfg(feature = "test-support")]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui_renderer_wgpu::RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
         let mut state = self.0.state.borrow_mut();
         let background = state.background_appearance;
         state
@@ -1876,8 +1872,8 @@ impl PlatformWindow for X11Window {
         }
     }
 
-    fn draw(&self, scene: &Scene) {
-        let _ = self.submit_frame(scene);
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
+        self.submit_frame(scene).outcome()
     }
 
     fn submit_frame(&self, scene: &Scene) -> FrameSubmission {
@@ -1925,7 +1921,7 @@ impl PlatformWindow for X11Window {
         }
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.0
             .state
             .borrow()

@@ -289,11 +289,11 @@ fn finishing_the_open_hands_the_window_its_final_atlas(cx: &mut TestAppContext) 
     opened
         .window
         .update(cx, |_, window, _| {
-            assert!(Arc::ptr_eq(
+            assert!(Rc::ptr_eq(
                 &window.sprite_atlas,
                 &window.platform_window.sprite_atlas()
             ));
-            assert!(!Arc::ptr_eq(
+            assert!(!Rc::ptr_eq(
                 &window.sprite_atlas,
                 stand_in.borrow().as_ref().unwrap()
             ));

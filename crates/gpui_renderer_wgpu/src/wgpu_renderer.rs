@@ -5,7 +5,9 @@ use crate::damage::{DISABLE_PARTIAL_DAMAGE_VARIABLE, DamageTracker};
 #[cfg(not(target_family = "wasm"))]
 use crate::pipeline_cache::{DiskPipelineCache, PipelineKind, PipelineVariant};
 #[cfg(not(target_family = "wasm"))]
-use crate::wgpu_context::{BackendFailures, backend_attempts, opengl_forced, vulkan_drivers_named};
+use crate::wgpu_context::{
+    BackendFailures, backend_attempts, opengl_forced, presents_nothing, vulkan_drivers_named,
+};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 pub(crate) use backdrop_blur::shows_blur;
@@ -452,7 +454,7 @@ struct CachedTextureBindGroup {
 
 struct WgpuRendererCore {
     resources: WgpuResources,
-    atlas: Arc<WgpuAtlas>,
+    atlas: Rc<WgpuAtlas>,
     gamma_offset: u64,
     instance_data_capacity: u64,
     max_instance_data_size: u64,
@@ -515,7 +517,7 @@ pub struct WgpuRenderer {
     configure_refusals: ConfigureRefusals,
     /// The surface refuses this GPU, so [`Self::recover`] chooses one again as a first window would.
     select_gpu: bool,
-    atlas: Arc<WgpuAtlas>,
+    atlas: Rc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
@@ -618,7 +620,7 @@ impl WgpuRenderer {
                 }
             };
 
-        let atlas = Arc::new(WgpuAtlas::from_context(context));
+        let atlas = Rc::new(WgpuAtlas::from_context(context));
 
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
@@ -655,6 +657,12 @@ impl WgpuRenderer {
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
         let mut failures = BackendFailures::default();
+        let is_x11 = matches!(
+            raw_window_handle,
+            raw_window_handle::RawWindowHandle::Xcb(_)
+                | raw_window_handle::RawWindowHandle::Xlib(_)
+        );
+        let mut black_window_fallback = None;
         // Bringing up a backend loads its driver, so the software pass reuses the instances of the hardware pass.
         let mut instances: Vec<(wgpu::Backends, wgpu::Instance)> = Vec::new();
         for &(backends, reject_software) in
@@ -705,6 +713,9 @@ impl WgpuRenderer {
                 )
             };
             match attempt {
+                Ok(created) if is_x11 && presents_nothing(&created.0.adapter, &created.1) => {
+                    black_window_fallback = Some(created);
+                }
                 Ok(created) => return Ok(created),
                 Err(error) => {
                     let kind = if reject_software { "hardware " } else { "" };
@@ -712,6 +723,14 @@ impl WgpuRenderer {
                     failures.record(backends, error);
                 }
             }
+        }
+        if let Some(created) = black_window_fallback {
+            warn!(
+                "{} cannot draw into this X11 window. Install Mesa's OpenGL driver (libEGL), \
+                 or Mesa 24.0.2 or later.",
+                created.0.adapter.get_info().driver_info,
+            );
+            return Ok(created);
         }
         Err(failures.into_error())
     }
@@ -736,7 +755,7 @@ impl WgpuRenderer {
         surface: wgpu::Surface<'static>,
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
-        let atlas = Arc::new(WgpuAtlas::from_context(context));
+        let atlas = Rc::new(WgpuAtlas::from_context(context));
         Self::new_internal(None, context, surface, config, false, None, None, atlas)
     }
 
@@ -910,7 +929,7 @@ impl WgpuRenderer {
             wgpu::CompositeAlphaMode,
         )>,
         compositor_gpu: Option<CompositorGpuHint>,
-        atlas: Arc<WgpuAtlas>,
+        atlas: Rc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
         // Adapter selection configures the surface with this same configuration when it creates the
         // context. Any other surface is configured by its first draw, at the size it has by then.
@@ -1692,7 +1711,7 @@ impl WgpuRenderer {
         }
     }
 
-    pub fn sprite_atlas(&self) -> &Arc<WgpuAtlas> {
+    pub fn sprite_atlas(&self) -> &Rc<WgpuAtlas> {
         &self.atlas
     }
 
@@ -1723,7 +1742,7 @@ impl WgpuRenderer {
         &mut self,
         scene: &Scene,
         background: gpui::WindowBackgroundAppearance,
-    ) -> Result<image::RgbaImage> {
+    ) -> Result<gpui::BgraImage> {
         anyhow::ensure!(
             !self.device_lost(),
             "render_to_image unavailable while recovering from a lost device"
@@ -1743,7 +1762,7 @@ impl WgpuRenderer {
         let target = core.create_render_target(size);
         let image = core
             .render_frame(scene, &target.view, size, clear_color, None)
-            .and_then(|()| core.read_render_target(&target));
+            .and_then(|()| core.read_render_target(&target, !opaque));
         // A GPU error explains a failed readback, so report it first.
         if let Some(error) = self
             .device_errors
@@ -1751,11 +1770,7 @@ impl WgpuRenderer {
         {
             anyhow::bail!("GPU error while rendering to an image: {error}");
         }
-        let mut image = image?;
-        if !opaque {
-            unpremultiply(&mut image);
-        }
-        Ok(image)
+        image
     }
 
     /// Presents the whole window next time, also if the scene stays the same. Call this when the
@@ -2195,7 +2210,7 @@ fn run_on_threads<'a, T: Send>(
 impl WgpuRendererCore {
     fn new(
         context: &WgpuContext,
-        atlas: Arc<WgpuAtlas>,
+        atlas: Rc<WgpuAtlas>,
         target_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) -> Self {
@@ -3670,21 +3685,6 @@ impl WgpuRenderer {
     }
 }
 
-/// Divides the alpha back out of premultiplied colors, as image files store them.
-#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-fn unpremultiply(image: &mut image::RgbaImage) {
-    for pixel in image.pixels_mut() {
-        let [red, green, blue, alpha] = pixel.0;
-        if alpha != 0 {
-            let straight = |channel: u8| {
-                let (channel, alpha) = (u32::from(channel), u32::from(alpha));
-                ((channel * 255 + alpha / 2) / alpha).min(255) as u8
-            };
-            pixel.0 = [straight(red), straight(green), straight(blue), alpha];
-        }
-    }
-}
-
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 struct OffscreenRenderTarget {
     texture: wgpu::Texture,
@@ -3733,10 +3733,11 @@ impl WgpuRendererCore {
     fn read_render_target(
         &self,
         target: &OffscreenRenderTarget,
-    ) -> anyhow::Result<image::RgbaImage> {
+        premultiplied: bool,
+    ) -> anyhow::Result<gpui::BgraImage> {
         let swap_red_and_blue = match target.texture.format() {
-            wgpu::TextureFormat::Bgra8Unorm => true,
-            wgpu::TextureFormat::Rgba8Unorm => false,
+            wgpu::TextureFormat::Bgra8Unorm => false,
+            wgpu::TextureFormat::Rgba8Unorm => true,
             format => anyhow::bail!("reading back {format:?} render targets is not supported"),
         };
         let device = &self.resources.device;
@@ -3828,7 +3829,11 @@ impl WgpuRendererCore {
                 pixel.swap(0, 2);
             }
         }
-        image::RgbaImage::from_raw(width, height, bytes).context("the pixels don't fill the image")
+        if premultiplied {
+            gpui::BgraImage::from_premultiplied_bgra(width, height, bytes)
+        } else {
+            gpui::BgraImage::from_bgra(width, height, bytes)
+        }
     }
 }
 
@@ -4086,7 +4091,7 @@ impl WgpuHeadlessRenderer {
         let observed_error_generation = context.errors().current_generation();
         #[cfg(feature = "bench-support")]
         let gpu_frame_profiler = GpuFrameProfiler::new(&context.device, &context.queue);
-        let atlas = Arc::new(WgpuAtlas::from_context(&context));
+        let atlas = Rc::new(WgpuAtlas::from_context(&context));
         let core = WgpuRendererCore::new(
             &context,
             atlas,
@@ -4190,16 +4195,32 @@ impl WgpuHeadlessRenderer {
         Ok(())
     }
 
-    fn read_image(&mut self) -> anyhow::Result<image::RgbaImage> {
+    #[cfg(test)]
+    fn render_rgba(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<image::RgbaImage> {
+        gpui::PlatformHeadlessRenderer::render_scene_to_image(self, scene, size).map(test_rgba)
+    }
+
+    fn read_image(&mut self) -> anyhow::Result<gpui::BgraImage> {
         let target = self
             .render_target
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
-        let image = self.core.read_render_target(target);
+        let image = self.core.read_render_target(target, false);
         // A GPU error explains a failed readback, so report it first.
         self.check_gpu_errors()?;
         image
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+fn test_rgba(image: gpui::BgraImage) -> image::RgbaImage {
+    let size = image.size();
+    image::RgbaImage::from_raw_bgra(size.width.into(), size.height.into(), image.into_bytes())
+        .expect("packed pixel buffer")
 }
 
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
@@ -4208,7 +4229,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> anyhow::Result<image::RgbaImage> {
+    ) -> anyhow::Result<gpui::BgraImage> {
         self.render(scene, size, false)?;
         self.read_image()
     }
@@ -4217,7 +4238,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         self.render(scene, size, true)
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
         self.core.atlas.clone()
     }
 
@@ -4529,7 +4550,7 @@ mod tests {
         }
         scene.finish();
 
-        let image = renderer.render_scene_to_image(&scene, device_size(257, 96))?;
+        let image = renderer.render_rgba(&scene, device_size(257, 96))?;
         save_visual_capture(&image, "gradient.png")?;
         assert_pixel(&image, 128, 25, [128, 128, 128, 255]);
         assert_pixel(&image, 128, 73, [99, 99, 99, 255]);
@@ -4552,7 +4573,7 @@ mod tests {
         }
         scene.finish();
 
-        let image = renderer.render_scene_to_image(&scene, device_size(120, 120))?;
+        let image = renderer.render_rgba(&scene, device_size(120, 120))?;
         // In this 45-degree gradient progress is (x + 40 - y) / 160 at pixel centers.
         for row in [40, 80] {
             assert_pixel(&image, 57, row + 38, RED);
@@ -4597,8 +4618,8 @@ mod tests {
                 );
                 scene.insert_primitive(quad);
                 scene.finish();
-                let image = renderer
-                    .render_scene_to_image(&scene, device_size(width as i32, height as i32))?;
+                let image =
+                    renderer.render_rgba(&scene, device_size(width as i32, height as i32))?;
                 for (line, expected) in [
                     (CENTER - 1, if forward { RED } else { BLUE }),
                     (CENTER, BLUE),
@@ -4669,7 +4690,7 @@ mod tests {
         scene.insert_primitive(popover);
         scene.finish();
 
-        let image = renderer.render_scene_to_image(&scene, device_size(480, 248))?;
+        let image = renderer.render_rgba(&scene, device_size(480, 248))?;
         save_visual_capture(&image, "shadow.png")?;
         let mut levels = [false; 2];
         for y in 0..8 {
@@ -4782,7 +4803,7 @@ mod tests {
         }
         scene.finish();
 
-        let image = renderer.render_scene_to_image(&scene, device_size(384, 64))?;
+        let image = renderer.render_rgba(&scene, device_size(384, 64))?;
         let samples = [
             (0, 0),
             (32, 0),
@@ -4858,11 +4879,11 @@ mod tests {
 
         let mut software = WgpuHeadlessRenderer::with_backend(HeadlessBackend::Software)?;
         assert_eq!(software.adapter_info().device_type, wgpu::DeviceType::Cpu);
-        let image = software.render_scene_to_image(&scene, device_size(8, 8))?;
+        let image = software.render_rgba(&scene, device_size(8, 8))?;
         assert_pixel(&image, 4, 4, RED);
 
         let mut auto = WgpuHeadlessRenderer::with_backend(HeadlessBackend::Auto)?;
-        let image = auto.render_scene_to_image(&scene, device_size(8, 8))?;
+        let image = auto.render_rgba(&scene, device_size(8, 8))?;
         assert_pixel(&image, 4, 4, RED);
 
         match WgpuHeadlessRenderer::with_backend(HeadlessBackend::Hardware) {
@@ -4922,7 +4943,7 @@ mod tests {
             let mut scene = Scene::default();
             scene.insert_primitive(solid_quad(0.0, 0.0, 8.0, 8.0, gpui::red()));
             scene.finish();
-            let image = renderer.render_scene_to_image(&scene, device_size(8, 8))?;
+            let image = renderer.render_rgba(&scene, device_size(8, 8))?;
             assert_pixel(&image, 4, 4, RED);
             Ok(())
         };
@@ -4970,7 +4991,7 @@ mod tests {
         scene.insert_primitive(solid_quad(32.0, 0.0, 32.0, 32.0, gpui::blue()));
         scene.finish();
 
-        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+        let image = renderer.render_rgba(&scene, device_size(64, 32))?;
         assert_eq!(image.dimensions(), (64, 32));
         assert_pixel(&image, 8, 16, RED);
         assert_pixel(&image, 24, 16, RED);
@@ -5102,7 +5123,7 @@ mod tests {
             };
             renderer.render_scene(scene, device_size(32, 32))?;
         }
-        renderer.render_scene_to_image(&quad_scene, device_size(32, 32))?;
+        renderer.render_rgba(&quad_scene, device_size(32, 32))?;
 
         let stats = renderer.take_gpu_stats()?;
         let expected_frames = |supported: bool| if supported { frame_count } else { 0 };
@@ -5151,7 +5172,7 @@ mod tests {
             !renderer.core.depth_prepass,
             "a desktop GPU draws without the depth prepass"
         );
-        let image = renderer.render_scene_to_image(&layered_scene(), device_size(64, 16))?;
+        let image = renderer.render_rgba(&layered_scene(), device_size(64, 16))?;
         assert!(renderer.core.depth_texture.is_none());
         assert!(renderer.core.resources.pipelines.opaque_quads.is_none());
         let [red, green, blue, _] = image.get_pixel(8, 8).0;
@@ -5178,9 +5199,9 @@ mod tests {
     fn painter_order_matches_the_depth_prepass() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let scene = layered_scene();
-        let painted = renderer.render_scene_to_image(&scene, device_size(64, 16))?;
+        let painted = renderer.render_rgba(&scene, device_size(64, 16))?;
         renderer.core.force_depth_prepass(true);
-        let depth_tested = renderer.render_scene_to_image(&scene, device_size(64, 16))?;
+        let depth_tested = renderer.render_rgba(&scene, device_size(64, 16))?;
         assert!(renderer.core.depth_texture.is_some());
         assert!(
             painted
@@ -5236,13 +5257,13 @@ mod tests {
         });
         scene.finish();
 
-        let image = renderer.render_scene_to_image(&scene, device_size(32, 8))?;
+        let image = renderer.render_rgba(&scene, device_size(32, 8))?;
         let instances = renderer.core.resources.instance_bind_group.clone();
         assert_pixel(&image, 2, 4, RED);
         assert_pixel(&image, 14, 4, RED);
         assert_pixel(&image, 21, 3, [255, 255, 255, 255]);
         assert_pixel(&image, 28, 4, BLACK);
-        let image = renderer.render_scene_to_image(&scene, device_size(32, 8))?;
+        let image = renderer.render_rgba(&scene, device_size(32, 8))?;
         assert_pixel(&image, 21, 3, [255, 255, 255, 255]);
         assert!(
             renderer.core.resources.instance_bind_group == instances,
@@ -5309,7 +5330,7 @@ mod tests {
         let bindings = renderer.core.write_instances(&scene, &mut offset)?;
         assert!(bindings.polychrome_sprites.first_instance > 0);
 
-        let image = renderer.render_scene_to_image(&scene, device_size(40, 12))?;
+        let image = renderer.render_rgba(&scene, device_size(40, 12))?;
         for (index, color) in colors.into_iter().enumerate() {
             let x = 4 + index as u32 * 10;
             assert_pixel(&image, x + 3, 5, color);
@@ -5406,14 +5427,14 @@ mod tests {
         };
 
         let (small, tiles) = quads_and_glyphs(&atlas, 0..4, 100);
-        let expected = renderer.render_scene_to_image(&small, size)?;
+        let expected = renderer.render_rgba(&small, size)?;
         assert_pixel(&expected, 40, 33, [1, 40, 50, 255]);
         let base = used(&renderer);
         assert_eq!(base.0, INITIAL_INSTANCE_BUFFER_SIZE);
 
         let (large, _) = quads_and_glyphs(&atlas, 0..4_000, 100_000);
         renderer.render_scene(&large, size)?;
-        assert!(renderer.render_scene_to_image(&small, size)? == expected);
+        assert!(renderer.render_rgba(&small, size)? == expected);
         let spiked = used(&renderer);
         assert!(spiked.0 >= 8 * base.0, "{spiked:?}");
         assert!(spiked.2 >= 4 * base.2, "{spiked:?}");
@@ -5439,11 +5460,11 @@ mod tests {
         assert!(trimmed.1 <= spiked.1 / 100, "{trimmed:?}");
 
         // The tiles that stayed, then every glyph rasterized again.
-        assert!(renderer.render_scene_to_image(&small, size)? == expected);
+        assert!(renderer.render_rgba(&small, size)? == expected);
         assert_eq!(atlas.evict_unused(3), 4);
         assert_eq!(atlas.occupied_bytes(), 0);
         let (again, _) = quads_and_glyphs(&atlas, 0..4, 100);
-        assert!(renderer.render_scene_to_image(&again, size)? == expected);
+        assert!(renderer.render_rgba(&again, size)? == expected);
 
         // It grows again when it has to.
         let (large, _) = quads_and_glyphs(&atlas, 0..4_000, 100_000);
@@ -5529,7 +5550,7 @@ mod tests {
         });
         scene.finish();
 
-        let image = renderer.render_scene_to_image(&scene, device_size(width, height))?;
+        let image = renderer.render_rgba(&scene, device_size(width, height))?;
         for (x, y) in [
             (0, 0),
             (1099, 0),
@@ -5577,7 +5598,7 @@ mod tests {
         });
         scene.finish();
 
-        let image = renderer.render_scene_to_image(&scene, device_size(8, 8))?;
+        let image = renderer.render_rgba(&scene, device_size(8, 8))?;
         assert_pixel(&image, 3, 3, [255, 255, 255, 255]);
         assert!(
             renderer
@@ -5588,7 +5609,7 @@ mod tests {
         );
 
         renderer.core.atlas.remove(&key);
-        let image = renderer.render_scene_to_image(&scene, device_size(8, 8))?;
+        let image = renderer.render_rgba(&scene, device_size(8, 8))?;
         assert_pixel(&image, 3, 3, BLACK);
         assert!(
             renderer.core.resources.atlas_texture_bind_groups.is_empty(),
@@ -5641,18 +5662,18 @@ mod tests {
         scene.finish();
 
         // 13 px rows are 52 bytes, forcing readback to strip copy-row padding.
-        let image = renderer.render_scene_to_image(&scene, device_size(13, 7))?;
+        let image = renderer.render_rgba(&scene, device_size(13, 7))?;
         assert_eq!(image.dimensions(), (13, 7));
         assert_pixel(&image, 0, 0, BLACK);
         assert_pixel(&image, 3, 3, RED);
         assert_pixel(&image, 12, 6, BLACK);
 
-        let image = renderer.render_scene_to_image(&scene, device_size(17, 9))?;
+        let image = renderer.render_rgba(&scene, device_size(17, 9))?;
         assert_eq!(image.dimensions(), (17, 9));
         assert_pixel(&image, 3, 3, RED);
         assert_pixel(&image, 16, 8, BLACK);
 
-        let image = renderer.render_scene_to_image(&Scene::default(), device_size(13, 7))?;
+        let image = renderer.render_rgba(&Scene::default(), device_size(13, 7))?;
         assert_eq!(image.dimensions(), (13, 7));
         assert!(image.pixels().all(|pixel| pixel.0 == BLACK));
         Ok(())
@@ -5698,15 +5719,13 @@ mod tests {
                 "{size:?} should be rejected"
             );
             assert!(
-                renderer
-                    .render_scene_to_image(&Scene::default(), size)
-                    .is_err(),
+                renderer.render_rgba(&Scene::default(), size).is_err(),
                 "{size:?} should be rejected"
             );
         }
 
         // Rejection must leave the renderer usable.
-        let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
+        let image = renderer.render_rgba(&Scene::default(), device_size(4, 4))?;
         assert_eq!(image.dimensions(), (4, 4));
         Ok(())
     }
@@ -6018,7 +6037,7 @@ mod frame_tests {
             desired_maximum_frame_latency: 1,
         };
         let provisional = WgpuRenderer::provisional_surface_configuration(&context.device, &config);
-        let atlas = Arc::new(WgpuAtlas::from_context(&context));
+        let atlas = Rc::new(WgpuAtlas::from_context(&context));
         let shared: GpuContext = Rc::new(RefCell::new(Some(context)));
         let context = shared.borrow();
         WgpuRenderer::new_internal(
@@ -6054,12 +6073,12 @@ mod frame_tests {
         scene.insert_primitive(solid_quad(32.0, 0.0, 16.0, 32.0, gpui::blue().opacity(0.5)));
         scene.finish();
 
-        let image = renderer.render_to_image(&scene, Opaque)?;
+        let image = test_rgba(renderer.render_to_image(&scene, Opaque)?);
         assert_eq!(image.dimensions(), (64, 32), "the window's drawable size");
         assert_pixel(&image, 16, 16, RED);
         assert_pixel(&image, 63, 31, [0, 0, 0, 255]);
 
-        let image = renderer.render_to_image(&scene, Transparent)?;
+        let image = test_rgba(renderer.render_to_image(&scene, Transparent)?);
         assert_pixel(&image, 16, 16, RED);
         assert_pixel(&image, 40, 16, [0, 0, 255, 128]);
         assert_pixel(&image, 63, 31, [0, 0, 0, 0]);

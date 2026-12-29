@@ -330,6 +330,7 @@ impl<T: NativeOffer + ReceiveData, Window> DragState<DataOffer<T>, Window> {
             _offer: offer,
             _permit: permit,
             slot,
+            image_preferences: Default::default(),
         })
     }
 }

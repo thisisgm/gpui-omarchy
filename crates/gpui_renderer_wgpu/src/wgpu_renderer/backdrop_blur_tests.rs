@@ -55,7 +55,7 @@ fn over_checkers(
 
 fn draw(renderer: &mut WgpuHeadlessRenderer, mut scene: Scene) -> anyhow::Result<image::RgbaImage> {
     scene.finish();
-    renderer.render_scene_to_image(&scene, device_size(SIZE.0, SIZE.1))
+    renderer.render_rgba(&scene, device_size(SIZE.0, SIZE.1))
 }
 
 /// The pixels that differ between two images.
@@ -435,7 +435,8 @@ fn draw_translucent(
     let target = core.create_render_target(size);
     let clear_color = wgpu::Color::TRANSPARENT;
     core.render_frame(&scene, &target.view, size, clear_color, None)?;
-    core.read_render_target(&target)
+    core.read_render_target(&target, false)
+        .map(super::test_rgba)
 }
 
 #[test]

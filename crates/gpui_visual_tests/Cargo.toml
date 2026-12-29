@@ -21,7 +21,7 @@ doctest = false
 # feature the crate only compares images, so that `cargo check --workspace` checks the other
 # crates without `test-support`, and `compare_scenes` builds without GPUI. Tests turn it on
 # through the dev-dependency below.
-test-support = ["dep:gpui", "dep:gpui_platform", "dep:gpui_renderer_wgpu", "gpui/test-support"]
+test-support = ["dep:gpui", "dep:gpui_platform", "dep:gpui_renderer_wgpu", "gpui/test-support", "gpui/image"]
 
 [[bin]]
 name = "render_scenes"

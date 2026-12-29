@@ -21,9 +21,17 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use image::{Rgba, RgbaImage};
+
 use serde::{Serialize, Serializer};
 
 use crate::{Manifest, Platform, Runner};
+
+#[cfg(feature = "test-support")]
+pub(crate) fn screenshot_rgba(image: gpui::BgraImage) -> Result<RgbaImage> {
+    let size = image.size();
+    RgbaImage::from_raw_bgra(size.width.into(), size.height.into(), image.into_bytes())
+        .context("converting screenshot for pixel comparison")
+}
 
 /// How far apart two values of a color channel may be and still count as equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

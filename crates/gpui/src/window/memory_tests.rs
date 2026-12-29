@@ -353,7 +353,7 @@ fn an_atlas_evicts_what_was_not_marked_lately_except_images() {
         })
     };
     let image = AtlasKey::Image(RenderImageParams {
-        image_id: ImageId(1),
+        image_id: crate::ImageId(1),
         frame_index: 0,
     });
     let tiles = [glyph(1), glyph(2), svg(1), svg(2), image.clone()].map(|key| insert(&atlas, key));

@@ -143,6 +143,7 @@ fn clipboard() -> Clipboard<FakeWire> {
         changes: Vec::new(),
         decode_jobs: Vec::new(),
         budget: ReceiveBudget::default(),
+        image_preferences: Default::default(),
         handover: None,
         handover_sent: false,
         handover_checked: false,
@@ -970,6 +971,7 @@ fn review_x11_byte_budget_is_aggregate_and_held_through_publish() {
         representations: vec![MimeRepresentation::new("UTF8_STRING", &b"x"[..])],
         offered_types: Vec::new(),
         permit: second,
+        image_preferences: Default::default(),
     })));
     let job = DecodeJob {
         primary: false,

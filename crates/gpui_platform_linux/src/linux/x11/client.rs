@@ -589,6 +589,7 @@ impl X11Connection {
         let clipboard = Clipboard::new(
             xcb_connection.clone(),
             xcb_connection.setup().roots[x_root_index].root,
+            common.borrow().clipboard_images.clone(),
         )
         .context("Failed to initialize clipboard")?;
 

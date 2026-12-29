@@ -89,7 +89,10 @@ impl Harness {
     }
 
     fn screenshot(&mut self) -> RgbaImage {
-        self.app.capture_screenshot(self.handle.into()).unwrap()
+        self.app
+            .capture_screenshot(self.handle.into())
+            .unwrap()
+            .into_rgba()
     }
 
     fn dispatch(&mut self, event: PlatformInput) {

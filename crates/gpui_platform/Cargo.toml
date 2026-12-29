@@ -15,7 +15,8 @@ path = "src/gpui_platform.rs"
 doctest = false
 
 [features]
-default = ["multithreaded", "credentials", "extra-image-formats", "font-kit", "notifications", "xdg-portal"]
+default = ["image", "multithreaded", "credentials", "extra-image-formats", "font-kit", "notifications", "xdg-portal"]
+image = ["gpui/image"]
 extra-image-formats = ["gpui/extra-image-formats"]
 credentials = ["gpui_platform_linux/credentials"]
 keyring = ["credentials"]

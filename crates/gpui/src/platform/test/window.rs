@@ -9,14 +9,12 @@ use crate::{
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt as _;
-use image::RgbaImage;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::{Rc, Weak},
-    sync::{self, Arc},
 };
 
 pub(crate) struct TestWindowState {
@@ -31,8 +29,7 @@ pub(crate) struct TestWindowState {
     pub(crate) document_path: Option<std::path::PathBuf>,
     pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
-    // TODO: Replace with `Rc`
-    sprite_atlas: Arc<dyn PlatformAtlas>,
+    sprite_atlas: Rc<dyn PlatformAtlas>,
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
@@ -134,9 +131,9 @@ impl TestWindow {
         display: Rc<dyn PlatformDisplay>,
         renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     ) -> Self {
-        let sprite_atlas: Arc<dyn PlatformAtlas> = match &renderer {
+        let sprite_atlas: Rc<dyn PlatformAtlas> = match &renderer {
             Some(r) => r.sprite_atlas(),
-            None => Arc::new(HeadlessAtlas::default()),
+            None => Rc::new(HeadlessAtlas::default()),
         };
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
@@ -802,7 +799,7 @@ impl PlatformWindow for TestWindow {
             .is_some_and(|platform| platform.defers_first_draw.get())
         {
             // The atlas a window opened with is only a stand-in there.
-            state.sprite_atlas = Arc::new(HeadlessAtlas::default());
+            state.sprite_atlas = Rc::new(HeadlessAtlas::default());
         }
         match platform.and_then(|platform| platform.finish_opening_error.get()) {
             Some(message) => anyhow::bail!(message),
@@ -913,8 +910,8 @@ impl PlatformWindow for TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
-        let _ = self.draw_with_feedback(scene);
+    fn draw(&self, scene: &Scene) -> crate::DrawOutcome {
+        self.submit_frame(scene).outcome()
     }
 
     fn trim_memory(&self, level: TrimLevel) {
@@ -979,11 +976,11 @@ impl PlatformWindow for TestWindow {
         self.0.lock().frame_presented_callback = Some(callback);
     }
 
-    fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
         self.0.lock().sprite_atlas.clone()
     }
 
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<crate::BgraImage> {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
         let size = state.bounds.size;

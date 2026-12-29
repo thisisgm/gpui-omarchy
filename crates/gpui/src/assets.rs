@@ -1,16 +1,75 @@
-use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
+use crate::{DevicePixels, ImageFormat, Pixels, Result, SharedString, Size, size};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-use image::{Delay, Frame};
 use std::{
     borrow::Cow,
     fmt,
     hash::Hash,
+    num::NonZeroU32,
     sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    time::Duration,
 };
 
-const BGRA_BYTES_PER_PIXEL: usize = 4;
+#[cfg(feature = "image")]
+mod image_adapter;
+
+/// Allocation limits a decoder must enforce before allocating pixel buffers.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageDecodeLimits {
+    /// Maximum bytes for either the decoder output or the BGRA copy of a still image.
+    pub max_image_bytes: u64,
+    /// Maximum bytes per animation frame, since all frames are retained.
+    pub max_frame_bytes: u64,
+}
+
+impl Default for ImageDecodeLimits {
+    fn default() -> Self {
+        Self {
+            max_image_bytes: 512 * 1024 * 1024,
+            max_frame_bytes: 128 * 1024 * 1024,
+        }
+    }
+}
+
+/// Decodes raster images on the asset loader's background task.
+pub trait ImageDecoder: Send + Sync + 'static {
+    /// Use the supplied format for clipboard images and detect it for other resources.
+    /// Return `Ok(None)` for unrecognized bytes so GPUI can try SVG. Return an error
+    /// for recognized but invalid data. Enforce `limits` before allocating frames.
+    fn decode(
+        &self,
+        bytes: &[u8],
+        format: Option<&ImageFormat>,
+        limits: ImageDecodeLimits,
+    ) -> Result<Option<RenderImage>>;
+
+    /// Declared raster formats this decoder accepts, most preferred first.
+    /// This does not restrict which encoded images the clipboard can carry.
+    fn formats(&self) -> &[ImageFormat] {
+        &[]
+    }
+
+    /// Raster extensions without leading dots, excluding SVG.
+    fn extensions(&self) -> &'static [&'static str] {
+        &[]
+    }
+}
+
+/// GPUI's built-in decoder. Without the `image` feature it recognizes no raster formats.
+pub struct DefaultImageDecoder;
+
+#[cfg(not(feature = "image"))]
+impl ImageDecoder for DefaultImageDecoder {
+    fn decode(
+        &self,
+        _: &[u8],
+        _: Option<&ImageFormat>,
+        _: ImageDecodeLimits,
+    ) -> Result<Option<RenderImage>> {
+        Ok(None)
+    }
+}
 
 /// A source of assets for this app to use.
 pub trait AssetSource: 'static + Send + Sync {
@@ -42,6 +101,100 @@ pub struct RenderImageParams {
     pub frame_index: usize,
 }
 
+/// Tightly packed, straight-alpha BGRA8 pixels in top-to-bottom row order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BgraImage {
+    size: Size<DevicePixels>,
+    pixels: Vec<u8>,
+}
+
+impl BgraImage {
+    /// Dimensions in device pixels.
+    pub fn size(&self) -> Size<DevicePixels> {
+        self.size
+    }
+
+    /// Tightly packed BGRA8 pixels in row-major order.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// Returns the pixels as `[blue, green, red, alpha]` arrays in row-major order.
+    pub fn pixels(&self) -> &[[u8; 4]] {
+        self.pixels.as_chunks().0
+    }
+
+    /// Returns the backing BGRA8 buffer without copying.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.pixels
+    }
+
+    /// Converts the premultiplied BGRA8 output of a transparent render target in place.
+    pub fn from_premultiplied_bgra(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self> {
+        let mut image = Self::from_bgra(width, height, pixels)?;
+        for pixel in image.pixels.chunks_exact_mut(4) {
+            let Some(alpha) = NonZeroU32::new(u32::from(pixel[3])) else {
+                pixel.fill(0);
+                continue;
+            };
+            let alpha = alpha.get();
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+        Ok(image)
+    }
+
+    /// Takes ownership of exactly `width * height * 4` bytes without copying.
+    pub fn from_bgra(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self> {
+        anyhow::ensure!(width > 0 && height > 0, "image dimensions must be positive");
+        Self::from_packed(width, height, pixels)
+    }
+
+    fn from_packed(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self> {
+        anyhow::ensure!(
+            (u64::from(width) * u64::from(height)).checked_mul(4) == Some(pixels.len() as u64),
+            "invalid BGRA buffer for {width}x{height} frame"
+        );
+        Ok(Self {
+            size: size(
+                DevicePixels(width.try_into()?),
+                DevicePixels(height.try_into()?),
+            ),
+            pixels,
+        })
+    }
+}
+
+/// One full image and its playback duration.
+#[derive(Clone, Debug)]
+pub struct ImageFrame {
+    /// The frame's pixels.
+    pub image: BgraImage,
+    /// Time to display this frame.
+    pub delay: Duration,
+}
+
+impl ImageFrame {
+    /// Takes ownership of a tightly packed BGRA8 frame.
+    pub fn from_bgra(width: u32, height: u32, pixels: Vec<u8>, delay: Duration) -> Result<Self> {
+        Ok(Self {
+            image: BgraImage::from_bgra(width, height, pixels)?,
+            delay,
+        })
+    }
+
+    /// Dimensions in device pixels.
+    pub fn size(&self) -> Size<DevicePixels> {
+        self.image.size()
+    }
+
+    /// Tightly packed BGRA8 pixels in row-major order.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.image.as_bytes()
+    }
+}
+
 /// A cached and processed image, in BGRA format
 pub struct RenderImage {
     /// The ID associated with this image
@@ -49,7 +202,7 @@ pub struct RenderImage {
     /// The SVG's requested display size before supersampling or capping.
     pub(crate) svg_display_size: Option<Size<Pixels>>,
     pub(crate) svg: Option<Arc<crate::ParsedSvg>>,
-    data: SmallVec<[Frame; 1]>,
+    data: SmallVec<[ImageFrame; 1]>,
 }
 
 impl PartialEq for RenderImage {
@@ -61,33 +214,39 @@ impl PartialEq for RenderImage {
 impl Eq for RenderImage {}
 
 impl RenderImage {
-    /// Create a new image from the given data.
-    pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
+    /// Create a still image or animation in playback order.
+    pub fn from_frames(data: impl IntoIterator<Item = ImageFrame>) -> Self {
+        Self::from_frame_data(data.into_iter().collect())
+    }
+
+    fn from_frame_data(data: SmallVec<[ImageFrame; 1]>) -> Self {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
         Self {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
             svg_display_size: None,
             svg: None,
-            data: data.into(),
+            data,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(frame_count: usize, width: u32, height: u32) -> Self {
+        let pixels = vec![0; (width * height * 4) as usize];
+        let frame = ImageFrame::from_bgra(width, height, pixels, Duration::ZERO).unwrap();
+        Self::from_frames(std::iter::repeat_n(frame, frame_count))
     }
 
     /// Convert this image into a byte slice.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data
-            .get(frame_index)
-            .map(|frame| frame.buffer().as_raw().as_slice())
+        self.data.get(frame_index).map(ImageFrame::as_bytes)
     }
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
         self.data
             .get(frame_index)
-            .map(|frame| {
-                let (width, height) = frame.buffer().dimensions();
-                size(width.into(), height.into())
-            })
+            .map(ImageFrame::size)
             .unwrap_or_default()
     }
 
@@ -104,31 +263,40 @@ impl RenderImage {
         frame_index: usize,
         svg_limit: Option<DevicePixels>,
     ) -> (Size<DevicePixels>, Cow<'_, [u8]>) {
-        let buffer = self.data[frame_index].buffer();
-        let size = self.size(frame_index);
+        let frame = &self.data[frame_index];
+        let size = frame.size();
         if let Some(limit) = svg_limit {
             let capped = crate::ParsedSvg::paint_raster_size(size, limit);
             if capped != size {
-                // The decoded buffer has straight alpha. Nearest preserves its color and alpha
-                // without filtering RGB from transparent pixels into visible edges.
-                let resized = image::imageops::resize(
-                    buffer,
-                    capped.width.0 as u32,
-                    capped.height.0 as u32,
-                    image::imageops::FilterType::Nearest,
-                );
-                return (capped, Cow::Owned(resized.into_raw()));
+                // Sample straight-alpha pixels without blending colors from transparent pixels.
+                let source_width = size.width.0 as usize;
+                let source_height = size.height.0 as usize;
+                let width = capped.width.0 as usize;
+                let height = capped.height.0 as usize;
+                let pixels = frame.image.pixels();
+                let mut resized = Vec::with_capacity(width * height * 4);
+                let x_ratio = source_width as f32 / width as f32;
+                let y_ratio = source_height as f32 / height as f32;
+                for y in 0..height {
+                    let row = (((y as f32 + 0.5) * y_ratio) as usize).min(source_height - 1)
+                        * source_width;
+                    for x in 0..width {
+                        let column = (((x as f32 + 0.5) * x_ratio) as usize).min(source_width - 1);
+                        resized.extend_from_slice(&pixels[row + column]);
+                    }
+                }
+                return (capped, Cow::Owned(resized));
             }
         }
-        (size, Cow::Borrowed(buffer.as_raw()))
+        (size, Cow::Borrowed(frame.as_bytes()))
     }
 
     /// Get the delay of this frame from the previous
-    pub fn delay(&self, frame_index: usize) -> Delay {
+    pub fn frame_duration(&self, frame_index: usize) -> Duration {
         self.data
             .get(frame_index)
-            .map(|frame| frame.delay())
-            .unwrap_or(Delay::from_numer_denom_ms(100, 1))
+            .map(|frame| frame.delay)
+            .unwrap_or(Duration::from_millis(100))
     }
 
     /// Get the number of frames for this image.
@@ -136,25 +304,22 @@ impl RenderImage {
         self.data.len()
     }
 
-    /// Create a one-frame image from packed BGRA pixels without decoding or copying; return `None` unless `bytes` holds exactly `width * height * 4` bytes.
-    pub fn from_bgra(width: u32, height: u32, bytes: Vec<u8>) -> Option<Self> {
-        let len = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(BGRA_BYTES_PER_PIXEL)?;
-        if bytes.len() != len {
-            return None;
-        }
-        let buffer = image::RgbaImage::from_raw(width, height, bytes)?;
-        Some(Self::new([Frame::new(buffer)]))
+    /// Creates a still image from packed BGRA pixels without copying.
+    /// Returns `None` unless the buffer has exactly four bytes per pixel.
+    pub fn from_bgra(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
+        let image = BgraImage::from_packed(width, height, pixels).ok()?;
+        Some(Self::from_frames([ImageFrame {
+            image,
+            delay: Duration::ZERO,
+        }]))
     }
 
-    /// Take back a one-frame image's BGRA pixel buffer without decoding or copying so its allocation can be reused; return `None` for any other frame count.
-    pub fn into_bgra(self) -> Option<Vec<u8>> {
-        let mut data = self.data;
-        if data.len() != 1 {
+    /// Returns the backing buffer without copying if the image has one frame.
+    pub fn into_bgra(mut self) -> Option<Vec<u8>> {
+        if self.data.len() != 1 {
             return None;
         }
-        data.pop().map(|frame| frame.into_buffer().into_raw())
+        self.data.pop().map(|frame| frame.image.into_bytes())
     }
 }
 
@@ -162,7 +327,7 @@ impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(|f| f.buffer().dimensions()))
+            .field("size", &self.data.first().map(ImageFrame::size))
             .finish()
     }
 }
@@ -170,22 +335,37 @@ impl fmt::Debug for RenderImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smallvec::SmallVec;
+
+    #[test]
+    fn transparent_readback_preserves_bgra_order_and_reuses_the_buffer() {
+        let pixels = vec![16, 32, 85, 85, 0, 0, 0, 0, 1, 2, 3, 255];
+        let ptr = pixels.as_ptr();
+        let image = BgraImage::from_premultiplied_bgra(3, 1, pixels).unwrap();
+        assert_eq!(image.pixels(), &[[48, 96, 255, 85], [0; 4], [1, 2, 3, 255]]);
+        let pixels = image.into_bytes();
+        assert_eq!(pixels.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn frames_require_exactly_four_bytes_per_pixel() {
+        for (width, height, len) in [(0, 1, 0), (1, 1, 3), (1, 1, 5), (u32::MAX, u32::MAX, 4)] {
+            assert!(ImageFrame::from_bgra(width, height, vec![0; len], Duration::ZERO).is_err());
+        }
+    }
 
     #[test]
     fn empty_render_image_does_not_panic() {
-        let image = RenderImage::new(SmallVec::new());
+        let image = RenderImage::from_frames([]);
         assert_eq!(image.frame_count(), 0);
         assert_eq!(image.size(0), Size::default());
         assert_eq!(image.as_bytes(0), None);
         assert_eq!(image.render_size(0), Size::default());
-        assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
+        assert_eq!(image.frame_duration(0), Duration::from_millis(100));
         let _ = format!("{image:?}");
     }
-
     #[test]
     fn bgra_pixels_become_an_image_without_a_copy_and_come_back() {
-        let bytes: Vec<u8> = (0..3 * 2 * BGRA_BYTES_PER_PIXEL).map(|i| i as u8).collect();
+        let bytes: Vec<u8> = (0..3 * 2 * 4).map(|i| i as u8).collect();
         let pointer = bytes.as_ptr();
         let image = RenderImage::from_bgra(3, 2, bytes.clone()).expect("exact size");
         assert_eq!(image.frame_count(), 1);
@@ -204,6 +384,6 @@ mod tests {
         assert!(RenderImage::from_bgra(3, 2, vec![0; 25]).is_none());
         assert!(RenderImage::from_bgra(u32::MAX, u32::MAX, Vec::new()).is_none());
         assert!(RenderImage::from_bgra(0, 0, Vec::new()).is_some());
-        assert_eq!(RenderImage::new(SmallVec::new()).into_bgra(), None);
+        assert_eq!(RenderImage::from_frames([]).into_bgra(), None);
     }
 }

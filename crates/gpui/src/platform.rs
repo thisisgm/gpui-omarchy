@@ -20,14 +20,16 @@ mod test;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 mod visual_test;
 
+#[cfg(any(test, feature = "headless-renderer"))]
+use crate::BgraImage;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
-    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageSource,
-    Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
-    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
-    ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, TrimLevel, Window,
-    WindowControlArea, hash, point, px, size, trim_buffer,
+    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageFormat,
+    ImageSource, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput,
+    Point, Priority, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene,
+    ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, TrimLevel,
+    Window, WindowControlArea, hash, point, px, size, trim_buffer,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
@@ -37,19 +39,15 @@ use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
-#[cfg(any(test, feature = "headless-renderer"))]
-use image::RgbaImage;
-use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
-use image::{DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
 use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
-use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
@@ -58,10 +56,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 use strum::EnumIter;
 use uuid::Uuid;
@@ -600,6 +595,8 @@ pub trait Platform: 'static {
 
     fn should_auto_hide_scrollbars(&self) -> bool;
 
+    /// Sets the preference order for external encoded clipboard images.
+    fn set_clipboard_image_preferences(&self, _preferences: crate::ClipboardImagePreferences) {}
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
 
@@ -1322,6 +1319,16 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// The result of drawing a platform window.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DrawOutcome {
+    /// The scene was submitted for presentation.
+    Presented,
+    /// The scene remains pending for a later frame request.
+    Deferred,
+}
+
 /// The synchronous result of submitting one scene to a platform window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameSubmission {
@@ -1332,6 +1339,14 @@ pub enum FrameSubmission {
 }
 
 impl FrameSubmission {
+    /// Returns whether this scene was presented, independently of feedback.
+    pub fn outcome(self) -> DrawOutcome {
+        match self {
+            Self::Presented(_) => DrawOutcome::Presented,
+            Self::Failed => DrawOutcome::Deferred,
+        }
+    }
+
     /// Returns the feedback ID when the platform associated one with a present.
     pub fn receipt(self) -> Option<u64> {
         match self {
@@ -1497,7 +1512,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
-    fn draw(&self, scene: &Scene);
+    fn draw(&self, scene: &Scene) -> DrawOutcome;
     /// Submits a frame and distinguishes failure from a present without feedback.
     fn submit_frame(&self, scene: &Scene) -> FrameSubmission {
         if self.frame_feedback_supported() {
@@ -1506,8 +1521,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
                 None => FrameSubmission::Failed,
             }
         } else {
-            self.draw(scene);
-            FrameSubmission::Presented(None)
+            match self.draw(scene) {
+                DrawOutcome::Presented => FrameSubmission::Presented(None),
+                DrawOutcome::Deferred => FrameSubmission::Failed,
+            }
         }
     }
     /// Gives back memory of the window's renderer that recent frames didn't need. The next frame
@@ -1538,7 +1555,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     /// Registers the callback invoked when [`Self::presented_frames`] advances.
     fn on_frame_presented(&self, _callback: Box<dyn FnMut()>) {}
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 
     // macOS specific methods
@@ -1680,7 +1697,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
     #[cfg(any(test, feature = "headless-renderer"))]
-    fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
+    fn render_to_image(&self, _scene: &Scene) -> Result<BgraImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
 }
@@ -1700,7 +1717,7 @@ pub trait PlatformHeadlessRenderer {
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> Result<RgbaImage>;
+    ) -> Result<BgraImage>;
 
     /// Render a scene to an offscreen target without reading the result back.
     ///
@@ -1710,7 +1727,7 @@ pub trait PlatformHeadlessRenderer {
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()>;
 
     /// Returns the sprite atlas used by this renderer.
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
 
     /// Gives back memory that recent frames didn't need. The next frame looks the same.
     #[doc(hidden)]
@@ -2118,7 +2135,7 @@ pub trait PlatformAtlas {
         DevicePixels(8192)
     }
 
-    /// The builder runs with the atlas locked and must not re-enter the same atlas.
+    /// The builder runs with the atlas mutably borrowed and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
@@ -2201,15 +2218,15 @@ pub trait AtlasBackend {
 
 #[doc(hidden)]
 #[derive(Clone, Default)]
-pub struct AtlasInvalidationFlag(Arc<AtomicBool>);
+pub struct AtlasInvalidationFlag(Rc<Cell<bool>>);
 
 impl AtlasInvalidationFlag {
     pub fn mark(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.set(true);
     }
 
     pub fn take(&self) -> bool {
-        self.0.load(Ordering::Acquire) && self.0.swap(false, Ordering::AcqRel)
+        self.0.take()
     }
 }
 
@@ -2413,7 +2430,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 /// tiles without uploading any pixels, so glyph, SVG, and image painting can
 /// run to completion in tests and headless platforms.
 pub struct HeadlessAtlas {
-    state: parking_lot::Mutex<AtlasState<HeadlessAtlasBackend>>,
+    state: RefCell<AtlasState<HeadlessAtlasBackend>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
 
@@ -2422,7 +2439,7 @@ impl Default for HeadlessAtlas {
         let state = AtlasState::default();
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         Self {
-            state: parking_lot::Mutex::new(state),
+            state: RefCell::new(state),
             glyphs_invalidated,
         }
     }
@@ -2484,7 +2501,7 @@ impl PlatformAtlas for HeadlessAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
     fn get_or_insert_svg_with<'a>(
@@ -2492,27 +2509,27 @@ impl PlatformAtlas for HeadlessAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<SvgAtlasRaster<'a>>>,
     ) -> Result<Option<SvgAtlasTile>> {
-        self.state.lock().get_or_insert_svg_with(key, build)
+        self.state.borrow_mut().get_or_insert_svg_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.state.lock().remove(key);
+        self.state.borrow_mut().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.lock().remove_where(predicate);
+        self.state.borrow_mut().remove_where(predicate);
     }
 
     fn mark_used(&self, draw_id: u64, tiles: &mut dyn Iterator<Item = AtlasTile>) {
-        self.state.lock().mark_used(draw_id, tiles);
+        self.state.borrow_mut().mark_used(draw_id, tiles);
     }
 
     fn evict_unused(&self, oldest_kept: u64) -> usize {
-        self.state.lock().evict_unused(oldest_kept)
+        self.state.borrow_mut().evict_unused(oldest_kept)
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.lock().texture_bytes(texture_id)
+        self.state.borrow().texture_bytes(texture_id)
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
@@ -2520,16 +2537,16 @@ impl PlatformAtlas for HeadlessAtlas {
     }
 
     fn generation(&self) -> Option<u64> {
-        Some(self.state.lock().generation())
+        Some(self.state.borrow().generation())
     }
 
     fn snapshot_generation(&self) -> Option<u64> {
-        Some(self.state.lock().snapshot_generation())
+        Some(self.state.borrow().snapshot_generation())
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, key: &AtlasKey) -> bool {
-        self.state.lock().contains(key)
+        self.state.borrow().contains(key)
     }
 }
 
@@ -3320,7 +3337,7 @@ pub struct WindowOptions {
     pub window_decorations: Option<WindowDecorations>,
 
     /// Icon image (X11 only)
-    pub icon: Option<Arc<image::RgbaImage>>,
+    pub icon: Option<Arc<crate::BgraImage>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
     pub tabbing_identifier: Option<String>,
@@ -3380,7 +3397,7 @@ pub struct WindowParams {
 
     /// An image to set as the window icon (x11 only)
     #[cfg_attr(feature = "wayland", allow(dead_code))]
-    pub icon: Option<Arc<image::RgbaImage>>,
+    pub icon: Option<Arc<crate::BgraImage>>,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]
     pub display_id: Option<DisplayId>,
@@ -3960,83 +3977,6 @@ impl From<Image> for ClipboardItem {
     }
 }
 
-/// One of the editor's supported image formats (e.g. PNG, JPEG) - used when dealing with images in the clipboard
-#[derive(Clone, Copy, Debug, Eq, PartialEq, EnumIter, Hash)]
-pub enum ImageFormat {
-    // Sorted from most to least likely to be pasted into an editor,
-    // which matters when we iterate through them trying to see if
-    // clipboard content matches them.
-    /// .png
-    Png,
-    /// .jpeg or .jpg
-    Jpeg,
-    /// .webp
-    Webp,
-    /// .gif
-    Gif,
-    /// .svg
-    Svg,
-    /// .bmp
-    Bmp,
-    /// .tif or .tiff
-    Tiff,
-    /// .ico
-    Ico,
-    /// Netpbm image formats (.pbm, .ppm, .pgm).
-    Pnm,
-}
-
-impl ImageFormat {
-    /// Returns the mime type for the ImageFormat
-    pub const fn mime_type(self) -> &'static str {
-        match self {
-            ImageFormat::Png => "image/png",
-            ImageFormat::Jpeg => "image/jpeg",
-            ImageFormat::Webp => "image/webp",
-            ImageFormat::Gif => "image/gif",
-            ImageFormat::Svg => "image/svg+xml",
-            ImageFormat::Bmp => "image/bmp",
-            ImageFormat::Tiff => "image/tiff",
-            ImageFormat::Ico => "image/ico",
-            ImageFormat::Pnm => "image/x-portable-anymap",
-        }
-    }
-
-    /// Returns the file extension for this image format (without leading dot).
-    pub const fn extension(self) -> &'static str {
-        match self {
-            ImageFormat::Png => "png",
-            ImageFormat::Jpeg => "jpg",
-            ImageFormat::Webp => "webp",
-            ImageFormat::Gif => "gif",
-            ImageFormat::Svg => "svg",
-            ImageFormat::Bmp => "bmp",
-            ImageFormat::Tiff => "tiff",
-            ImageFormat::Ico => "ico",
-            ImageFormat::Pnm => "pnm",
-        }
-    }
-
-    /// Returns the ImageFormat for the given mime type, including known aliases.
-    pub fn from_mime_type(mime_type: &str) -> Option<Self> {
-        use strum::IntoEnumIterator;
-        Self::iter()
-            .find(|format| format.mime_type() == mime_type)
-            .or_else(|| Self::from_mime_type_alias(mime_type))
-    }
-
-    /// Non-canonical mime types that some producers use in the wild.
-    /// Unlike `mime_type()` which returns the single canonical form,
-    /// these are legacy or shortened variants we still need to recognize.
-    fn from_mime_type_alias(mime_type: &str) -> Option<Self> {
-        match mime_type {
-            "image/jpg" => Some(Self::Jpeg),
-            "image/tif" => Some(Self::Tiff),
-            _ => None,
-        }
-    }
-}
-
 /// An image, with a format and certain bytes
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -4046,77 +3986,6 @@ pub struct Image {
     pub bytes: Vec<u8>,
     /// The unique ID for the image
     pub id: u64,
-}
-
-pub(crate) fn decode_static_image(
-    bytes: &[u8],
-    format: image::ImageFormat,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
-        .into_decoder()
-        .context("creating image decoder")?;
-    decode_static_image_from_decoder(decoder)
-}
-
-pub(crate) fn decode_static_image_from_decoder(
-    mut decoder: impl image::ImageDecoder,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let orientation = decoder
-        .orientation()
-        .context("reading decoder's orientation")?;
-    let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
-    image.apply_orientation(orientation);
-
-    let mut data = image.into_rgba8();
-    for pixel in data.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-
-    Ok(SmallVec::from_elem(Frame::new(data), 1))
-}
-
-fn decode_animated_frames<'a>(
-    decoder: impl image::AnimationDecoder<'a>,
-    format_name: &str,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let mut frames = SmallVec::new();
-
-    for frame in decoder.into_frames() {
-        match frame {
-            Ok(mut frame) => {
-                // Convert from RGBA to BGRA.
-                for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                frames.push(frame);
-            }
-            Err(err) => {
-                log::debug!("Skipping {format_name} frame due to decode error: {err}");
-            }
-        }
-    }
-
-    if frames.is_empty() {
-        anyhow::bail!("{format_name} could not be decoded: all frames failed");
-    }
-
-    Ok(frames)
-}
-
-pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
-    let decoder = GifDecoder::new(Cursor::new(bytes))?;
-    decode_animated_frames(decoder, "GIF")
-}
-
-pub(crate) fn decode_webp_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
-    let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
-
-    if decoder.has_animation() {
-        let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-        decode_animated_frames(decoder, "WebP")
-    } else {
-        decode_static_image_from_decoder(decoder)
-    }
 }
 
 #[derive(Default)]
@@ -4133,13 +4002,13 @@ impl Hash for Image {
 impl Image {
     /// An empty image containing no data
     pub fn empty() -> Self {
-        Self::from_bytes(ImageFormat::Png, Vec::new())
+        Self::from_bytes(ImageFormat::PNG, Vec::new())
     }
 
     /// Create an image from a format and bytes
     pub fn from_bytes(format: ImageFormat, bytes: Vec<u8>) -> Self {
         Self {
-            id: hash(&bytes),
+            id: hash(&(&format, &bytes)),
             format,
             bytes,
         }
@@ -4208,28 +4077,33 @@ impl Image {
 
     /// Convert the clipboard image to an `ImageData` object.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
-        let frames = match self.format {
-            ImageFormat::Gif => decode_gif_image(&self.bytes)?,
-            ImageFormat::Png => decode_static_image(&self.bytes, image::ImageFormat::Png)?,
-            ImageFormat::Jpeg => decode_static_image(&self.bytes, image::ImageFormat::Jpeg)?,
-            ImageFormat::Webp => decode_webp_image(&self.bytes)?,
-            ImageFormat::Bmp => decode_static_image(&self.bytes, image::ImageFormat::Bmp)?,
-            ImageFormat::Tiff => decode_static_image(&self.bytes, image::ImageFormat::Tiff)?,
-            ImageFormat::Ico => decode_static_image(&self.bytes, image::ImageFormat::Ico)?,
-            ImageFormat::Svg => {
-                return svg_renderer
-                    .render_single_frame(&self.bytes, 1.0)
-                    .map_err(Into::into);
-            }
-            ImageFormat::Pnm => decode_static_image(&self.bytes, image::ImageFormat::Pnm)?,
-        };
+        self.to_image_data_with(svg_renderer, &crate::DefaultImageDecoder)
+    }
 
-        Ok(Arc::new(RenderImage::new(frames)))
+    /// Decode an encoded clipboard image with the supplied raster decoder.
+    pub fn to_image_data_with(
+        &self,
+        svg_renderer: SvgRenderer,
+        decoder: &dyn crate::ImageDecoder,
+    ) -> Result<Arc<RenderImage>> {
+        if self.format == ImageFormat::SVG {
+            return svg_renderer
+                .render_single_frame(&self.bytes, 1.0)
+                .map_err(Into::into);
+        }
+        decoder
+            .decode(
+                &self.bytes,
+                Some(&self.format),
+                crate::ImageDecodeLimits::default(),
+            )?
+            .map(Arc::new)
+            .with_context(|| format!("no decoder for {}", self.format.mime_type()))
     }
 
     /// Get the format of the clipboard image
     pub fn format(&self) -> ImageFormat {
-        self.format
+        self.format.clone()
     }
 
     /// Get the raw bytes of the clipboard image
@@ -4309,7 +4183,7 @@ mod image_tests {
     #[test]
     fn test_image_to_image_data_applies_exif_orientation() {
         let image = Image::from_bytes(
-            ImageFormat::Jpeg,
+            ImageFormat::JPEG,
             include_bytes!("../examples/image/exif-orientation-rotate-180.jpg").to_vec(),
         );
 
@@ -4325,7 +4199,7 @@ mod image_tests {
     #[test]
     fn test_svg_image_to_image_data_converts_to_bgra() {
         let image = Image::from_bytes(
-            ImageFormat::Svg,
+            ImageFormat::SVG,
             br##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">
 <rect width="1" height="1" fill="#38BDF8"/>
 </svg>"##
@@ -4355,19 +4229,13 @@ mod image_tests {
             31, 255, 144, 31, 255, 32, 63, 226, 23, 123, 32, 48, 0,
         ];
 
-        let image = Image::from_bytes(ImageFormat::Webp, ANIMATED_WEBP.to_vec());
+        let image = Image::from_bytes(ImageFormat::WEBP, ANIMATED_WEBP.to_vec());
         let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
 
         assert_eq!(render_image.frame_count(), 2);
         assert_eq!(render_image.size(0), size(1.into(), 1.into()));
-        assert_eq!(
-            Duration::from(render_image.delay(0)),
-            Duration::from_millis(100)
-        );
-        assert_eq!(
-            Duration::from(render_image.delay(1)),
-            Duration::from_millis(100)
-        );
+        assert_eq!(render_image.frame_duration(0), Duration::from_millis(100));
+        assert_eq!(render_image.frame_duration(1), Duration::from_millis(100));
     }
 }
 

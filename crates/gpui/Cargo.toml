@@ -16,9 +16,10 @@ categories = ["gui"]
 workspace = true
 
 [features]
-default = ["extra-image-formats", "font-kit", "wayland", "x11"]
+default = ["image", "extra-image-formats", "font-kit", "wayland", "x11"]
 # DDS, OpenEXR, farbfeld, HDR, QOI and TGA decoding, with rayon for parallel decoders.
-extra-image-formats = ["image/dds", "image/exr", "image/ff", "image/hdr", "image/qoi", "image/rayon", "image/tga"]
+image = ["dep:image"]
+extra-image-formats = ["image", "image/dds", "image/exr", "image/ff", "image/hdr", "image/qoi", "image/rayon", "image/tga"]
 test-support = [
     "headless-renderer",
     "bench_metrics?/test-support",
@@ -75,7 +76,7 @@ gpui_macros.workspace = true
 gpui_shared_string.workspace = true
 hashlink.workspace = true
 http_client.workspace = true
-image.workspace = true
+image = { workspace = true, optional = true }
 imagesize = "=0.15.0"
 inventory.workspace = true
 itertools.workspace = true
@@ -167,6 +168,7 @@ windows = { workspace = true, features = [
 
 
 [dev-dependencies]
+image.workspace = true
 backtrace.workspace = true
 env_logger.workspace = true
 futures-concurrency.workspace = true
