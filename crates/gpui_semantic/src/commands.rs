@@ -2,7 +2,7 @@
 
 use std::{fmt, str::FromStr};
 
-use crate::caseless::contains_caseless;
+use crate::caseless::CaselessQuery;
 
 /// Modifier keys held with a shortcut's main key.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -263,12 +263,13 @@ impl CommandRegistry {
     /// Finds a case-insensitive substring in the ID, label, or category.
     ///
     /// An empty query matches every command. Disabled commands remain searchable.
-    /// The iterator borrows the query while matching.
+    /// The query is prepared once for the search.
     pub fn search(&self, query: &str) -> impl Iterator<Item = &CommandDescriptor> {
+        let query = CaselessQuery::new(query);
         self.iter().filter(move |command| {
             [&command.id, &command.label, &command.category]
                 .iter()
-                .any(|value| contains_caseless(value, query))
+                .any(|value| query.contains_caseless(value))
         })
     }
 
