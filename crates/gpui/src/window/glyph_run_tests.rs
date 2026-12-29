@@ -719,6 +719,101 @@ fn r2_offscreen_wrapped_line_keeps_raster_keys_cold() {
 }
 
 #[test]
+fn offscreen_color_runs_scan_decorations_once() {
+    const RUNS: usize = 2048;
+    let backend = Arc::new(Glyphs::default());
+    let mut app =
+        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, backend.clone());
+    let (_, mut cx) = app.add_window_view(|_, _| crate::EmptyView);
+    cx.simulate_scale_factor_change(1.);
+
+    let layout = |count| LineLayout {
+        font_size: px(14.),
+        width: px(8.) * count,
+        ascent: px(11.),
+        descent: px(3.),
+        len: count,
+        runs: (0..count)
+            .map(|index| ShapedRun {
+                font_id: FontId(1 + index % 2),
+                glyphs: [ShapedGlyph {
+                    id: GlyphId(2),
+                    position: point(px(8.) * index, Pixels::ZERO),
+                    index,
+                    is_emoji: false,
+                }]
+                .into_iter()
+                .collect(),
+            })
+            .collect(),
+    };
+    let decorations = |count| {
+        (0..count)
+            .map(|index| crate::DecorationRun {
+                len: 1,
+                color: if index % 2 == 0 {
+                    crate::black()
+                } else {
+                    crate::white()
+                },
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let paint = |cx: &mut VisualTestContext, count, y| {
+        sprites_with_app(cx, move |window, cx| {
+            let layout = layout(count);
+            let decorations = decorations(count);
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(80.), px(80.))),
+                }),
+                |window| {
+                    let outer = window.next_frame.scene.begin_replay_bounds();
+                    layout
+                        .paint(
+                            point(px(0.), px(y)),
+                            px(14.),
+                            crate::TextAlign::Left,
+                            None,
+                            &decorations,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                    let coverage = window.next_frame.scene.end_replay_bounds(outer);
+                    if y == 3000. {
+                        assert!(!coverage.is_empty());
+                        assert!(coverage.top() >= crate::ScaledPixels(2900.));
+                        assert!(coverage.right() >= crate::ScaledPixels((RUNS - 1) as f32 * 8.));
+                    }
+                },
+            );
+        })
+    };
+
+    crate::DECORATION_CHECKS.set(0);
+    let items = paint(&mut cx, RUNS, 3000.);
+    assert!(items.is_empty());
+    assert_eq!(backend.raster_bounds_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        crate::DECORATION_CHECKS.get(),
+        RUNS,
+        "culled decoration checks"
+    );
+
+    crate::DECORATION_CHECKS.set(0);
+    assert_eq!(paint(&mut cx, 8, 8.).len(), 8);
+    assert_eq!(
+        crate::DECORATION_CHECKS.get(),
+        0,
+        "visible decoration checks"
+    );
+}
+
+#[test]
 fn r2_edge_ink_stays_visible_and_clipped_bounds_stay_cached() {
     let backend = Arc::new(Glyphs::default());
     let mut app =

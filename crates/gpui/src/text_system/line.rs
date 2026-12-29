@@ -603,6 +603,17 @@ fn cap_baseline_offset(ascent: Pixels, descent: Pixels, cap: Pixels) -> Pixels {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DECORATION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn has_glyph_decorations(run: &DecorationRun) -> bool {
+    #[cfg(test)]
+    DECORATION_CHECKS.set(DECORATION_CHECKS.get() + 1);
+    run.underline.is_some() || run.strikethrough.is_some()
+}
+
 /// `record` is what [`Window::record_text`] returned for the line, or `None` if its string isn't
 /// known.
 fn paint_line(
@@ -621,6 +632,7 @@ fn paint_line(
     window.paint_layer(|window| {
         let line_height = line.line_height;
         let mut decoration = DecorationCursor::new(decoration_runs);
+        let mut has_line_decorations = None;
         let text_system = window.text_system().clone();
         for placed in line.rows() {
             let row = placed.row;
@@ -664,9 +676,8 @@ fn paint_line(
                         content_mask,
                     );
                 if skip_glyphs
-                    && !decoration_runs
-                        .iter()
-                        .any(|run| run.underline.is_some() || run.strikethrough.is_some())
+                    && !*has_line_decorations
+                        .get_or_insert_with(|| decoration_runs.iter().any(has_glyph_decorations))
                 {
                     continue;
                 }

@@ -18,7 +18,7 @@ use std::{
 };
 
 use super::line_wrapper::{break_at, line_breaks};
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::{BidiClass, BidiInfo, Level};
 use unicode_linebreak::BreakOpportunity;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -701,14 +701,63 @@ pub(super) struct BidiRow {
     carets: Vec<(usize, Pixels)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BIDI_LEVEL_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn bidi_caret_levels(bidi: &BidiInfo<'_>) -> Vec<Level> {
-    let mut levels = bidi.levels.clone();
+    use BidiClass::*;
+
+    if let [paragraph] = bidi.paragraphs.as_slice() {
+        let levels = bidi.reordered_levels(paragraph, paragraph.range.clone());
+        #[cfg(test)]
+        BIDI_LEVEL_WORK.set(BIDI_LEVEL_WORK.get() + levels.len());
+        return levels;
+    }
+
+    // reordered_levels clones all levels. Apply rule L1 directly to each paragraph's output slice.
+    let mut levels = Vec::with_capacity(bidi.levels.len());
     for paragraph in &bidi.paragraphs {
         let range = paragraph.range.clone();
-        levels[range.clone()]
-            .copy_from_slice(&bidi.reordered_levels(paragraph, range.clone())[range]);
+        levels.extend_from_slice(&bidi.levels[range.clone()]);
+        let line_levels = &mut levels[range.clone()];
+        let classes = &bidi.original_classes[range.clone()];
+        let base = paragraph.level;
+        let mut previous = base;
+        let mut pending = None;
+        #[cfg(test)]
+        BIDI_LEVEL_WORK.set(BIDI_LEVEL_WORK.get() + 2 * range.len());
+
+        for (index, ch) in bidi.text[range].char_indices() {
+            match classes[index] {
+                B | S => {
+                    let start = pending.take().unwrap_or(index);
+                    fill_bidi_levels(&mut line_levels[start..index + ch.len_utf8()], base);
+                }
+                WS | FSI | LRI | RLI | PDI => {
+                    pending.get_or_insert(index);
+                }
+                RLE | LRE | RLO | LRO | PDF | BN => {
+                    pending.get_or_insert(index);
+                    // Retained formatting bytes follow the previous level until L1 resets them.
+                    fill_bidi_levels(&mut line_levels[index..index + ch.len_utf8()], previous);
+                }
+                _ => pending = None,
+            }
+            previous = line_levels[index];
+        }
+        if let Some(start) = pending {
+            fill_bidi_levels(&mut line_levels[start..], base);
+        }
     }
     levels
+}
+
+fn fill_bidi_levels(levels: &mut [Level], level: Level) {
+    #[cfg(test)]
+    BIDI_LEVEL_WORK.set(BIDI_LEVEL_WORK.get() + levels.len());
+    levels.fill(level);
 }
 
 impl BidiRow {
@@ -1908,6 +1957,33 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
 pub(super) mod tests {
     use super::*;
     use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
+
+    #[test]
+    fn bidi_caret_levels_adjust_multiple_paragraphs_in_linear_work() {
+        let many = "\u{05d0}\u{001c}".repeat(4096);
+        let mixed = concat!(
+            "\u{05d0}\u{202a}abc \u{202c}\t\u{05d1} \u{200b}\u{2029}",
+            "abc \u{2067}\u{05d0} \u{2069}\u{001c}",
+            "\u{05d0}\u{202d}xyz  \u{202c}\u{200b}",
+        );
+        for text in [many.as_str(), mixed, "\u{05d0}\u{202a}abc \u{202c}\t  ", ""] {
+            let bidi = BidiInfo::new(text, None);
+            let mut expected = bidi.levels.clone();
+            for paragraph in &bidi.paragraphs {
+                let range = paragraph.range.clone();
+                let reordered = bidi.reordered_levels(paragraph, range.clone());
+                expected[range.clone()].copy_from_slice(&reordered[range]);
+            }
+            BIDI_LEVEL_WORK.set(0);
+            assert_eq!(bidi_caret_levels(&bidi), expected);
+            let work = BIDI_LEVEL_WORK.get();
+            assert!(
+                (text.len()..=4 * text.len()).contains(&work),
+                "adjusted {work} byte levels for {} bytes of text",
+                text.len()
+            );
+        }
+    }
 
     #[test]
     fn layout_buffers_shrink_to_recent_demand_after_a_spike() {
