@@ -1506,6 +1506,7 @@ pub(crate) struct PointerFrame {
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     present_listeners: FxHashMap<usize, PresentMap>,
     presented_hitboxes: FxHashMap<HitboxId, PresentScope>,
+    text_tooltip_hitboxes: FxHashMap<HitboxId, usize>,
     pub(crate) hitboxes: Vec<Hitbox>,
     inert_hitboxes: FxHashSet<HitboxId>,
     capture: Cell<Option<MirrorCapture>>,
@@ -1539,6 +1540,7 @@ impl PointerFrame {
         self.mouse_listeners.clear();
         self.present_listeners.clear();
         self.presented_hitboxes.clear();
+        self.text_tooltip_hitboxes.clear();
         self.hitboxes.clear();
         self.inert_hitboxes.clear();
         self.capture.set(None);
@@ -1747,16 +1749,21 @@ impl PointerFrame {
     ) -> HitTest {
         let hitboxes = indices.map(|index| {
             let hitbox = &self.hitboxes[index];
-            let bounds = if self.mirror_input.enabled {
-                self.mirror_input.bounds(index, hitbox)
-            } else {
-                hitbox.bounds.intersect(&hitbox.content_mask.bounds)
-            };
-            let bounds = self.presented_hit_bounds(index, hitbox).unwrap_or(bounds);
+            let bounds = self.effective_hit_bounds(index, hitbox);
             let inert = self.inert_hitboxes.contains(&hitbox.id);
             (index, hitbox, bounds, inert)
         });
         HitTest::at(position, hitboxes)
+    }
+
+    fn effective_hit_bounds(&self, index: usize, hitbox: &Hitbox) -> Bounds<Pixels> {
+        self.presented_hit_bounds(index, hitbox).unwrap_or_else(|| {
+            if self.mirror_input.enabled {
+                self.mirror_input.bounds(index, hitbox)
+            } else {
+                hitbox.bounds.intersect(&hitbox.content_mask.bounds)
+            }
+        })
     }
 }
 
@@ -4043,13 +4050,11 @@ impl Window {
 
     pub(crate) fn set_text_fade_row(&mut self, row: Bounds<Pixels>) {
         if let Some((clip, width)) = self.text_fade_clip {
-            // Mirroring snaps translations, while presentation round-trips the clip in f32.
+            // Mirroring snaps translations. Other coordinate shifts can still round in f32.
             let tolerance = if self.mirror.enabled && self.mirror.region_delta().is_none() {
                 px(0.5 / self.scale_factor() + 0.001)
-            } else if self.present_scope.is_some() {
-                px(0.01)
             } else {
-                Pixels::ZERO
+                px(0.01)
             };
             self.text_edge_fade = text_edge_fade(clip, self.mirror.bounds(row), width, tolerance)
                 .map(|value| value * self.scale_factor());
@@ -5471,22 +5476,39 @@ impl Window {
         self.mirror_point_for_scope(position, scope)
     }
 
-    pub(crate) fn next_hitbox_index(&self) -> usize {
-        self.next_frame.pointer.hitboxes.len()
+    pub(crate) fn track_text_tooltip_hitbox(&mut self, id: HitboxId) {
+        let pointer = &mut self.next_frame.pointer;
+        pointer
+            .text_tooltip_hitboxes
+            .insert(id, pointer.hitboxes.len() - 1);
     }
 
-    pub(crate) fn tooltip_hitbox_bounds(
-        &self,
-        id: HitboxId,
-        index: usize,
-    ) -> Option<Bounds<Pixels>> {
-        let hitboxes = &self.pointer_frame().hitboxes;
-        hitboxes
-            .get(index)
-            .filter(|hitbox| hitbox.id == id)
-            // Cache replay can shift a hitbox's slot while preserving its ID.
-            .or_else(|| hitboxes.iter().find(|hitbox| hitbox.id == id))
-            .map(|hitbox| hitbox.bounds)
+    pub(crate) fn has_text_tooltip_hitbox(&self, id: HitboxId) -> bool {
+        self.pointer_frame().text_tooltip_hitboxes.contains_key(&id)
+    }
+
+    pub(crate) fn text_tooltip_pointer_position(&self, id: HitboxId) -> Option<Point<Pixels>> {
+        let frame = self.pointer_for_read();
+        let &index = frame.text_tooltip_hitboxes.get(&id)?;
+        let hits = self.pointer_hits_for_read();
+        // Hit testing visits slots in descending order. The last hovered slot
+        // bounds the prefix admitted by the frontmost hover blocker.
+        let last_hovered = hits.indices.get(..hits.hover_hitbox_count)?.last()?;
+        let position = self.pointer_position_for_read();
+        let keyboard = self.mouse_dispatch_for_read().map_or_else(
+            || self.last_input_was_keyboard(),
+            |dispatch| dispatch.keyboard,
+        );
+        if index < *last_hovered
+            || keyboard
+            || frame.inert_hitboxes.contains(&id)
+            || !frame
+                .effective_hit_bounds(index, &frame.hitboxes[index])
+                .contains(&position)
+        {
+            return None;
+        }
+        Some(self.mouse_position_for_hitbox(id, index))
     }
 
     pub(crate) fn tooltip_source_bounds(&self, hitbox: &Hitbox) -> TooltipSourceBounds {
@@ -6542,11 +6564,25 @@ impl Window {
         self.a11y
             .reuse_prepaint(range.start.a11y..range.end.a11y, offset.device);
         let hitboxes = range.start.hitboxes_index..range.end.hitboxes_index;
-        self.next_frame.pointer.hitboxes.extend(
-            self.rendered_frame.pointer.hitboxes[hitboxes]
+        let previous_pointer = &self.rendered_frame.pointer;
+        let next_pointer = &mut self.next_frame.pointer;
+        let first_slot = next_pointer.hitboxes.len();
+        next_pointer.hitboxes.extend(
+            previous_pointer.hitboxes[hitboxes]
                 .iter()
                 .cloned()
-                .map(|hitbox| hitbox.shifted(offset.logical, mask)),
+                .enumerate()
+                .map(|(offset_in_range, hitbox)| {
+                    if previous_pointer
+                        .text_tooltip_hitboxes
+                        .contains_key(&hitbox.id)
+                    {
+                        next_pointer
+                            .text_tooltip_hitboxes
+                            .insert(hitbox.id, first_slot + offset_in_range);
+                    }
+                    hitbox.shifted(offset.logical, mask)
+                }),
         );
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
@@ -7036,6 +7072,7 @@ impl Window {
             for hitbox in pointer.hitboxes.drain(index.hitboxes_index..) {
                 pointer.inert_hitboxes.remove(&hitbox.id);
                 pointer.presented_hitboxes.remove(&hitbox.id);
+                pointer.text_tooltip_hitboxes.remove(&hitbox.id);
             }
             self.next_frame
                 .modal_hosts

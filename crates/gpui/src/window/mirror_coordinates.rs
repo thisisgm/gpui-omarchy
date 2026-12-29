@@ -65,12 +65,21 @@ impl Window {
         (point, unmirrored)
     }
 
-    pub(crate) fn mouse_position_for_hitbox(&self, hitbox: HitboxId) -> Point<Pixels> {
+    pub(super) fn mouse_position_for_hitbox(
+        &self,
+        hitbox: HitboxId,
+        index: usize,
+    ) -> Point<Pixels> {
         let frame = self.pointer_for_read();
         let Some(scope) = frame.presented_hitboxes.get(&hitbox) else {
             return self.mouse_position();
         };
-        let owner = frame.mirror_input.hit_scope(&frame.hitboxes, hitbox);
+        let owner = frame
+            .mirror_input
+            .hits
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|hit| hit.scope);
         self.mirror_coordinates_with_map(
             self.pointer_position_for_read(),
             owner,

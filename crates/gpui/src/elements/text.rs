@@ -1143,11 +1143,12 @@ pub struct InteractiveText {
     click_listener:
         Option<Box<dyn Fn(&[Range<usize>], InteractiveTextClickEvent, &mut Window, &mut App)>>,
     hover_listener: Option<Box<dyn Fn(Option<usize>, MouseMoveEvent, &mut Window, &mut App)>>,
-    tooltip_builder: Option<Rc<dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>>>,
+    tooltip_builder: Option<Rc<InteractiveTextTooltipBuilder>>,
     tooltip_id: Option<TooltipId>,
-    tooltip_hitbox_index: usize,
     clickable_ranges: Vec<Range<usize>>,
 }
+
+type InteractiveTextTooltipBuilder = dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>;
 
 struct InteractiveTextClickEvent {
     mouse_down_index: usize,
@@ -1172,37 +1173,35 @@ struct InteractiveTextTooltipSource {
 
 struct InteractiveTextTooltipLayout {
     hitbox_id: crate::HitboxId,
-    hitbox_index: usize,
     layout: TextLayout,
+    builder: Rc<InteractiveTextTooltipBuilder>,
 }
 
 impl InteractiveTextTooltipSource {
     fn update(&mut self, latest: InteractiveTextTooltipLayout, window: &Window) {
         // A draw can replace the rendered frame before the pointer frame is presented.
-        if self.latest.as_ref().is_some_and(|source| {
-            window
-                .tooltip_hitbox_bounds(source.hitbox_id, source.hitbox_index)
-                .is_some()
-        }) {
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|source| window.has_text_tooltip_hitbox(source.hitbox_id))
+        {
             self.presented = self.latest.take();
         }
         self.latest = Some(latest);
     }
 
-    fn index_for_pointer(&self, window: &Window) -> Option<usize> {
-        let (source, bounds) = [&self.latest, &self.presented]
+    fn layout_and_index_for_pointer(
+        &self,
+        window: &Window,
+    ) -> Option<(&InteractiveTextTooltipLayout, usize)> {
+        [&self.latest, &self.presented]
             .into_iter()
             .flatten()
             .find_map(|source| {
-                let bounds = window.tooltip_hitbox_bounds(source.hitbox_id, source.hitbox_index)?;
-                Some((source, bounds))
-            })?;
-        let position = window.mouse_position_for_hitbox(source.hitbox_id);
-        if bounds.contains(&position) {
-            source.layout.index_for_position(position).ok()
-        } else {
-            None
-        }
+                let position = window.text_tooltip_pointer_position(source.hitbox_id)?;
+                let index = source.layout.index_for_position(position).ok()?;
+                Some((source, index))
+            })
     }
 }
 
@@ -1217,7 +1216,6 @@ impl InteractiveText {
             hover_listener: None,
             tooltip_builder: None,
             tooltip_id: None,
-            tooltip_hitbox_index: 0,
             clickable_ranges: Vec::new(),
         }
     }
@@ -1320,8 +1318,10 @@ impl Element for InteractiveText {
 
                 self.text
                     .prepaint(None, inspector_id, bounds, state, window, cx);
-                self.tooltip_hitbox_index = window.next_hitbox_index();
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                if self.tooltip_builder.is_some() {
+                    window.track_text_tooltip_hitbox(hitbox.id);
+                }
                 (hitbox, interactive_state)
             },
         )
@@ -1426,16 +1426,21 @@ impl Element for InteractiveText {
                     source.borrow_mut().update(
                         InteractiveTextTooltipLayout {
                             hitbox_id: hitbox.id,
-                            hitbox_index: self.tooltip_hitbox_index,
                             layout: text_layout.clone(),
+                            builder: tooltip_builder,
                         },
                         window,
                     );
                     let build_tooltip = Rc::new({
                         let source = source.clone();
                         move |window: &mut Window, cx: &mut App| {
-                            let index = source.borrow().index_for_pointer(window)?;
-                            tooltip_builder(index, window, cx).map(|view| (view, false))
+                            let (builder, index) = {
+                                let source = source.borrow();
+                                let (layout, index) =
+                                    source.layout_and_index_for_pointer(window)?;
+                                (layout.builder.clone(), index)
+                            };
+                            builder(index, window, cx).map(|view| (view, false))
                         }
                     });
 
@@ -1444,7 +1449,10 @@ impl Element for InteractiveText {
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
                             pending_mouse_down.get().is_none()
-                                && source.borrow().index_for_pointer(window).is_some()
+                                && source
+                                    .borrow()
+                                    .layout_and_index_for_pointer(window)
+                                    .is_some()
                         }
                     });
 

@@ -72,6 +72,21 @@ impl Harness {
         self.window(|window, cx| window.draw(cx).clear(cx));
     }
 
+    fn present(&mut self) {
+        self.app
+            .test_window(self.handle.into())
+            .simulate_frame_request(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+    }
+
+    fn wait_for_tooltip(&mut self) {
+        self.app.run_until_parked();
+        self.app.advance_clock(Duration::from_millis(700));
+        self.app.run_until_parked();
+    }
+
     fn screenshot(&mut self) -> RgbaImage {
         self.app.capture_screenshot(self.handle.into()).unwrap()
     }
@@ -677,22 +692,13 @@ fn check_scaled_text_tooltip(redraw_before_timer: bool) {
             ))
             .into_any_element()
     });
-    let present = |harness: &mut Harness| {
-        harness
-            .app
-            .test_window(harness.handle.into())
-            .simulate_frame_request(RequestFrameOptions {
-                require_presentation: true,
-                ..Default::default()
-            });
-    };
-    present(&mut harness);
+    harness.present();
     if !redraw_before_timer {
         // Prime hover before attaching a tooltip so the show path sees no hover-driven redraw.
         harness.move_pointer(52., 55., false);
         enabled.set(true);
         harness.redraw_root();
-        present(&mut harness);
+        harness.present();
     }
     harness.window(|window, cx| {
         window.dispatch_event(
@@ -706,21 +712,19 @@ fn check_scaled_text_tooltip(redraw_before_timer: bool) {
     });
     if redraw_before_timer {
         harness.redraw_root();
-        present(&mut harness);
+        harness.present();
     }
-    harness.app.run_until_parked();
-    harness.app.advance_clock(Duration::from_millis(700));
-    harness.app.run_until_parked();
+    harness.wait_for_tooltip();
     assert_eq!(received_index.get(), Some(0), "delayed tooltip glyph index");
     assert_eq!(
         first_pixel(&harness.screenshot(), RED),
         Some((53, 56)),
         "initial tooltip is visible"
     );
-    present(&mut harness);
+    harness.present();
     for redraw in 1..=2 {
         harness.redraw_root();
-        present(&mut harness);
+        harness.present();
         assert_eq!(
             first_pixel(&harness.screenshot(), RED),
             Some((53, 56)),
@@ -740,6 +744,114 @@ fn scaled_text_tooltip_resolves_index_after_presented_redraw() {
 #[test]
 fn scaled_text_tooltip_stays_visible_after_presented_redraws() {
     check_scaled_text_tooltip(false);
+}
+
+#[test]
+fn round4_tooltip_builder_matches_presented_text() {
+    let multiline = Rc::new(Cell::new(false));
+    let render_multiline = multiline.clone();
+    let received = Rc::new(Cell::new(None));
+    let render_received = received.clone();
+    let mut harness = Harness::new(200., 200., move |_, _| {
+        let (label, top, height) = if render_multiline.get() {
+            ("W\nW", 75., 60.)
+        } else {
+            ("W", 100., 30.)
+        };
+        let received = render_received.clone();
+        let text =
+            InteractiveText::new("text", StyledText::new(label)).tooltip(move |index, _, cx| {
+                assert!(
+                    index < label.len() && label.is_char_boundary(index),
+                    "tooltip builder for {label:?} received byte index {index}"
+                );
+                received.set(Some((label, index, &label[index..])));
+                Some(cx.new(|_| Solid(10.)).into())
+            });
+        white_root()
+            .child(scaled(
+                0.5,
+                at(100., top, 80., height)
+                    .font(font_with_fallback())
+                    .text_size(px(20.))
+                    .line_height(px(25.))
+                    .child(text),
+            ))
+            .into_any_element()
+    });
+    harness.present();
+    harness.move_pointer(52., 55., false);
+    multiline.set(true);
+    harness.redraw_root();
+    harness.present();
+    harness.wait_for_tooltip();
+    assert_eq!(received.get(), Some(("W\nW", 2, "W")), "presented builder");
+    assert_eq!(
+        first_pixel(&harness.screenshot(), RED),
+        Some((53, 56)),
+        "tooltip for the replacement text"
+    );
+}
+
+fn clipped_text_tooltip(clip_height: Rc<Cell<f32>>) -> Harness {
+    Harness::new(200., 200., move |_, _| {
+        let text = InteractiveText::new("text", StyledText::new("WWW"))
+            .tooltip(|_, _, cx| Some(cx.new(|_| Solid(10.)).into()));
+        white_root()
+            .child(scaled(
+                0.5,
+                at(100., 100., 80., clip_height.get())
+                    .overflow_hidden()
+                    .child(
+                        at(0., 0., 80., 30.)
+                            .font(font_with_fallback())
+                            .text_size(px(20.))
+                            .line_height(px(25.))
+                            .child(text),
+                    ),
+            ))
+            .into_any_element()
+    })
+}
+
+#[test]
+fn round4_tooltip_hides_on_clip_exit() {
+    let mut harness = clipped_text_tooltip(Rc::new(Cell::new(14.)));
+    harness.present();
+    harness.move_pointer(52., 55., false);
+    harness.wait_for_tooltip();
+    assert_eq!(
+        first_pixel(&harness.screenshot(), RED),
+        Some((53, 56)),
+        "tooltip starts inside the clip"
+    );
+    harness.move_pointer(52., 59., false);
+    for _ in 0..2 {
+        harness.redraw_root();
+        harness.present();
+    }
+    assert_eq!(
+        first_pixel(&harness.screenshot(), RED),
+        None,
+        "tooltip remained visible beyond the parent clip"
+    );
+}
+
+#[test]
+fn round4_tooltip_stays_hidden_when_clip_tightens() {
+    let clip_height = Rc::new(Cell::new(14.));
+    let mut harness = clipped_text_tooltip(clip_height.clone());
+    harness.present();
+    harness.move_pointer(52., 55., false);
+    clip_height.set(8.);
+    harness.redraw_root();
+    harness.present();
+    harness.wait_for_tooltip();
+    assert_eq!(
+        first_pixel(&harness.screenshot(), RED),
+        None,
+        "tooltip opened after the parent clip excluded the still pointer"
+    );
 }
 
 #[test]
@@ -1095,6 +1207,89 @@ fn fade_overflowing_unmirrored_scaled_label() {
             .any(|(a, b)| a.0[0] < b.0[0]),
         "overflowing label must lose coverage in the fade band"
     );
+}
+
+fn unmirrored_label_captures(dpi: f32, x: f32, label: &'static str) -> (RgbaImage, RgbaImage) {
+    let fade = Rc::new(Cell::new(0.));
+    let render_fade = fade.clone();
+    let mut harness = Harness::new(300., 200., move |window, _| {
+        window.set_layout_mirrored(true);
+        let label = div()
+            .size_full()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .font(font_with_fallback())
+            .text_size(px(15.))
+            .line_height(px(22.))
+            .text_right()
+            .text_color(rgb(0))
+            .text_overflow_fade(px(render_fade.get()))
+            .child(label)
+            .into_any_element();
+        let region = canvas(
+            move |bounds, window, cx| {
+                let mut label = label;
+                label.prepaint_as_root(
+                    bounds.origin,
+                    bounds.size.map(AvailableSpace::Definite),
+                    window,
+                    cx,
+                );
+                label
+            },
+            |bounds, mut label, window, cx| {
+                window.with_unmirrored(bounds, |window| label.paint(window, cx));
+            },
+        )
+        .size_full();
+        white_root()
+            .child(at(x, 4., 140., 22.).child(region))
+            .into_any_element()
+    });
+    harness
+        .app
+        .simulate_window_scale_factor_change(harness.handle.into(), dpi);
+    harness.draw();
+    let plain = harness.screenshot();
+    assert!(plain.pixels().any(|pixel| pixel.0[0] < 255), "label ink");
+    fade.set(24.);
+    harness.draw();
+    (plain, harness.screenshot())
+}
+
+fn assert_round4_fitting_label(dpi: f32, x: f32) {
+    let (plain, faded) = unmirrored_label_captures(dpi, x, "Rename");
+    let different = plain
+        .pixels()
+        .zip(faded.pixels())
+        .filter(|(left, right)| left != right)
+        .count();
+    assert_eq!(different, 0, "fitting unmirrored label faded at {dpi}x");
+}
+
+#[test]
+fn round4_fade_fitting_unmirrored_at_125_percent() {
+    assert_round4_fitting_label(1.25, 34.);
+}
+
+#[test]
+fn round4_fade_fitting_unmirrored_at_150_percent() {
+    assert_round4_fitting_label(1.5, 47.);
+}
+
+#[test]
+fn round4_fade_overflowing_unmirrored_label() {
+    for (dpi, x) in [(1.25, 34.), (1.5, 47.)] {
+        let (plain, faded) =
+            unmirrored_label_captures(dpi, x, "This label is too long for the text box");
+        assert!(
+            plain
+                .pixels()
+                .zip(faded.pixels())
+                .any(|(left, right)| left.0[0] < right.0[0]),
+            "overflowing unmirrored label must fade at {dpi}x"
+        );
+    }
 }
 
 #[test]
