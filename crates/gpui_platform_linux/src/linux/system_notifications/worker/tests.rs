@@ -4,6 +4,7 @@ use super::*;
 use futures::future::pending;
 use gpui::SystemNotificationAction;
 use parking_lot::Mutex;
+use std::sync::Arc;
 use std::{collections::HashSet, sync::mpsc as std_mpsc, thread::ThreadId};
 
 const PATIENCE: Duration = Duration::from_secs(20);

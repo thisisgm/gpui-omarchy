@@ -62,7 +62,7 @@ impl Harness {
     fn draw(&mut self) {
         self.window(|window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
     }
 
@@ -70,7 +70,7 @@ impl Harness {
         let handle = self.handle;
         self.app
             .update(|cx| handle.update(cx, |_, _, cx| cx.notify()).unwrap());
-        self.window(|window, cx| window.draw(cx).clear(cx));
+        self.window(|window, cx| window.draw(cx));
     }
 
     fn present(&mut self) {

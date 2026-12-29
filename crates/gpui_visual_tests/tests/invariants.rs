@@ -293,17 +293,17 @@ fn shifted_cache_matches_fresh_pixels_even_at_the_viewport_edge() -> Result<()> 
         x.set(px(24.));
         cx.update_window(window.into(), |_, window, cx| {
             window.set_a11y_inspected(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })?;
 
         // The view starts inside the scroll clip, and moves partly outside it.
         x.set(px(80.));
         let shifted = cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.frame_cache_stats().hits, 1, "scale {scale}");
             let actual = window.render_to_image()?;
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.frame_cache_stats().misses, 1);
             let fresh = window.render_to_image()?;
             Ok::<_, anyhow::Error>((actual, fresh))
@@ -318,7 +318,7 @@ fn shifted_cache_matches_fresh_pixels_even_at_the_viewport_edge() -> Result<()> 
         // Replaying from the clipped position would lose paint that becomes visible.
         x.set(px(24.));
         cx.update_window(window.into(), |_, window: &mut Window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.frame_cache_stats().misses, 1);
         })?;
     }

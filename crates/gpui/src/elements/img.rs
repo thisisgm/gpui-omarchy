@@ -16,8 +16,7 @@ use http_client::{
 };
 use image::{ImageError, ImageFormat};
 use std::{
-    fs,
-    io::{self, Read as _},
+    io,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     str::FromStr,
@@ -508,7 +507,7 @@ impl Element for Img {
                     let new_bounds = self
                         .style
                         .object_fit
-                        .get_bounds(bounds, data.size(layout_state.frame_index));
+                        .fit(bounds, data.render_size(layout_state.frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                     window
                         .paint_image(
@@ -635,13 +634,18 @@ impl Asset for ImageAssetLoader {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let client = cx.http_client();
-        // TODO: Can we make SVGs always rescale?
-        // let scale_factor = cx.scale_factor();
+        let fs = cx.file_system().clone();
         let svg_renderer = cx.svg_renderer();
         let asset_source = cx.asset_source().clone();
         async move {
             let bytes = match source.clone() {
-                Resource::Path(path) => read_local_image(&path, MAX_LOCAL_IMAGE_BYTES)?,
+                Resource::Path(path) => {
+                    fs.read(
+                        &path,
+                        crate::file_system::ReadLimit::Bytes(MAX_LOCAL_IMAGE_BYTES),
+                    )
+                    .await?
+                }
                 Resource::Uri(uri) => {
                     fetch_remote_image(client, &uri, MAX_REMOTE_IMAGE_BYTES).await?
                 }
@@ -666,53 +670,20 @@ impl Asset for ImageAssetLoader {
 
                 Ok(Arc::new(RenderImage::new(data)))
             } else {
-                svg_renderer
-                    .render_single_frame(&bytes, 1.0)
-                    .map_err(Into::into)
+                let svg = match source {
+                    Resource::Path(path) => svg_renderer.prepare_svg(&bytes, &path, &*fs).await?,
+                    Resource::Uri(_) | Resource::Embedded(_) => svg_renderer.parse_svg(&bytes)?,
+                };
+                svg_renderer.render_svg_image(svg, 1.0).map_err(Into::into)
             }
         }
     }
 }
 
+#[cfg(test)]
 fn read_local_image(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ImageCacheError> {
-    let too_large = || {
-        io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            format!(
-                "image file {} exceeds the limit of {max_bytes} bytes",
-                path.display()
-            ),
-        )
-    };
-
-    // Opening a named pipe can block forever, so check the file type first.
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("image path {} is not a regular file", path.display()),
-        )
-        .into());
-    }
-    if metadata.len() > max_bytes {
-        return Err(too_large().into());
-    }
-
-    // The file can grow after the metadata check, so cap the read too.
-    let file = fs::File::open(path)?;
-    let bytes = read_at_most(file, max_bytes, metadata.len() as usize)?.ok_or_else(too_large)?;
-    Ok(bytes)
-}
-
-/// Returns `None` if `reader` holds more than `max_bytes`. Reads at most one byte past the limit.
-fn read_at_most(
-    reader: impl io::Read,
-    max_bytes: u64,
-    capacity: usize,
-) -> io::Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::with_capacity(capacity);
-    reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= max_bytes).then_some(bytes))
+    crate::file_system::read_file(path, crate::file_system::ReadLimit::Bytes(max_bytes))
+        .map_err(Into::into)
 }
 
 async fn fetch_remote_image(
@@ -834,9 +805,11 @@ impl From<image::ImageError> for ImageCacheError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_system::read_at_most;
     use crate::{IntoElement, ParentElement as _, TestAppContext, canvas, div, point, px, size};
     use image::{Frame, ImageBuffer, Rgba};
     use smallvec::SmallVec;
+    use std::{fs, io::Read as _};
 
     const TEST_IMG_ID: &str = "test-img";
 
@@ -967,6 +940,43 @@ mod tests {
                 size: size(px(50.).scale(scale_factor), px(100.).scale(scale_factor)),
             }
         );
+    }
+
+    #[gpui::test]
+    fn svg_image_object_fit_uses_the_display_size(cx: &mut TestAppContext) {
+        let renderer = cx.update(|cx| cx.svg_renderer());
+        let image = renderer.render_single_frame(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>"#,
+            1.,
+        ).unwrap();
+        let window = &mut cx.add_empty_window();
+        for (fit, origin) in [
+            (ObjectFit::None, point(px(0.), px(0.))),
+            (ObjectFit::ScaleDown, point(px(3.), px(3.))),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(ImageSource::Render(image.clone()))
+                    .size(px(30.))
+                    .object_fit(fit)
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .unwrap();
+                let expected = Bounds::new(origin, size(px(24.), px(24.)));
+                assert_eq!(sprite.bounds, expected.scale(window.scale_factor()));
+                assert_eq!(
+                    sprite.tile.bounds.size,
+                    expected
+                        .scale(window.scale_factor())
+                        .size
+                        .map(|side| crate::DevicePixels(side.0 as i32))
+                );
+            });
+        }
     }
 
     #[gpui::test]

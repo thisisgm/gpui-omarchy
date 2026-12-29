@@ -572,7 +572,7 @@ mod tests {
             });
             for _ in 0..3 {
                 cx.update_window(handle.into(), |_, window, cx| {
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     assert_eq!(window.anchored_remeasurements, 1);
                     assert_eq!(window.rendered_frame.debug_bounds["FITTED"], expected);
                     let quad = window.painted_quads().into_iter().next().unwrap();
@@ -598,7 +598,7 @@ mod tests {
                 oversized: false,
             });
             cx.update_window(handle.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(window.anchored_remeasurements, 0);
                 assert_eq!(
                     window.rendered_frame.debug_bounds["FITTED"],

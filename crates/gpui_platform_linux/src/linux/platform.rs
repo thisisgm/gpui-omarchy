@@ -19,12 +19,9 @@ use std::{ffi::OsString, time::Duration};
 use anyhow::ensure;
 use anyhow::{Context as _, anyhow};
 #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
-use ashpd::{
-    desktop::{
-        Request,
-        inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
-    },
-    enumflags2::BitFlags,
+use ashpd::desktop::{
+    Request,
+    inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
 };
 use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
 use futures::channel::oneshot;
@@ -951,18 +948,6 @@ impl Platform for LinuxPlatform {
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| common.callbacks.displays_changed = Some(callback));
-    }
-
-    #[cfg(feature = "screen-capture")]
-    fn is_screen_capture_supported(&self) -> bool {
-        self.connection.borrow().is_screen_capture_supported()
-    }
-
-    #[cfg(feature = "screen-capture")]
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<Result<Vec<Rc<dyn gpui::ScreenCaptureSource>>>> {
-        self.connection.borrow().screen_capture_sources()
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -2457,7 +2442,7 @@ async fn inhibit_idle_sleep(reason: String, executor: BackgroundExecutor) -> Res
     let request = proxy
         .inhibit(
             None,
-            BitFlags::from(InhibitFlags::Suspend),
+            InhibitFlags::SUSPEND,
             InhibitOptions::default().set_reason(reason.as_str()),
         )
         .await

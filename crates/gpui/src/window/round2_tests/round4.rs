@@ -63,7 +63,7 @@ fn key_during_drag(cx: &mut TestAppContext, recapture: Recapture) {
             }),
             cx,
         );
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         window.present(cx);
         window.refresh();
         window.dispatch_event(
@@ -204,7 +204,7 @@ fn retained_press_then_memo_retry(cx: &mut TestAppContext, recapture: Recapture)
     cx.skip_next_present(window.into());
     cx.update_window(window.into(), |_, window, cx| {
         window.refresh();
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         window.present(cx);
     })
     .unwrap();
@@ -240,7 +240,7 @@ fn d7_release_after_redraw_is_visible_to_held_event(cx: &mut TestAppContext) {
                         if phase.bubble() && hit.is_hovered(window) {
                             window.capture_pointer(hit.id);
                             window.refresh();
-                            window.draw(cx).clear(cx);
+                            window.draw(cx);
                             window.present(cx);
                             window.release_pointer();
                             released.set(Some(window.captured_hitbox().is_none()));

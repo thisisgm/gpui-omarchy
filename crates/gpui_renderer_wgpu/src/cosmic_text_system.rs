@@ -2,7 +2,7 @@ use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
     FontFeatures as CosmicFontFeatures, FontSystem, LayoutLine, ShapeBuffer, ShapeLine, Stretch,
-    Style, Weight,
+    Style, Weight, fallback::FontFallbackIter,
 };
 use gpui::{
     Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
@@ -29,6 +29,7 @@ use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
 };
+use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
 // Subtracting glyph advances in cosmic-text RTL layout can leave a residual of about 1e-5 px.
@@ -399,6 +400,54 @@ impl PlatformTextSystem for CosmicTextSystem {
         Some(Arc::new(LoadedFontData(loaded.font.clone())))
     }
 
+    fn generic_svg_font_family(&self, family: gpui::SvgFontFamily) -> Option<SharedString> {
+        let mut state = self.0.write();
+        let generic = match family {
+            gpui::SvgFontFamily::Serif => Family::Serif,
+            gpui::SvgFontFamily::SansSerif => Family::SansSerif,
+            gpui::SvgFontFamily::Monospace => Family::Monospace,
+            gpui::SvgFontFamily::Cursive => Family::Cursive,
+            gpui::SvgFontFamily::Fantasy => Family::Fantasy,
+        };
+        let mapped = state.font_system.db().family_name(&generic).to_owned();
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        state.load_on_demand_family(&mapped);
+        let db = state.font_system.db();
+        let available = db.faces().any(|face| {
+            (generic != Family::Monospace || face.monospaced)
+                && face.families.iter().any(|(name, _)| *name == mapped)
+        });
+        if available {
+            Some(mapped.into())
+        } else if generic == Family::Monospace {
+            db.faces()
+                .filter(|face| face.monospaced)
+                .find_map(|face| face.families.first())
+                .map(|(name, _)| name.clone().into())
+        } else if generic == Family::SansSerif {
+            Some(state.system_font_fallback.clone().into())
+        } else {
+            None
+        }
+    }
+
+    fn svg_font_index(&self, id: FontId) -> u32 {
+        let state = self.0.read();
+        state
+            .current_font(id)
+            .and_then(|loaded| state.font_system.db().face(loaded.font.id()))
+            .map_or(0, |face| face.index)
+    }
+
+    fn svg_fallback_font(
+        &self,
+        id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        self.0.write().svg_fallback_font(id, character, excluded)
+    }
+
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
         self.0.write().prewarm_fonts(font_ids);
     }
@@ -528,6 +577,68 @@ impl CosmicTextSystemState {
             features: loaded_font.features.clone(),
             fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
         })
+    }
+
+    fn svg_fallback_font(
+        &mut self,
+        id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        let properties = self.font_match_properties(id)?;
+        let excluded_faces: SmallVec<[_; 4]> = std::iter::once(id)
+            .chain(excluded.iter().copied())
+            .filter_map(|id| self.current_font(id))
+            .map(|font| font.font.id())
+            .collect();
+
+        for &(fallback, _) in &*properties.fallback_chain {
+            let loaded = self.current_font(fallback)?;
+            if !excluded_faces.contains(&loaded.font.id())
+                && self
+                    .font_system
+                    .db()
+                    .face(loaded.font.id())
+                    .is_some_and(|face| svg_font_covers(&loaded.font, face.index, character))
+            {
+                return Some(fallback);
+            }
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        self.load_on_demand_fallbacks([character]);
+        let attrs = properties.attributes(id, &properties.primary_family_name);
+        let matches = self.font_system.get_font_matches(&attrs);
+        let families = [&attrs.family];
+        let script = match character.script() {
+            Script::Common | Script::Inherited | Script::Latin | Script::Unknown => None,
+            script => Some(script),
+        };
+        let mut utf8 = [0; 4];
+        let collection_indices: FxHashMap<_, _> = self
+            .font_system
+            .db()
+            .faces()
+            .filter(|face| face.index != 0)
+            .map(|face| (face.id, face.index))
+            .collect();
+        let candidate = FontFallbackIter::new(
+            &mut self.font_system,
+            &matches,
+            &families,
+            script.as_slice(),
+            character.encode_utf8(&mut utf8),
+            attrs.weight,
+        )
+        .find(|font| {
+            !excluded_faces.contains(&font.id())
+                && svg_font_covers(
+                    font,
+                    collection_indices.get(&font.id()).copied().unwrap_or(0),
+                    character,
+                )
+        })?;
+        self.font_id_for_cosmic_id(candidate.id()).ok()
     }
 
     fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
@@ -1656,14 +1767,17 @@ fn face_info_into_properties(
     }
 }
 
+fn svg_font_covers(font: &CosmicTextFont, index: u32, character: char) -> bool {
+    use skrifa::MetadataProvider as _;
+    skrifa::FontRef::from_index(font.data(), index)
+        .is_ok_and(|font| font.charmap().map(character).is_some())
+}
+
 fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> bool {
     db.with_face_data(id, |data, face_index| {
-        ttf_parser::Face::parse(data, face_index)
-            .map(|face| {
-                let tables = face.tables();
-                tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
-            })
-            .unwrap_or(false)
+        use skrifa::raw::TableProvider as _;
+        skrifa::FontRef::from_index(data, face_index)
+            .is_ok_and(|font| font.colr().is_ok() || font.cbdt().is_ok() || font.sbix().is_ok())
     })
     .unwrap_or(false)
 }
@@ -2623,10 +2737,11 @@ mod tests {
                 let backend = platform_text_system.0.read();
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let cold = scope.spawn(|| text_system.resolve_font(&cached.clone().bold()));
-                while !platform_text_system.0.is_locked_exclusive() && Instant::now() < deadline {
+                // A pending writer prevents new readers while the first guard is held.
+                while platform_text_system.0.try_read().is_some() && Instant::now() < deadline {
                     thread::yield_now();
                 }
-                let cold_waiting = platform_text_system.0.is_locked_exclusive();
+                let cold_waiting = platform_text_system.0.try_read().is_none();
                 let warm = scope.spawn(|| sender.send(text_system.resolve_font(&cached)));
                 let result =
                     receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));

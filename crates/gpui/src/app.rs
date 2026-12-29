@@ -58,10 +58,10 @@ use crate::{
     LayoutId, Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform,
     PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
     PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
-    RenderablePromptHandle, Reservation, ScreenCaptureSource, SharedString, SubscriberSet,
-    Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
-    TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
-    WindowHandle, WindowId, WindowInvalidator, WindowingRequest,
+    RenderablePromptHandle, Reservation, SharedString, SubscriberSet, Subscription, SvgRenderer,
+    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
+    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
+    WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
     rest::{self, HeapTrim},
@@ -274,7 +274,8 @@ impl Application {
         let mut context_lock = self.0.borrow_mut();
         let asset_source = Arc::new(asset_source);
         context_lock.asset_source = asset_source.clone();
-        context_lock.svg_renderer = SvgRenderer::new(asset_source);
+        context_lock.svg_renderer =
+            SvgRenderer::with_text_system(asset_source, context_lock.text_system.clone());
         drop(context_lock);
         self
     }
@@ -1055,6 +1056,7 @@ pub struct App {
     pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
     asset_source: Arc<dyn AssetSource>,
     pub(crate) svg_renderer: SvgRenderer,
+    file_system: Arc<dyn crate::file_system::FileSystem>,
     http_client: Arc<dyn HttpClient>,
 
     // below is plain data, the drop order is insignificant here
@@ -1136,7 +1138,7 @@ impl App {
                 dev_state: Default::default(),
                 this: this.clone(),
                 platform: platform.clone(),
-                text_system,
+                text_system: text_system.clone(),
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
@@ -1145,13 +1147,16 @@ impl App {
                 active_drag_session: None,
                 last_drag_id: 0,
                 platform_owned_drag: None,
+                file_system: Arc::new(crate::file_system::LocalFileSystem::new(
+                    background_executor.clone(),
+                )),
                 background_executor,
                 foreground_executor,
                 #[cfg(feature = "profiler")]
                 foreground_journal,
                 #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
                 hang_monitor: None,
-                svg_renderer: SvgRenderer::new(asset_source.clone()),
+                svg_renderer: SvgRenderer::with_text_system(asset_source.clone(), text_system),
                 loading_assets: Default::default(),
                 asset_source,
                 http_client,
@@ -1879,7 +1884,7 @@ impl App {
                     // A window whose size the compositor still has to choose would never show that
                     // frame. Its first frame request draws it instead, at the size it is shown at.
                     if !window.defer_first_draw() {
-                        window.draw(cx).clear(cx);
+                        window.draw(cx);
                     }
 
                     cx.window_handles.insert(id, window.handle);
@@ -1922,18 +1927,6 @@ impl App {
     /// Returns the primary display that will be used for new windows.
     pub fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         self.platform.primary_display()
-    }
-
-    /// Returns whether `screen_capture_sources` may work.
-    pub fn is_screen_capture_supported(&self) -> bool {
-        self.platform.is_screen_capture_supported()
-    }
-
-    /// Returns a list of available screen capture sources.
-    pub fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        self.platform.screen_capture_sources()
     }
 
     /// Returns the display with the given ID, if one exists.
@@ -2477,6 +2470,10 @@ impl App {
         self.platform.set_activation_policy(policy);
     }
 
+    pub(crate) fn file_system(&self) -> &Arc<dyn crate::file_system::FileSystem> {
+        &self.file_system
+    }
+
     /// Returns the SVG renderer used by the application.
     pub fn svg_renderer(&self) -> SvgRenderer {
         self.svg_renderer.clone()
@@ -2508,73 +2505,77 @@ impl App {
         {
             self.effect_flushes += 1;
         }
-        loop {
-            self.release_dropped_entities();
-            self.release_dropped_focus_handles();
-            if let Some(effect) = self.pending_effects.pop_front() {
-                match effect {
-                    Effect::Notify { emitter } => {
-                        self.apply_notify_effect(emitter);
-                    }
+        self.event_arena.begin_scope();
+        {
+            let mut this = DropGuard::new(&mut *self, |app| app.event_arena.end_scope());
+            loop {
+                this.release_dropped_entities();
+                this.release_dropped_focus_handles();
+                if let Some(effect) = this.pending_effects.pop_front() {
+                    match effect {
+                        Effect::Notify { emitter } => {
+                            this.apply_notify_effect(emitter);
+                        }
 
-                    Effect::Emit {
-                        emitter,
-                        event_type,
-                        event,
-                    } => self.apply_emit_effect(emitter, event_type, &*event),
+                        Effect::Emit {
+                            emitter,
+                            event_type,
+                            event,
+                        } => this.apply_emit_effect(emitter, event_type, &*event),
 
-                    Effect::RefreshWindows => {
-                        self.apply_refresh_effect();
-                    }
+                        Effect::RefreshWindows => {
+                            this.apply_refresh_effect();
+                        }
 
-                    Effect::NotifyGlobalObservers { global_type } => {
-                        self.apply_notify_global_observers_effect(global_type);
-                    }
+                        Effect::NotifyGlobalObservers { global_type } => {
+                            this.apply_notify_global_observers_effect(global_type);
+                        }
 
-                    Effect::Defer { callback } => {
-                        self.apply_defer_effect(callback);
+                        Effect::Defer { callback } => {
+                            this.apply_defer_effect(callback);
+                        }
+                        Effect::EntityCreated {
+                            entity,
+                            tid,
+                            window,
+                        } => {
+                            this.apply_entity_created_effect(entity, tid, window);
+                        }
                     }
-                    Effect::EntityCreated {
-                        entity,
-                        tid,
-                        window,
-                    } => {
-                        self.apply_entity_created_effect(entity, tid, window);
-                    }
-                }
-            } else {
-                #[cfg(any(test, feature = "test-support"))]
-                if matches!(self.mode, GpuiMode::Test { .. }) {
-                    for window in self
-                        .windows
-                        .values()
-                        .filter_map(|window| {
-                            let window = window.as_deref()?;
-                            window.invalidator.is_dirty().then_some(window.handle)
-                        })
-                        .collect::<Vec<_>>()
-                    {
-                        self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                            .unwrap();
-                    }
-                }
-
-                if self.pending_effects.is_empty() {
-                    for window in self.windows.values_mut().flatten() {
-                        window.reap_dropped_images();
-                        if window.invalidator.is_dirty()
-                            || window.needs_present.get()
-                            || !window.next_frame_callbacks.borrow().is_empty()
+                } else {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if matches!(this.mode, GpuiMode::Test { .. }) {
+                        for window in this
+                            .windows
+                            .values()
+                            .filter_map(|window| {
+                                let window = window.as_deref()?;
+                                window.invalidator.is_dirty().then_some(window.handle)
+                            })
+                            .collect::<Vec<_>>()
                         {
-                            window.platform_window.schedule_frame();
+                            this.update_window(window, |_, window, cx| window.draw(cx))
+                                .unwrap();
                         }
                     }
 
-                    self.event_arena.clear();
-                    break;
+                    if this.pending_effects.is_empty() {
+                        for window in this.windows.values_mut().flatten() {
+                            window.reap_dropped_images();
+                            if window.invalidator.is_dirty()
+                                || window.needs_present.get()
+                                || !window.next_frame_callbacks.borrow().is_empty()
+                            {
+                                window.platform_window.schedule_frame();
+                            }
+                        }
+
+                        break;
+                    }
                 }
             }
         }
+        self.event_arena.clear();
     }
 
     /// Repeatedly called during `flush_effects` to release any entities whose
@@ -4651,5 +4652,46 @@ mod test {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+
+    #[gpui::test]
+    fn shutdown_during_emit_keeps_event_alive(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        struct Emitter;
+        struct Payload(Rc<Cell<bool>>);
+        impl crate::EventEmitter<Payload> for Emitter {}
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let dropped = Rc::new(Cell::new(false));
+        let second_called = Rc::new(Cell::new(false));
+        let emitter = cx.new(|_| Emitter);
+        cx.update(|cx| {
+            let first_dropped = dropped.clone();
+            cx.subscribe(&emitter, move |_, _: &Payload, cx| {
+                cx.shutdown();
+                assert!(
+                    !first_dropped.get(),
+                    "event dropped before the enclosing flush ended"
+                );
+            })
+            .detach();
+
+            let second_dropped = dropped.clone();
+            let second_called = second_called.clone();
+            cx.subscribe(&emitter, move |_, _: &Payload, _| {
+                assert!(!second_dropped.get());
+                second_called.set(true);
+            })
+            .detach();
+
+            emitter.update(cx, |_, cx| cx.emit(Payload(dropped.clone())));
+        });
+        assert!(second_called.get());
+        assert!(dropped.get(), "event still live after the enclosing flush");
     }
 }

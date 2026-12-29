@@ -2242,7 +2242,7 @@ mod test {
             });
             cx.update(|window, cx| {
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             });
         };
         show(2, 2., cx);
@@ -2264,7 +2264,7 @@ mod test {
         state.scroll_to_reveal_item(2);
         cx.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
         assert_eq!(state.bounds_for_item(2).unwrap().top(), px(20.));
 

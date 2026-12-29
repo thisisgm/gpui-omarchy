@@ -1071,7 +1071,7 @@ mod tests {
 
     fn draw_cache_frame(cx: &mut TestAppContext, window: crate::WindowHandle<CacheRoot>) -> usize {
         cx.update_window(window.into(), |root, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
             let root = root.downcast::<CacheRoot>().unwrap();
             root.read(cx).parent.read(cx).renders
@@ -1115,7 +1115,7 @@ mod tests {
         let (window, calls) = cache_window(cx, false, false);
         cx.update_window(window.into(), |_, window, cx| {
             for _ in 0..2 {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let frame = &window.rendered_frame;
                 let [(area, hitbox)] = frame.pointer.window_control_hitboxes.as_slice() else {
                     panic!("expected one window control");
@@ -1144,7 +1144,7 @@ mod tests {
             .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
             window.set_layout_mirrored(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(calls.get(), (2, 2));
         })
         .unwrap();
@@ -1161,7 +1161,7 @@ mod tests {
                 })
                 .unwrap();
             cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(window.rendered_frame.pointer.mirror_input.enabled, !target);
                 let _ = window.dispatch_event(
                     crate::PlatformInput::MouseMove(MouseMoveEvent {
@@ -1173,7 +1173,7 @@ mod tests {
                 );
                 assert_eq!(seen_x.take(), Some(expected_before));
 
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(window.rendered_frame.pointer.mirror_input.enabled, target);
                 assert_eq!(calls.get(), expected_calls);
                 let _ = window.dispatch_event(
@@ -1186,7 +1186,7 @@ mod tests {
                 );
                 assert_eq!(seen_x.take(), Some(expected_after));
 
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(calls.get(), expected_calls, "the new mode is cacheable");
             })
             .unwrap();
@@ -1248,11 +1248,11 @@ mod tests {
             })
             .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(seen.get(), (true, true), "prepaint cannot flip mid-frame");
             assert!(window.rendered_frame.pointer.mirror_input.enabled);
 
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(
                 seen.get(),
                 (false, false),
@@ -1306,16 +1306,16 @@ mod tests {
                 [(false, true, width - px(10.)), (true, false, px(10.))]
             {
                 window.set_layout_mirrored(active);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(window.rendered_frame.pointer.mirror_input.enabled, active);
 
                 prepaint_request.set(Some(deferred));
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(window.rendered_frame.pointer.mirror_input.enabled, active);
 
                 // Cancel the queued deferred toggle between draws.
                 window.set_layout_mirrored(active);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(
                     window.rendered_frame.pointer.mirror_input.enabled, active,
                     "stale deferred toggle must not override newer setter"
@@ -1379,9 +1379,9 @@ mod tests {
         });
         cx.update_window(window.into(), |_, window, cx| {
             window.set_layout_mirrored(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(calls.get(), (2, 2));
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(calls.get(), (2, 2), "unchanged region reuses cache");
         })
         .unwrap();
@@ -1389,11 +1389,11 @@ mod tests {
             .update(cx, |root, _, _| root.region_x = px(80.))
             .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(calls.get(), (2, 2), "delta shift detected during paint");
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(calls.get(), (3, 3), "shifted region forces rebuild");
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(calls.get(), (3, 3), "new region delta caches again");
         })
         .unwrap();
@@ -1457,7 +1457,7 @@ mod tests {
             .update(cx, |root, _, _| root.retry_prepaint = true)
             .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(calls.get(), (2, 2));
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
         })
@@ -1496,7 +1496,7 @@ mod tests {
                         if let RedrawOnClick::Unmount(show) = redraw {
                             show.set(false);
                         }
-                        window.draw(cx).clear(cx);
+                        window.draw(cx);
                     }
                 })
         }
@@ -1590,7 +1590,7 @@ mod tests {
                     window.set_layout_mirrored(mirrored);
                     focus.focus(window, cx);
                     window.a11y.set_active_for_test(true);
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
 
                     let full = window.last_a11y_update().unwrap().tree.clone();
                     let button = full.focus;
@@ -1599,7 +1599,7 @@ mod tests {
                     assert_eq!(node.label(), Some("Cached Action"));
                     let before = renders.get();
                     let updates = native.a11y_tree_updates();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     assert!(window.frame_cache_stats().hits > 0);
                     assert_eq!(renders.get(), before);
                     assert_eq!(native.a11y_tree_updates(), updates);
@@ -1620,7 +1620,7 @@ mod tests {
                 let origin = window.a11y.node_bounds[&button].origin;
                 x.set(x.get() + px(80.));
                 let before = renders.get();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(renders.get(), before);
                 assert!(window.frame_cache_stats().hits > 0);
                 let new_x = origin.x + if mirrored { px(-80.) } else { px(80.) };
@@ -1628,13 +1628,13 @@ mod tests {
                 let translated = window.last_a11y_update().unwrap().tree.clone();
 
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let fresh = window.last_a11y_update().unwrap().tree;
                 assert_eq!(fresh.nodes, translated.nodes);
                 assert_eq!(fresh.focus, translated.focus);
 
                 window.blur(cx);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_ne!(window.last_a11y_update().unwrap().tree.focus, button);
                 window.handle_a11y_action(
                     ActionRequest {
@@ -1645,11 +1645,11 @@ mod tests {
                     },
                     cx,
                 );
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(window.last_a11y_update().unwrap().tree.focus, button);
 
                 show.set(false);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let tree = window.last_a11y_update().unwrap().tree;
                 assert!(
                     tree.nodes
@@ -1723,7 +1723,7 @@ mod tests {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.a11y.set_active_for_test(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let a = point(px(24.), px(32.));
             let b = point(px(100.), px(32.));
             let hitboxes = |window: &Window, at| window.rendered_frame.hit_test(at).ids;
@@ -1734,22 +1734,22 @@ mod tests {
                 white().into()
             );
 
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.frame_cache_stats().hits, 1);
             x.set(x.get() + px(76.));
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.frame_cache_stats().hits, 1);
             assert_eq!(builds.get(), initial_builds);
             assert!(hitboxes(window, a).is_empty());
             assert_eq!(hitboxes(window, b).as_slice(), &[initial_hit]);
 
             x.set(x.get() + px(0.5) / window.scale_factor());
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.frame_cache_stats().misses, 1);
             assert_eq!(builds.get(), initial_builds + 1);
 
             stamp.set(1);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.frame_cache_stats().misses, 1);
             assert_eq!(builds.get(), initial_builds + 2);
             assert_eq!(
@@ -1768,7 +1768,7 @@ mod tests {
             assert_eq!(action.get(), 1);
 
             visible.set(false);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             for frame in [&window.rendered_frame, &window.next_frame] {
                 assert!(
                     !frame
@@ -1784,7 +1784,7 @@ mod tests {
             assert_eq!(action.get(), u32::MAX);
 
             visible.set(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(builds.get(), initial_builds + 3);
         })
         .unwrap();
@@ -1858,17 +1858,17 @@ mod tests {
             let at = point(px(20.), px(20.));
             window.simulate_mouse_move(point(px(150.), px(100.)), cx);
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(!has_white_quad(window, at));
             let before = sibling_builds.get();
             window.simulate_mouse_move(at, cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let notified = has_white_quad(window, at);
             assert_eq!(sibling_builds.get(), before, "unrelated memo must replay");
             let hits = window.frame_cache_stats().hits;
 
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(has_white_quad(window, at), "fresh paint must show hover");
             assert_eq!(
                 notified,
@@ -1889,7 +1889,7 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             let at = point(px(60.), px(20.));
             window.simulate_mouse_move(at, cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(!has_white_quad(window, at));
             let before = sibling_builds.get();
             window.dispatch_event(
@@ -1900,7 +1900,7 @@ mod tests {
                 }),
                 cx,
             );
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(sibling_builds.get(), before, "unrelated memo must replay");
             assert!(has_white_quad(window, at), "memo froze the scrolled rows");
         })
@@ -1952,14 +1952,14 @@ mod tests {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             let at = point(px(20.), px(20.));
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(!has_white_quad(window, at));
             let before = sibling_builds.get();
             light.update(cx, |light, cx| {
                 *light = true;
                 cx.notify();
             });
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(sibling_builds.get(), before, "unrelated memo must replay");
             assert!(has_white_quad(window, at), "memo froze a dirty entity read");
         })
@@ -2038,10 +2038,10 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.set_scale_factor(1.);
             window.simulate_mouse_move(point(px(10.), px(10.)), cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let before = (scroll.bounds(), scroll.bounds_for_item(0).unwrap());
             let before_renders = renders.get();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(
                 renders.get(),
                 before_renders,
@@ -2049,10 +2049,10 @@ mod tests {
             );
 
             x.set(px(100.));
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let moved = (scroll.bounds(), scroll.bounds_for_item(0).unwrap());
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let fresh = (scroll.bounds(), scroll.bounds_for_item(0).unwrap());
             let delta = point(px(80.), px(0.));
             assert_eq!(fresh, (before.0 + delta, before.1 + delta));
@@ -2097,16 +2097,16 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.set_scale_factor(1.);
             window.simulate_mouse_move(point(px(10.), px(10.)), cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let before = recorded.borrow()[0];
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.frame_cache_stats().hits, 1);
 
             x.set(px(100.));
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let moved = recorded.borrow()[0];
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let fresh = recorded.borrow()[0];
             assert_eq!(fresh, before + point(px(80.), px(0.)));
             assert_eq!(
@@ -2142,7 +2142,7 @@ mod tests {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.a11y.set_active_for_test(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let button = window
                 .last_a11y_update()
                 .unwrap()

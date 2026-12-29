@@ -3486,9 +3486,8 @@ mod tests {
 
     fn draw_window(window: AnyWindowHandle, cx: &mut TestAppContext) -> SceneSnapshot {
         cx.update_window(window, |_, window, cx| {
-            let arena_clear_needed = window.draw(cx);
+            window.draw(cx);
             let scene = SceneSnapshot::from_window(window);
-            arena_clear_needed.clear(cx);
             scene
         })
         .expect("randomized element tree window should remain open while drawing")

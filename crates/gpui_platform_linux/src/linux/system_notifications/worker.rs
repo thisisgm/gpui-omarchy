@@ -9,13 +9,9 @@ use futures::{
 };
 use gpui::{SharedString, SystemNotification, SystemNotificationResponse};
 use std::{
-    cell::Cell,
     collections::VecDeque,
-    future::poll_fn,
     pin::pin,
-    sync::Arc,
-    task::{self, Poll, Wake},
-    thread::{self, Thread},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -134,8 +130,8 @@ impl Worker {
                     generation: 0,
                     responses,
                 };
-                let alarm = Cell::new(None);
-                block_on(&alarm, client.run(&alarm, waiting, stopped));
+                // zbus uses the runtime of this call, so socket I/O and deadlines stay here.
+                zruntime::block_on(client.run(waiting, stopped));
             })?;
         Ok(Self {
             commands,
@@ -163,29 +159,6 @@ impl Worker {
                 Command::Dismiss(_) => "dismiss",
             };
             log::warn!("the notification server is stuck, so a notification to {action} is lost");
-        }
-    }
-}
-
-/// Runs `future` on this thread. It is also polled at the time in `alarm`, which it sets itself.
-/// zbus has a thread that waits for its sockets, but no timer that can be used from outside.
-fn block_on<T>(alarm: &Cell<Option<Instant>>, future: impl Future<Output = T>) -> T {
-    struct Unpark(Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = Arc::new(Unpark(thread::current())).into();
-    let mut context = task::Context::from_waker(&waker);
-    let mut future = pin!(future);
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            return output;
-        }
-        match alarm.get() {
-            Some(at) => thread::park_timeout(at.saturating_duration_since(Instant::now())),
-            None => thread::park(),
         }
     }
 }
@@ -266,11 +239,11 @@ impl<S: NotificationServer, C: AsyncFnMut() -> anyhow::Result<S>> Client<S, C> {
     /// Runs until the handle is dropped, which resolves `stopped`, and what it sent before is done.
     async fn run(
         mut self,
-        alarm: &Cell<Option<Instant>>,
         mut commands: mpsc::Receiver<Command>,
         mut stopped: oneshot::Receiver<()>,
     ) {
         let limits = self.limits;
+        let runtime = zruntime::SharedRuntime::current().expect("notification runtime is active");
         // When to give up on everything, once the handle is dropped.
         let mut end = None;
         loop {
@@ -295,22 +268,19 @@ impl<S: NotificationServer, C: AsyncFnMut() -> anyhow::Result<S>> Client<S, C> {
             self.handle_waiting_events();
 
             let deadline = Instant::now() + limits.command;
-            let too_late = poll_fn(|context| {
-                if end.is_none() && stopped.poll_unpin(context).is_ready() {
-                    end = Some(Instant::now() + limits.after_drop);
+            let too_late = async {
+                if end.is_none() {
+                    match select(&mut stopped, pin!(runtime.sleep_until(deadline))).await {
+                        Either::Left(_) => end = Some(Instant::now() + limits.after_drop),
+                        Either::Right(_) => return,
+                    }
                 }
-                let until = end.map_or(deadline, |end| deadline.min(end));
-                alarm.set(Some(until));
-                if Instant::now() < until {
-                    return Poll::Pending;
-                }
-                Poll::Ready(())
-            });
-            let result = match select(pin!(self.execute(&command)), too_late).await {
+                runtime.sleep_until(deadline.min(end.unwrap())).await;
+            };
+            let result = match select(pin!(self.execute(&command)), pin!(too_late)).await {
                 Either::Left((result, _)) => Some(result),
                 Either::Right(_) => None,
             };
-            alarm.set(None);
             let error = match result {
                 Some(Ok(())) => continue,
                 Some(Err(error)) => error,

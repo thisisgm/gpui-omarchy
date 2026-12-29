@@ -2078,7 +2078,7 @@ mod tests {
         let window = cx.add_window(move |_, _| UnderlineHandlerTestView(Rc::new(paint)));
         for scale in [1., 1.25, 1.5, 2., 3.] {
             cx.simulate_window_scale_factor_change(window.into(), scale);
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx))
                 .unwrap();
         }
     }

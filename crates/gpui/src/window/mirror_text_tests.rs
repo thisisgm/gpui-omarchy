@@ -246,7 +246,7 @@ fn a_click_on_a_mirrored_text_line_maps_to_its_own_glyph() {
     });
     cx.update_window(handle.into(), |_, window, cx| {
         window.set_layout_mirrored(true);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         let unit = *window
             .rendered_frame
             .pointer
@@ -293,7 +293,7 @@ fn a_clipped_mirrored_text_line_takes_the_pointer_only_where_it_shows() {
     });
     cx.update_window(handle.into(), |_, window, cx| {
         window.set_layout_mirrored(true);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         let width = window.viewport_size().width;
         let unit = *window
             .rendered_frame

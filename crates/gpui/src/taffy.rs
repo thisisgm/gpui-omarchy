@@ -1245,7 +1245,7 @@ mod tests {
                         before_cached(window);
                     }
                     window.refresh();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     let observation = (!rebuild).then(|| after_cached(window));
                     let mut bounds = window
                         .rendered_frame
@@ -1652,7 +1652,7 @@ mod tests {
             root.update(cx, |tree, cx| tree.churn_element_ids(cx));
             let node_count = cx
                 .update_window(window.into(), |_, window, cx| {
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     window.layout_node_count()
                 })
                 .expect("window should remain open");

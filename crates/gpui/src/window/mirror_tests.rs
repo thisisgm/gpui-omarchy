@@ -44,7 +44,7 @@ fn frames(
     for mirrored in [false, true] {
         cx.update_window(handle.into(), |_, window, cx| {
             window.set_layout_mirrored(mirrored);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             width = (window.viewport_size().width.0 * scale).round();
             let scene = &window.rendered_frame.scene;
             scenes.push(Painted {
@@ -372,7 +372,7 @@ fn a_mouse_exit_reports_the_logical_position(cx: &mut TestAppContext) {
     let width = cx
         .update_window(handle.into(), |_, window, cx| {
             window.set_layout_mirrored(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.viewport_size().width
         })
         .unwrap();
@@ -396,7 +396,7 @@ fn a_window_that_stops_mirroring_paints_as_before(cx: &mut TestAppContext) {
     for mirrored in [false, true, false] {
         cx.update_window(handle.into(), |_, window, cx| {
             window.set_layout_mirrored(mirrored);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             origins.push(window.rendered_frame.scene.quads[0].bounds.origin.x.0);
         })
         .unwrap();
@@ -440,7 +440,7 @@ fn a_cleared_frame_keeps_its_mirror_tables(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.set_layout_mirrored(true);
         for _ in 0..2 {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         }
         // This scene leaves hits and the deferred tables empty, so they are filled by hand.
         let node = window.rendered_frame.dispatch_tree.root_node_id();

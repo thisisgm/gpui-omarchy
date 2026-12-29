@@ -6,28 +6,21 @@ use super::{
 };
 use anyhow::Context as _;
 use ashpd::zbus::{
-    self, Address, Connection, MatchRule, Message, MessageStream,
+    self, Address, Connection, MatchRule, Message, MessageStream, Variant,
     address::transport::{Transport, UnixSocket},
     connection,
     message::Type,
-    zvariant::Value,
 };
-use futures::{
-    FutureExt as _, StreamExt as _,
-    future::{Either, select, try_join},
-};
+use futures::{StreamExt as _, future::try_join};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::CString,
-    future::poll_fn,
     io, mem,
+    num::NonZeroUsize,
     os::{
         fd::{AsRawFd as _, FromRawFd as _},
         unix::{ffi::OsStrExt as _, net::UnixStream},
     },
-    pin::pin,
-    task::Poll,
-    thread,
     time::Duration,
 };
 
@@ -37,7 +30,7 @@ const INTERFACE: &str = "org.freedesktop.Notifications";
 const BUS: &str = "org.freedesktop.DBus";
 
 /// Signals that can wait while a call is underway. No reply is read while there is no room.
-const MAX_WAITING_SIGNALS: usize = 256;
+const MAX_WAITING_SIGNALS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 /// How long to wait before the next attempt to connect to a bus whose queue is full.
 const CONNECT_PAUSE: Duration = Duration::from_millis(20);
@@ -47,6 +40,7 @@ pub(super) struct DbusServer {
     /// Everything that arrives, replies too. A stream for a match rule would keep the connection
     /// open: when it is dropped, it leaves a task to the connection that nothing runs any more.
     messages: MessageStream,
+    waiting: VecDeque<ServerEvent>,
 }
 
 impl DbusServer {
@@ -57,19 +51,16 @@ impl DbusServer {
             None => Address::session()?,
         };
         let guid = address.guid().map(|guid| guid.to_owned());
-        // zbus would connect on a thread of a pool. While the queue of the bus is full, that
-        // thread and its socket stay, even if the future is dropped.
+        // Keep Unix-domain connection attempts cancelable and retry a full kernel queue.
         let builder = match socket_name(&address)? {
             Some(name) => {
                 let stream = connect_unix(&name).await;
                 let stream = stream.with_context(|| format!("no connection to {address}"))?;
-                connection::Builder::async_io_unix_stream(stream)
+                connection::Builder::unix_stream(stream)
             }
-            None => connection::Builder::address(address)?,
+            None => connection::Builder::address(address),
         };
-        // An executor of its own would be one more thread. `drive` takes its place.
         let connection = builder
-            .internal_executor(false)
             .max_queued(MAX_WAITING_SIGNALS)
             .build()
             .await
@@ -81,16 +72,16 @@ impl DbusServer {
         );
         let from_server = MatchRule::builder()
             .msg_type(Type::Signal)
-            .interface(INTERFACE)?
-            .path(PATH)?
-            .build();
+            .interface(INTERFACE)
+            .path(PATH)
+            .build()?;
         let owner_changes = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(BUS)?
-            .interface(BUS)?
-            .member("NameOwnerChanged")?
-            .arg(0, SERVICE)?
-            .build();
+            .sender(BUS)
+            .interface(BUS)
+            .member("NameOwnerChanged")
+            .arg(0, SERVICE)
+            .build()?;
         let messages = MessageStream::from(&connection);
         let subscribe = async |rule: MatchRule<'_>| {
             let rule = (rule.to_string(),);
@@ -99,23 +90,12 @@ impl DbusServer {
             call.await
         };
         let subscribed = try_join(subscribe(from_server), subscribe(owner_changes));
-        drive(&connection, subscribed).await?;
+        subscribed.await?;
         Ok(Self {
             messages,
             connection,
+            waiting: VecDeque::new(),
         })
-    }
-
-    /// The events that arrived before `reply` did.
-    fn events_before(&mut self, reply: &Message) -> Vec<ServerEvent> {
-        let mut events = Vec::new();
-        // The reply is among the messages too, or will be, so this takes none that came after it.
-        while let Some(Some(Ok(message))) = self.messages.next().now_or_never()
-            && message.recv_position() < reply.recv_position()
-        {
-            events.extend(server_event(&message));
-        }
-        events
     }
 }
 
@@ -176,40 +156,12 @@ async fn connect_unix(name: &[u8]) -> io::Result<UnixStream> {
             // Linux says `EAGAIN` while the queue is full, and nothing tells when there is room.
             // The others are for a connection that is underway. The next call has its outcome.
             Some(libc::EAGAIN | libc::EINPROGRESS | libc::EALREADY | libc::EINTR) => {
-                pause().await;
+                zruntime::SharedRuntime::current()?
+                    .sleep(CONNECT_PAUSE)
+                    .await;
             }
             _ => return Err(error),
         }
-    }
-}
-
-/// Waits for `CONNECT_PAUSE`, and then lets the thread look at its deadline. The thread sleeps
-/// here: zbus has no timer for others, and without a connection there is nothing else to do.
-async fn pause() {
-    let mut slept = false;
-    poll_fn(|context| {
-        if slept {
-            return Poll::Ready(());
-        }
-        thread::sleep(CONNECT_PAUSE);
-        slept = true;
-        context.waker().wake_by_ref();
-        Poll::Pending
-    })
-    .await;
-}
-
-/// Runs the tasks of the connection, which read and write its socket, until `future` is done.
-async fn drive<T>(connection: &Connection, future: impl Future<Output = T>) -> T {
-    let executor = connection.executor();
-    let tasks = async {
-        loop {
-            executor.tick().await;
-        }
-    };
-    match select(pin!(future), pin!(tasks)).await {
-        Either::Left((output, _)) => output,
-        Either::Right((never, _)) => never,
     }
 }
 
@@ -234,7 +186,7 @@ impl NotificationServer for DbusServer {
         ];
         let hints = hints
             .into_iter()
-            .filter_map(|(name, value)| Some((name, Value::from(value.as_deref()?))))
+            .filter_map(|(name, value)| Some((name, Variant::from(value.as_deref()?))))
             .collect::<HashMap<_, _>>();
         let icon = "";
         // The server decides how long it shows.
@@ -249,20 +201,42 @@ impl NotificationServer for DbusServer {
             hints,
             expires_in,
         );
-        let connection = &self.connection;
-        // The name of the service may belong to another server by the time this arrives.
+        // A replacement must go to the same daemon and only retry after the bus
+        // itself says that daemon is gone. zbus 6 converts well-known errors into
+        // variants that do not carry the reply sender.
         let server = replaces.map_or(SERVICE, |replaced| &replaced.server);
-        let call = connection.call_method(Some(server), PATH, Some(INTERFACE), "Notify", &body);
-        let reply = match drive(connection, call).await {
-            Err(error) if replaces.is_some() && is_gone(&error) => return Ok(None),
-            reply => reply?,
-        };
-        let id = reply.body().deserialize()?;
-        let server = sender(&reply).context("the reply has no sender")?;
-        Ok(Some(Shown {
-            id: ServerId { server, id },
-            earlier: self.events_before(&reply),
-        }))
+        let call = Message::method_call(PATH, "Notify")
+            .interface(INTERFACE)
+            .destination(server)
+            .build(&body)?;
+        let serial = call.primary_header().serial_num();
+        self.connection.send(&call).await?;
+        while let Some(message) = self.messages.next().await {
+            let message = message?;
+            if message.header().reply_serial() == Some(serial) {
+                return match message.message_type() {
+                    Type::MethodReturn => {
+                        let id = message.body().deserialize()?;
+                        let server = sender(&message).context("the reply has no sender")?;
+                        let earlier = self.waiting.drain(..).collect();
+                        Ok(Some(Shown {
+                            id: ServerId { server, id },
+                            earlier,
+                        }))
+                    }
+                    Type::Error if replaces.is_some() && is_gone(&message) => Ok(None),
+                    _ => Err(zbus::Error::from(message).into()),
+                };
+            }
+            if let Some(event) = server_event(&message) {
+                self.waiting.push_back(event);
+                if self.waiting.len() >= MAX_WAITING_SIGNALS.get() {
+                    // Keep the events for the worker to dispatch before it resets this connection.
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+        anyhow::bail!("the bus disconnected before replying to Notify");
     }
 
     async fn close(&mut self, id: &ServerId) -> anyhow::Result<()> {
@@ -270,21 +244,20 @@ impl NotificationServer for DbusServer {
         let (server, body) = (Some(id.server.as_str()), (id.id,));
         let method = "CloseNotification";
         let call = connection.call_method(server, PATH, Some(INTERFACE), method, &body);
-        drive(connection, call).await?;
+        call.await?;
         Ok(())
     }
 
     async fn next_event(&mut self) -> Option<ServerEvent> {
-        let messages = &mut self.messages;
-        let event = async {
-            loop {
-                let message = messages.next().await?.ok()?;
-                if let Some(event) = server_event(&message) {
-                    return Some(event);
-                }
+        if let Some(event) = self.waiting.pop_front() {
+            return Some(event);
+        }
+        loop {
+            let message = self.messages.next().await?.ok()?;
+            if let Some(event) = server_event(&message) {
+                return Some(event);
             }
-        };
-        drive(&self.connection, event).await
+        }
     }
 
     fn is_connected(&self) -> bool {
@@ -297,13 +270,13 @@ fn sender(message: &Message) -> Option<String> {
 }
 
 /// Whether the bus answered that the server isn't there, or that it left without an answer.
-fn is_gone(error: &zbus::Error) -> bool {
-    let zbus::Error::MethodError(name, _, reply) = error else {
-        return false;
-    };
-    let name = name.as_str().strip_prefix("org.freedesktop.DBus.Error.");
+fn is_gone(reply: &Message) -> bool {
+    let header = reply.header();
+    let name = header
+        .error_name()
+        .and_then(|name| name.as_str().strip_prefix("org.freedesktop.DBus.Error."));
     matches!(name, Some("ServiceUnknown" | "NameHasNoOwner" | "NoReply"))
-        && sender(reply).is_some_and(|sender| sender == BUS)
+        && header.sender().is_some_and(|sender| sender.as_str() == BUS)
 }
 
 /// What a message tells about the notifications of a server, if anything.

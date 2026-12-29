@@ -251,18 +251,18 @@ fn evicting_a_glyph_repaints_cached_views() {
     cx.update(|window, cx| {
         let tile = |window: &Window| window.rendered_frame.scene.monochrome_sprites[0].tile;
         let old_tile = tile(window);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(renders.get(), 1);
         assert_eq!(tile(window), old_tile);
 
         window
             .sprite_atlas
             .remove_where(&mut |key| matches!(key, crate::AtlasKey::Glyph(_)));
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(renders.get(), 2);
         assert_ne!(tile(window), old_tile);
 
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(renders.get(), 2, "the new glyph tiles can be replayed");
     });
 }
@@ -327,7 +327,7 @@ fn mid_paint_glyph_eviction_schedules_refresh_for_cached_views() {
 
     evict_once.set(true);
     cx.update(|window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(!evict_once.get(), "sibling must run mid-paint eviction");
         assert_eq!(
             renders.get(),

@@ -32,7 +32,7 @@ fn open(
 
 fn draw<V: 'static>(cx: &mut TestAppContext, handle: WindowHandle<V>) {
     cx.update_window(handle.into(), |_, window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         window.present(cx);
     })
     .unwrap();
@@ -690,7 +690,7 @@ fn round2_idle_host_replays_cached_view_and_memo_with_accesskit(cx: &mut TestApp
         cx.update_window(window.into(), |_, window, cx| {
             let before = (renders.get(), memo_renders.get());
             shown.set(open);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.present(cx);
             assert_eq!(
                 (renders.get(), memo_renders.get()),

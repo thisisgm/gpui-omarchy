@@ -808,6 +808,11 @@ impl AnyElement {
         AnyElement(element)
     }
 
+    #[cfg(test)]
+    pub(crate) fn arena_allocation_is_valid(&self) -> bool {
+        self.0.is_valid()
+    }
+
     /// Attempt to downcast a reference to the boxed element to a specific type.
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
         self.0.inner_element().downcast_mut::<T>()
@@ -1103,7 +1108,7 @@ mod global_element_id_tests {
                 cx.update_window(window, |_, window, cx| {
                     window.refresh();
                     let started = std::time::Instant::now();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     started.elapsed()
                 })
                 .unwrap()
@@ -1223,7 +1228,7 @@ mod a11y_rect_tests {
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let update = window.a11y.last_tree_update().unwrap();
             let (_, node) = update

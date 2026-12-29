@@ -1,5 +1,6 @@
 use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
 use smallvec::SmallVec;
+use std::sync::Arc;
 
 use image::{Delay, Frame};
 use std::{
@@ -47,6 +48,7 @@ pub struct RenderImage {
     pub id: ImageId,
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
+    pub(crate) svg: Option<Arc<crate::ParsedSvg>>,
     data: SmallVec<[Frame; 1]>,
 }
 
@@ -66,6 +68,7 @@ impl RenderImage {
         Self {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
+            svg: None,
             data: data.into(),
         }
     }
@@ -90,6 +93,9 @@ impl RenderImage {
 
     /// Get the size of this image, in pixels for display, adjusted for the scale factor.
     pub(crate) fn render_size(&self, frame_index: usize) -> Size<Pixels> {
+        if let Some(svg) = &self.svg {
+            return svg.intrinsic_size().map(Pixels::from);
+        }
         self.size(frame_index)
             .map(|v| (v.0 as f32 / self.scale_factor).into())
     }

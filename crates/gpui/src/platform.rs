@@ -20,23 +20,6 @@ mod test;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 mod visual_test;
 
-#[cfg(all(
-    feature = "screen-capture",
-    any(target_os = "windows", target_os = "linux", target_os = "freebsd",)
-))]
-pub mod scap_screen_capture;
-
-#[cfg(all(
-    any(target_os = "windows", target_os = "linux"),
-    feature = "screen-capture"
-))]
-pub(crate) type PlatformScreenCaptureFrame = scap::frame::Frame;
-#[cfg(not(feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame = ();
-#[cfg(all(target_os = "macos", feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame =
-    objc2_core_foundation::CFRetained<objc2_core_video::CVImageBuffer>;
-
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
@@ -180,7 +163,7 @@ pub enum ActivationPolicy {
 pub(crate) use test::*;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream};
+pub use test::TestDispatcher;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
@@ -434,22 +417,6 @@ pub trait Platform: 'static {
     fn active_window(&self) -> Option<AnyWindowHandle>;
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         None
-    }
-
-    fn is_screen_capture_supported(&self) -> bool {
-        false
-    }
-
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<anyhow::Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        let (sources_tx, sources_rx) = oneshot::channel();
-        sources_tx
-            .send(Err(anyhow::anyhow!(
-                "gpui was compiled without the screen-capture feature"
-            )))
-            .ok();
-        sources_rx
     }
 
     fn open_window(
@@ -812,42 +779,6 @@ pub enum ThermalState {
     /// System is critically constrained, minimize all resource usage
     Critical,
 }
-
-/// Metadata for a given [ScreenCaptureSource]
-#[derive(Clone)]
-pub struct SourceMetadata {
-    /// Opaque identifier of this screen.
-    pub id: u64,
-    /// Human-readable label for this source.
-    pub label: Option<SharedString>,
-    /// Whether this source is the main display.
-    pub is_main: Option<bool>,
-    /// Video resolution of this source.
-    pub resolution: Size<DevicePixels>,
-}
-
-/// A source of on-screen video content that can be captured.
-pub trait ScreenCaptureSource {
-    /// Returns metadata for this source.
-    fn metadata(&self) -> Result<SourceMetadata>;
-
-    /// Start capture video from this source, invoking the given callback
-    /// with each frame.
-    fn stream(
-        &self,
-        foreground_executor: &ForegroundExecutor,
-        frame_callback: Box<dyn Fn(ScreenCaptureFrame) + Send>,
-    ) -> oneshot::Receiver<Result<Box<dyn ScreenCaptureStream>>>;
-}
-
-/// A video stream captured from a screen.
-pub trait ScreenCaptureStream {
-    /// Returns metadata for this source.
-    fn metadata(&self) -> Result<SourceMetadata>;
-}
-
-/// A frame of video captured from a screen.
-pub struct ScreenCaptureFrame(pub PlatformScreenCaptureFrame);
 
 /// An opaque identifier for a hardware display
 #[derive(PartialEq, Eq, Hash, Copy, Clone)]
@@ -1880,6 +1811,26 @@ pub trait PlatformDispatcher: Send + Sync {
 
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
+    /// Resolves a generic SVG font family to a platform family name.
+    fn generic_svg_font_family(&self, _family: crate::SvgFontFamily) -> Option<SharedString> {
+        None
+    }
+
+    /// Returns the collection index of a face whose bytes are shared by `font_data`.
+    fn svg_font_index(&self, _id: FontId) -> u32 {
+        0
+    }
+
+    /// Finds a fallback face covering the character, skipping faces used by this run.
+    fn svg_fallback_font(
+        &self,
+        _id: FontId,
+        _character: char,
+        _excluded: &[FontId],
+    ) -> Option<FontId> {
+        None
+    }
+
     /// Returns the namespace shared by this snapshot's font identities.
     fn text_epoch(&self) -> usize {
         0
@@ -2108,6 +2059,7 @@ pub enum AtlasKey {
     Glyph(RenderGlyphParams),
     Svg(RenderSvgParams),
     Image(RenderImageParams),
+    SvgImage(crate::ImageId, Size<DevicePixels>),
 }
 
 impl AtlasKey {
@@ -2124,7 +2076,7 @@ impl AtlasKey {
                 }
             }
             AtlasKey::Svg(_) => AtlasTextureKind::Monochrome,
-            AtlasKey::Image(_) => AtlasTextureKind::Polychrome,
+            AtlasKey::Image(_) | AtlasKey::SvgImage(..) => AtlasTextureKind::Polychrome,
         }
     }
 }
@@ -2149,6 +2101,11 @@ impl From<RenderImageParams> for AtlasKey {
 
 #[expect(missing_docs)]
 pub trait PlatformAtlas {
+    /// Maximum width or height of a texture in this atlas.
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(8192)
+    }
+
     /// The builder runs with the atlas locked and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
@@ -2328,7 +2285,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                 let Some((size, bytes)) = build()? else {
                     return Ok(None);
                 };
-                let is_image = matches!(entry.key(), AtlasKey::Image(_));
+                let is_image = matches!(entry.key(), AtlasKey::Image(_) | AtlasKey::SvgImage(..));
                 let tile =
                     self.backend
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
@@ -2364,7 +2321,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn evict_unused(&mut self, oldest_kept: u64) -> usize {
         let before = self.tiles_by_key.len();
         self.remove_tiles(|key, last_used| {
-            !matches!(key, AtlasKey::Image(_)) && last_used < oldest_kept
+            !matches!(key, AtlasKey::Image(_) | AtlasKey::SvgImage(..)) && last_used < oldest_kept
         });
         let left = self.tiles_by_key.len();
         trim_buffer(&mut self.tiles_by_key, left);

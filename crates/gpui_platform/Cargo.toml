@@ -18,6 +18,7 @@ doctest = false
 default = ["multithreaded", "credentials", "extra-image-formats", "font-kit", "notifications", "xdg-portal"]
 extra-image-formats = ["gpui/extra-image-formats"]
 credentials = ["gpui_platform_linux/credentials"]
+keyring = ["credentials"]
 notifications = ["gpui_platform_linux/notifications"]
 xdg-portal = ["gpui_platform_linux/xdg-portal"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
@@ -32,7 +33,6 @@ inspector = ["gpui/inspector"]
 # without a `Platform`, from `current_text_system`.
 text-system = ["font-kit", "gpui_platform_linux/text-system", "gpui_renderer_wgpu"]
 test-support = ["gpui/test-support", "gpui_platform_linux/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer", "text-system"]
-screen-capture = ["gpui/screen-capture", "gpui_platform_linux/screen-capture"]
 runtime_shaders = []
 wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]

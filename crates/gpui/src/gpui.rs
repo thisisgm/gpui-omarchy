@@ -38,6 +38,7 @@ mod dev_state;
 mod element;
 mod elements;
 mod executor;
+mod file_system;
 mod geometry;
 mod gestures;
 mod global;

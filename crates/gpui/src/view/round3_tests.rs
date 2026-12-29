@@ -104,7 +104,7 @@ fn list_scroll(cx: &mut TestAppContext, plain: bool) {
     cx.update_window(handle.into(), |_, window, cx| {
         let position = point(px(20.), px(20.));
         window.simulate_mouse_move(position, cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(!white_at(window, 20.));
         let before = sibling.get();
         window.dispatch_event(
@@ -115,7 +115,7 @@ fn list_scroll(cx: &mut TestAppContext, plain: bool) {
             }),
             cx,
         );
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(sibling.get(), before);
         assert!(
             white_at(window, 20.),
@@ -161,7 +161,7 @@ fn image_load(cx: &mut TestAppContext, plain: bool) {
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(sibling.get(), before);
         assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
     })
@@ -238,11 +238,11 @@ fn round3_memo_interactive_text(cx: &mut TestAppContext) {
     );
     cx.update_window(handle.into(), |_, window, cx| {
         window.simulate_mouse_move(point(px(150.), px(100.)), cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(!white_at(window, 20.));
         let before = sibling.get();
         window.simulate_mouse_move(point(px(3.), px(3.)), cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(sibling.get(), before);
         assert!(
             white_at(window, 20.),
@@ -352,7 +352,7 @@ fn custom_notify(cx: &mut TestAppContext, defer: bool) {
         false,
     );
     cx.update_window(handle.into(), |_, window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(window.frame_cache_stats().hits, 2);
         assert!(!white_at(window, 20.));
         let before = sibling.get();
@@ -364,7 +364,7 @@ fn custom_notify(cx: &mut TestAppContext, defer: bool) {
             }),
             cx,
         );
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(sibling.get(), before);
         assert!(
             white_at(window, 20.),
@@ -402,13 +402,13 @@ fn round3_memo_external_group(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.simulate_mouse_move(point(px(150.), px(100.)), cx);
         window.refresh();
-        window.draw(cx).clear(cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
+        window.draw(cx);
         assert_eq!(window.frame_cache_stats().hits, 2);
         assert!(!white_at(window, 20.));
         let before = sibling.get();
         window.simulate_mouse_move(point(px(70.), px(20.)), cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(sibling.get(), before);
         assert!(
             white_at(window, 20.),
@@ -445,10 +445,10 @@ fn round3_memo_external_group_active(cx: &mut TestAppContext) {
                 .unwrap()
                 .id
         };
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         let old_group = outer_hitbox(window);
         let before = sibling.get();
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(window.frame_cache_stats().hits, 2);
         assert_ne!(outer_hitbox(window), old_group);
         assert!(!white_at(window, 20.));
@@ -461,7 +461,7 @@ fn round3_memo_external_group_active(cx: &mut TestAppContext) {
             }),
             cx,
         );
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(
             white_at(window, 20.),
             "the new outer hitbox must drive group active"
@@ -477,7 +477,7 @@ fn round3_memo_external_group_active(cx: &mut TestAppContext) {
             }),
             cx,
         );
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(!white_at(window, 20.), "mouse up must clear group active");
         assert_eq!(window.frame_cache_stats().hits, 1);
         assert_eq!(sibling.get(), before);
@@ -502,13 +502,13 @@ fn round3_memo_stationary_hover_then_leave(cx: &mut TestAppContext) {
     );
     cx.update_window(handle.into(), |_, window, cx| {
         window.simulate_mouse_move(point(px(100.), px(20.)), cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         let before = sibling.get();
         x.set(px(80.));
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(white_at(window, 100.));
         window.simulate_mouse_move(point(px(150.), px(100.)), cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(sibling.get(), before);
         assert!(
             !white_at(window, 100.),
@@ -535,11 +535,11 @@ fn round3_memo_unidentified_hover(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.simulate_mouse_move(point(px(150.), px(100.)), cx);
         window.refresh();
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(!white_at(window, 20.));
         let before = sibling.get();
         window.simulate_mouse_move(point(px(20.), px(20.)), cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(sibling.get(), before);
         assert!(
             white_at(window, 20.),
@@ -614,11 +614,11 @@ fn check_reader(cx: &mut TestAppContext, use_memo: bool) {
     cx.update_window(handle.into(), |root, window, cx| {
         let root = root.downcast::<ReaderRoot>().unwrap();
         let sibling = root.read(cx).sibling.clone();
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         let before = renders.get();
         for _ in 0..5 {
             sibling.update(cx, |_, cx| cx.notify());
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         }
         assert_eq!(
             renders.get() - before,
@@ -626,7 +626,7 @@ fn check_reader(cx: &mut TestAppContext, use_memo: bool) {
             "a sibling is not a parent notification"
         );
         root.update(cx, |_, cx| cx.notify());
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(
             renders.get() - before,
             1,
@@ -681,19 +681,19 @@ fn check_move<T: PartialEq + fmt::Debug>(
     });
     cx.update_window(handle.into(), |_, window, cx| {
         window.simulate_mouse_move(point(px(10.), px(200.)), cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(
             window.frame_cache_stats().hits,
             1,
             "same-origin replay must work"
         );
         x.set(px(100.));
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         let hits = window.frame_cache_stats().hits;
         let moved = read(window, cx);
         window.simulate_mouse_move(point(px(10.), px(200.)), cx);
         window.refresh();
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         let fresh = read(window, cx);
         assert_eq!(moved, fresh, "moved cached view differs from a fresh draw");
         assert_eq!(hits, usize::from(should_hit), "wrong replay decision");

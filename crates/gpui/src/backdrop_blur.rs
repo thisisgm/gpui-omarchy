@@ -148,7 +148,7 @@ mod tests {
         });
         cx.simulate_window_scale_factor_change(handle.into(), 2.);
         cx.update_window(handle.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let scene = &window.rendered_frame.scene;
             let [blur] = scene.backdrop_blurs[..] else {
                 panic!("{:?}", scene.backdrop_blurs);
@@ -173,7 +173,7 @@ mod tests {
         for (opacity, radius) in [(1., 0.), (1., -3.), (1., f32::INFINITY), (0., 8.)] {
             let handle = cx.add_window(|_, _| Panel { opacity, radius });
             cx.update_window(handle.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let blurs = &window.rendered_frame.scene.backdrop_blurs;
                 assert!(blurs.is_empty(), "{blurs:?}");
             })
@@ -188,7 +188,7 @@ mod tests {
             radius: 300.,
         });
         cx.update_window(handle.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let blurs = &window.rendered_frame.scene.backdrop_blurs;
             let radii = blurs.iter().map(|blur| blur.radius).collect::<Vec<_>>();
             assert_eq!(radii, [BackdropBlur::MAX_RADIUS]);

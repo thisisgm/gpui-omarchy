@@ -702,6 +702,10 @@ impl TextSystem {
         Ok(())
     }
 
+    pub(crate) fn svg_platform(&self) -> Arc<dyn PlatformTextSystem> {
+        self.platform_text_system.snapshot()
+    }
+
     /// Get sorted, unique font family names available to the platform text system.
     ///
     /// Includes fonts registered with [`Self::add_fonts`].

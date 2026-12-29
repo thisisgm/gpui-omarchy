@@ -6,7 +6,7 @@ use super::super::{
 };
 use super::*;
 use crate::linux::test_bus::TestBus;
-use ashpd::zbus::{object_server::SignalEmitter, zvariant::OwnedValue};
+use ashpd::zbus::{OwnedVariant, object_server::SignalEmitter};
 use futures::channel::mpsc;
 use gpui::{SystemNotification, SystemNotificationAction, SystemNotificationResponse};
 use parking_lot::Mutex;
@@ -57,7 +57,7 @@ impl MockDaemon {
         summary: String,
         body: String,
         actions: Vec<String>,
-        hints: HashMap<String, OwnedValue>,
+        hints: HashMap<String, OwnedVariant>,
         expire_timeout: i32,
     ) -> u32 {
         let mut hints = hints
@@ -116,9 +116,9 @@ impl Daemon {
             last_id: 0,
         };
         let connection = zbus::block_on(
-            connection::Builder::address(address)?
-                .name(SERVICE)?
-                .serve_at(PATH, daemon)?
+            connection::Builder::address(address)
+                .name(SERVICE)
+                .serve_at(PATH, daemon)
                 .build(),
         )?;
         Ok(Self { connection, calls })
@@ -428,8 +428,8 @@ fn a_bus_that_dies_or_was_never_there_ends_nothing_but_the_connection() -> anyho
 
 /// Shows a notification from another application, which has nothing to do with the worker.
 fn show_foreign(address: &str) -> anyhow::Result<u32> {
-    let connection = zbus::block_on(connection::Builder::address(address)?.build())?;
-    let hints = HashMap::<&str, Value<'_>>::new();
+    let connection = zbus::block_on(connection::Builder::address(address).build())?;
+    let hints = HashMap::<&str, Variant<'_>>::new();
     let actions = Vec::<&str>::new();
     let body = ("Other", 0_u32, "", "Other", "", actions, hints, -1_i32);
     let call = connection.call_method(Some(SERVICE), PATH, Some(INTERFACE), "Notify", &body);
@@ -544,7 +544,7 @@ fn a_notification_that_closed_during_its_replacement_leaves_the_new_one_known() 
 #[test]
 fn only_signals_of_the_server_and_the_bus_are_events() -> anyhow::Result<()> {
     let event = |sender: &str, interface: &str, path: &str, member: &str, serial: bool| {
-        let builder = Message::signal(path, interface, member)?.sender(sender)?;
+        let builder = Message::signal(path, interface, member).sender(sender);
         let message = if serial {
             builder.build(&(1_u32, "default"))?
         } else {
@@ -571,9 +571,9 @@ fn only_signals_of_the_server_and_the_bus_are_events() -> anyhow::Result<()> {
     assert_eq!(changed(":1.9", BUS)?, None);
     assert_eq!(changed(BUS, INTERFACE)?, None);
 
-    let call = Message::method_call(PATH, "ActionInvoked")?
-        .sender(":1.7")?
-        .interface(INTERFACE)?
+    let call = Message::method_call(PATH, "ActionInvoked")
+        .sender(":1.7")
+        .interface(INTERFACE)
         .build(&(1_u32, "default"))?;
     assert_eq!(server_event(&call), None, "a call isn't a signal");
     Ok(())

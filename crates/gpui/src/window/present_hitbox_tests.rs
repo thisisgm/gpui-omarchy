@@ -21,7 +21,7 @@ impl Render for Surface {
 fn draw_and_present(cx: &mut TestAppContext, handle: AnyWindowHandle, at: Point<Pixels>) {
     cx.update_window(handle, |_, window, cx| {
         window.mouse_position = at;
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         window.present(cx);
     })
     .unwrap();
@@ -197,7 +197,7 @@ fn presented_ime_reports_painted_caret(cx: &mut TestAppContext) {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let mut input = window.platform_window.take_input_handler().unwrap();
             let caret = input.selected_bounds(window, cx).unwrap();
             window.platform_window.set_input_handler(input);

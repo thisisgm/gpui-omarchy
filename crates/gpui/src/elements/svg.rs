@@ -1,6 +1,5 @@
 use std::{
     f32::consts::TAU,
-    fs,
     hash::{Hash, Hasher},
     path::Path,
     sync::Arc,
@@ -12,6 +11,7 @@ use crate::{
     Interactivity, LayoutId, Pixels, Point, Radians, SharedString, Size, SpriteAnimation,
     StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out, ease_out_quint,
     element::ElementBox, heartbeat, linear, point, px, quadratic, radians, size,
+    svg_renderer::SvgContent,
 };
 use gpui_util::ResultExt;
 
@@ -185,7 +185,7 @@ impl Element for Svg {
                             .paint_animated_svg(
                                 bounds,
                                 path.clone(),
-                                Some(&**data),
+                                SvgContent::Bytes(data.as_ref()),
                                 transformation,
                                 animation,
                                 color.opacity(alpha),
@@ -206,8 +206,8 @@ impl Element for Svg {
                     window
                         .paint_animated_svg(
                             bounds,
-                            path.clone(),
-                            Some(&bytes),
+                            format!("__external_svg__{path}").into(),
+                            SvgContent::Parsed(bytes.as_ref()),
                             transformation,
                             animation,
                             color.opacity(alpha),
@@ -219,7 +219,7 @@ impl Element for Svg {
                         .paint_animated_svg(
                             bounds,
                             path.clone(),
-                            None,
+                            SvgContent::Embedded,
                             transformation,
                             animation,
                             color.opacity(alpha),
@@ -540,16 +540,20 @@ enum SvgAsset {}
 
 impl Asset for SvgAsset {
     type Source = SharedString;
-    type Output = Result<Arc<[u8]>, Arc<std::io::Error>>;
+    type Output = Result<Arc<crate::ParsedSvg>, Arc<anyhow::Error>>;
 
     fn load(
         source: Self::Source,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        let fs = cx.file_system().clone();
         async move {
-            let bytes = fs::read(Path::new(source.as_ref())).map_err(|e| Arc::new(e))?;
-            let bytes = Arc::from(bytes);
-            Ok(bytes)
+            renderer
+                .load_svg(Path::new(source.as_ref()), &*fs)
+                .await
+                .map(Arc::new)
+                .map_err(Arc::new)
         }
     }
 }

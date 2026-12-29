@@ -172,11 +172,11 @@ impl Arena {
                 *valid = Rc::new(Cell::new(true));
             }
         });
-        self.elements.clear();
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }
         self.current_chunk_index = 0;
+        self.elements.clear();
     }
 
     /// Frees the chunks and the bookkeeping that recent clears didn't need. Values that are still
@@ -260,6 +260,11 @@ impl<T: ?Sized> ArenaBox<T> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid.get()
+    }
+
     #[track_caller]
     fn validate(&self) {
         assert!(
@@ -331,13 +336,13 @@ mod tests {
     #[test]
     fn test_arena_grow() {
         let mut arena = Arena::new(8);
-        arena.alloc(|| 1u64);
-        arena.alloc(|| 2u64);
+        arena.alloc(|| [1u8; 8]);
+        arena.alloc(|| [2u8; 8]);
 
         assert_eq!(arena.capacity(), 16);
 
-        arena.alloc(|| 3u32);
-        arena.alloc(|| 4u32);
+        arena.alloc(|| [3u8; 4]);
+        arena.alloc(|| [4u8; 4]);
 
         assert_eq!(arena.capacity(), 24);
     }
@@ -446,12 +451,14 @@ mod tests {
             }
         }
 
-        let mut arena = Arena::new(1024);
+        let mut arena = Arena::new(16);
+        arena.alloc(|| [0u8; 16]);
         let stale = arena.alloc(|| Panics);
         let clear = std::panic::AssertUnwindSafe(|| arena.clear());
         assert!(std::panic::catch_unwind(clear).is_err());
         assert!(!stale.valid.get());
-        assert_eq!(*arena.alloc(|| 1u64), 1);
+        assert_eq!(*arena.alloc(|| [1u8; 16]), [1; 16]);
+        assert_eq!(arena.capacity(), 16);
     }
 
     #[test]

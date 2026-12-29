@@ -43,16 +43,16 @@ refineable = { path = "crates/refineable" , package = "gpui_refineable", version
 sum_tree = { path = "crates/sum_tree" , package = "gpui_sum_tree", version = "=0.3.0" }
 
 font-kit = { package = "zed-font-kit", version = "=0.3.0", default-features = false }
-scap = { default-features = false, package = "zed-scap", version = "=0.3.0" }
 wasm_thread = { version = "0.3.3", features = ["es_modules"] }
 
-accesskit = { version = "0.24.0", features = ["enumn"] }
+accesskit = { version = "0.25.2", features = ["enumn"] }
 accesskit_macos = "0.26.0"
-accesskit_unix = "0.22"
+accesskit_unix = "0.24"
 accesskit_windows = "0.34"
 anyhow = "1.0.86"
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "inhibit", "open_uri", "file_chooser", "settings"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "inhibit", "open_uri", "file_chooser", "settings"] }
 async-channel = { version = "2.5", default-features = false }
+async-io = "2.6"
 async-task = "4.8.0"
 async-tungstenite = "0.33"
 backtrace = "0.3"
@@ -72,7 +72,7 @@ derive_more = { version = "2.1", features = ["deref", "deref_mut", "from_str"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 dunce = "1.0"
 env_logger = "0.11"
-etagere = "0.2"
+etagere = "0.3"
 find-msvc-tools = "0.1.11"
 flume = { version = "0.12", default-features = false, features = ["async"] }
 foreign-types = "0.5"
@@ -91,7 +91,6 @@ js-sys = "0.3"
 libc = "0.2"
 log = { version = "0.4", default-features = false, features = ["std"] }
 mach2 = "0.6"
-notify-rust = "4"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAlert", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColor", "NSControl", "NSCursor", "NSDocumentController", "NSDragging", "NSDraggingItem", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScroller", "NSTrackingArea", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false }
@@ -101,16 +100,15 @@ objc2-core-text = { version = "0.3.2", default-features = false, features = ["st
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSArray", "NSAttributedString", "NSBundle", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSNull", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSSet", "NSString", "NSURL", "NSValue", "objc2-core-foundation", "std"] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal"] }
-objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = ["block2", "dispatch2", "objc2-core-graphics", "objc2-core-media", "SCShareableContent", "SCStream", "std"] }
 objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "SecItem"] }
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-quartz-core", "objc2-core-foundation", "NSText", "UIApplication", "UICommand", "UICornerConfiguration", "UICornerRadius", "UIEvent", "UIGeometry", "UIGestureRecognizer", "UIPanGestureRecognizer", "UIScreenEdgePanGestureRecognizer", "UIInterface", "UIOpenURLContext", "UIPasteboard", "UIResponder", "UIScene", "UISceneConfiguration", "UISceneDefinitions", "UISceneOptions", "UISceneSession", "UIScreen", "UITextInput", "UITextInputTraits", "UITouch", "UITraitCollection", "UIView", "UIViewController", "UIWindow", "UIWindowScene"] }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 oo7 = { version = "0.7.3", default-features = false }
-parking_lot = "0.12.1"
+parking_lot = "0.13"
 pathfinder_geometry = "0.5"
 perf-event = { package = "perf-event2", version = "0.7.4" }
-pollster = "0.4.0"
+pollster = "1.0.3"
 postage = { version = "0.5", default-features = false }
 proc-macro2 = "1.0.93"
 profiling = "1"
@@ -120,7 +118,7 @@ rand = { version = "0.9", default-features = false, features = ["std", "std_rng"
 raw-window-handle = "0.6"
 rayon = "1.8"
 regex = { version = "1.5", default-features = false, features = ["std", "perf"] }
-resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 rustc-hash = "2.1.0"
 schemars = { version = "1.0", default-features = false, features = ["std", "indexmap2"] }
 semver = { version = "1.0", features = ["serde"] }
@@ -129,7 +127,7 @@ serde_json = { version = "1.0.144", features = ["preserve_order", "raw_value"] }
 serde_urlencoded = "0.7"
 slotmap = "1.0.6"
 smallvec = { version = "1.6", features = ["union", "const_new"] }
-smol = "2.0"
+skrifa = "0.50"
 spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex", "lock_api"] }
 stacksafe = "1.0"
 strum = { version = "0.28", features = ["derive"] }
@@ -142,7 +140,7 @@ unicode-linebreak = "0.1.5"
 unicode-script = "0.5.7"
 unicode-segmentation = "1.10"
 url = "2.2"
-usvg = { version = "0.49", default-features = false, features = ["svgz"] }
+usvg = { version = "0.51", default-features = false, features = ["svgz"] }
 uuid = { version = "1.1", features = ["serde"] }
 wasm-bindgen = "0.2.120"
 wasm-bindgen-futures = "0.4"
@@ -153,7 +151,7 @@ which = "8"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62"
 windows-registry = "0.6.0"
-xkbcommon = { version = "0.8", default-features = false }
+xkbcommon = { version = "0.9", default-features = false }
 
 [workspace.lints.cargo]
 unused_dependencies = "allow"

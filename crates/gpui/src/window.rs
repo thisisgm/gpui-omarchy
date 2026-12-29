@@ -437,122 +437,30 @@ pub(crate) fn with_element_arena<R>(callback: impl FnOnce(&mut Arena) -> R) -> R
     result.expect("arena callback produces a result")
 }
 
-/// Scope guard that sets CURRENT_ELEMENT_ARENA for the duration of a draw
-/// operation and tracks the arena's scope depth, so that a nested draw's
-/// `ArenaClearNeeded::clear` is deferred rather than freeing memory the outer
-/// draw still references (see `Arena::clear`).
-///
-/// Call [`ElementArenaScope::exit`] with the same arena that was entered to
-/// obtain the [`ArenaClearNeeded`] token the draw now owes; requiring `exit`
-/// makes it impossible to request a clear before the scope has ended. The
-/// scope's teardown — restoring the thread-local and balancing `begin_scope`
-/// with `end_scope` — happens in `Drop`, so the arena's scope depth stays
-/// balanced on every path, including when a panic unwinds a draw before `exit`
-/// is reached. (If teardown lived only in `exit`, such a panic would leave the
-/// scope depth permanently elevated and defer every future clear, leaking
-/// memory unboundedly.)
+/// Keeps allocations live until the outermost drawing scope ends.
 pub(crate) struct ElementArenaScope {
-    /// The entered arena: compared against the argument in `exit`, and
-    /// dereferenced in `Drop` to end its scope (see the SAFETY note there).
-    entered: *const RefCell<Arena>,
+    entered: Rc<RefCell<Arena>>,
     previous: Option<*const RefCell<Arena>>,
-    exited: bool,
 }
 
 impl ElementArenaScope {
-    /// Enter a scope where element allocations use the given arena.
-    pub(crate) fn enter(arena: &RefCell<Arena>) -> Self {
+    pub(crate) fn enter(arena: &Rc<RefCell<Arena>>) -> Self {
         arena.borrow_mut().begin_scope();
-        let previous = CURRENT_ELEMENT_ARENA.with(|current| {
-            let prev = current.get();
-            current.set(Some(arena as *const RefCell<Arena>));
-            prev
-        });
+        let previous =
+            CURRENT_ELEMENT_ARENA.with(|current| current.replace(Some(Rc::as_ptr(arena))));
         Self {
-            entered: arena as *const RefCell<Arena>,
+            entered: Rc::clone(arena),
             previous,
-            exited: false,
         }
-    }
-
-    /// End the scope: restores the previously-current arena and ends the
-    /// arena's clear-deferral scope. Returns the token for the arena clear the
-    /// draw now owes; producing it here makes it impossible to request a clear
-    /// before the scope has ended (which would be silently deferred forever).
-    ///
-    /// Panics if passed a different arena than was entered: ending the scope
-    /// of the wrong arena would unbalance two arenas' scope depths, allowing
-    /// one of them to clear while a draw still references its memory.
-    pub(crate) fn exit(mut self, arena: &RefCell<Arena>) -> ArenaClearNeeded {
-        assert!(
-            std::ptr::eq(self.entered, arena),
-            "ElementArenaScope::exit called with a different arena than was entered"
-        );
-        self.exited = true;
-        // Teardown (restoring the thread-local and ending the arena's
-        // clear-deferral scope) runs in `Drop`, which fires both here — `self`
-        // is dropped as `exit` returns, before the token reaches the caller —
-        // and when a panic unwinds the draw before `exit` is reached.
-        ArenaClearNeeded::new(arena)
     }
 }
 
 impl Drop for ElementArenaScope {
     fn drop(&mut self) {
-        // Teardown lives here (rather than in `exit`) so it runs exactly once on
-        // every path: `exit` consumes and drops the guard on the normal path,
-        // and unwinding drops it on the panic path. Balancing `begin_scope` here
-        // keeps the arena's scope depth correct even when a draw panics; if this
-        // only happened in `exit`, a panic between `enter` and `exit` would leave
-        // the depth elevated and defer every future clear.
-        CURRENT_ELEMENT_ARENA.with(|current| {
-            current.set(self.previous);
-        });
-        // SAFETY: `entered` came from a `&RefCell<Arena>` in `enter`, and the
-        // arena (owned by the `App` being drawn) outlives this guard on both the
-        // normal and unwinding paths, since the guard is a local of the draw.
-        unsafe { &*self.entered }.borrow_mut().end_scope();
-        if !self.exited && !std::thread::panicking() {
-            debug_assert!(false, "ElementArenaScope dropped without calling exit()");
-            log::error!(
-                "ElementArenaScope dropped without calling exit(); \
-                 the arena clear for this draw was never requested"
-            );
-        }
-    }
-}
-
-/// Returned when the element arena has been used and so must be cleared before the next draw.
-#[must_use]
-pub struct ArenaClearNeeded {
-    /// Identity of the arena that was drawn into. Only ever compared against
-    /// another pointer in `clear`; never dereferenced.
-    arena: *const RefCell<Arena>,
-}
-
-impl ArenaClearNeeded {
-    /// Create a new ArenaClearNeeded token for the App whose arena was drawn
-    /// into. Private: the only way to obtain one is [`ElementArenaScope::exit`].
-    fn new(arena: &RefCell<Arena>) -> Self {
-        Self {
-            arena: arena as *const RefCell<Arena>,
-        }
-    }
-
-    /// Clear the element arena of the App the draw ran against. If an enclosing
-    /// draw is still in progress (this draw was nested inside it), the clear is
-    /// deferred to the enclosing draw's own `ArenaClearNeeded` so that its live
-    /// allocations aren't freed.
-    ///
-    /// Panics if passed a different App than the draw ran against, since
-    /// clearing another App's arena could free memory its draws still
-    /// reference.
-    pub fn clear(self, cx: &mut App) {
-        assert!(
-            std::ptr::eq(self.arena, &*cx.element_arena),
-            "ArenaClearNeeded::clear called with a different App than the draw ran against"
-        );
-        RefCell::borrow_mut(&cx.element_arena).clear();
+        CURRENT_ELEMENT_ARENA.with(|current| current.set(self.previous));
+        let mut arena = self.entered.borrow_mut();
+        arena.end_scope();
+        arena.clear();
     }
 }
 
@@ -1398,7 +1306,7 @@ pub(crate) struct Frame {
     group_hitbox_count: usize,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
-    pub(crate) painted_images: Vec<RenderImageParams>,
+    painted_images: Vec<PaintedImageKey>,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
@@ -1837,6 +1745,21 @@ impl Frame {
 
 const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct PaintedImageKey {
+    image: RenderImageParams,
+    svg_size: Option<Size<DevicePixels>>,
+}
+
+impl PaintedImageKey {
+    fn atlas_key(self) -> AtlasKey {
+        match self.svg_size {
+            Some(size) => AtlasKey::SvgImage(self.image.image_id, size),
+            None => AtlasKey::Image(self.image),
+        }
+    }
+}
+
 struct ResidentImageTile {
     texture_id: AtlasTextureId,
     bytes: usize,
@@ -1849,13 +1772,13 @@ struct InactiveTextureGroup {
     has_active: bool,
     max_last_used_frame: u64,
     tile_bytes_sum: usize,
-    inactive_keys: Vec<RenderImageParams>,
+    inactive_keys: Vec<PaintedImageKey>,
 }
 
 struct WindowImageAtlasCache {
     frame_counter: u64,
     max_inactive_bytes: usize,
-    resident_tiles: FxHashMap<RenderImageParams, ResidentImageTile>,
+    resident_tiles: FxHashMap<PaintedImageKey, ResidentImageTile>,
     live_images: FxHashMap<ImageId, std::sync::Weak<RenderImage>>,
 }
 
@@ -1872,20 +1795,16 @@ impl WindowImageAtlasCache {
     fn record_painted(
         &mut self,
         data: &Arc<RenderImage>,
-        frame_index: usize,
+        params: PaintedImageKey,
         texture_id: AtlasTextureId,
         bytes: usize,
     ) {
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
         self.live_images
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
         let frame_count = data.frame_count();
-        let evict_when_inactive =
-            frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
+        let evict_when_inactive = params.svg_size.is_some()
+            || frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
         self.resident_tiles.insert(
             params,
             ResidentImageTile {
@@ -1899,12 +1818,24 @@ impl WindowImageAtlasCache {
 
     fn drop_now(&mut self, data: &RenderImage, sprite_atlas: &dyn PlatformAtlas) {
         for frame_index in 0..data.frame_count() {
-            let params = RenderImageParams {
+            let image = RenderImageParams {
                 image_id: data.id,
                 frame_index,
             };
-            self.resident_tiles.remove(&params);
-            sprite_atlas.remove(&AtlasKey::from(params));
+            self.resident_tiles.remove(&PaintedImageKey {
+                image,
+                svg_size: None,
+            });
+            sprite_atlas.remove(&AtlasKey::from(image));
+        }
+        if data.svg.is_some() {
+            self.resident_tiles.retain(|key, _| {
+                if key.image.image_id != data.id {
+                    return true;
+                }
+                sprite_atlas.remove(&key.atlas_key());
+                false
+            });
         }
         self.prune_dead_live_images();
     }
@@ -1912,7 +1843,7 @@ impl WindowImageAtlasCache {
     fn finish_frame(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
-        rendered_painted: &[RenderImageParams],
+        rendered_painted: &[PaintedImageKey],
     ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         if self.resident_tiles.is_empty() {
@@ -1933,10 +1864,10 @@ impl WindowImageAtlasCache {
                 return true;
             }
             let image_dropped = live_images
-                .get(&params.image_id)
+                .get(&params.image.image_id)
                 .is_some_and(|weak| weak.strong_count() == 0);
             if tile.evict_when_inactive || image_dropped {
-                sprite_atlas.remove(&AtlasKey::from(*params));
+                sprite_atlas.remove(&params.atlas_key());
                 return false;
             }
             has_inactive = true;
@@ -1986,7 +1917,7 @@ impl WindowImageAtlasCache {
                     }
                     for params in keys {
                         self.resident_tiles.remove(&params);
-                        sprite_atlas.remove(&AtlasKey::from(params));
+                        sprite_atlas.remove(&params.atlas_key());
                     }
                     total_inactive_bytes = total_inactive_bytes.saturating_sub(retained_bytes);
                 }
@@ -1999,8 +1930,8 @@ impl WindowImageAtlasCache {
     fn reap_dropped_images(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
-        rendered_painted: &[RenderImageParams],
-        next_painted: &[RenderImageParams],
+        rendered_painted: &[PaintedImageKey],
+        next_painted: &[PaintedImageKey],
     ) {
         if !self
             .live_images
@@ -2012,13 +1943,13 @@ impl WindowImageAtlasCache {
         let live_images = &self.live_images;
         self.resident_tiles.retain(|params, _| {
             let image_dropped = live_images
-                .get(&params.image_id)
+                .get(&params.image.image_id)
                 .is_some_and(|weak| weak.strong_count() == 0);
             if !image_dropped || rendered_painted.contains(params) || next_painted.contains(params)
             {
                 return true;
             }
-            sprite_atlas.remove(&AtlasKey::from(*params));
+            sprite_atlas.remove(&params.atlas_key());
             false
         });
         self.prune_dead_live_images();
@@ -2030,7 +1961,7 @@ impl WindowImageAtlasCache {
             weak.strong_count() > 0
                 || resident_tiles
                     .keys()
-                    .any(|params| params.image_id == *image_id)
+                    .any(|params| params.image.image_id == *image_id)
         });
     }
 }
@@ -2708,7 +2639,7 @@ impl Window {
             }
             let initial_tree = accesskit::TreeUpdate {
                 nodes: vec![(ROOT_NODE_ID, initial_root_node)],
-                tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
+                tree: Some(accesskit::TreeInfo::new(ROOT_NODE_ID)),
                 tree_id: accesskit::TreeId::ROOT,
                 focus: ROOT_NODE_ID,
             };
@@ -3084,10 +3015,10 @@ impl Window {
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
                                 }
-                                let arena_clear_needed = window.draw(cx);
+                                let _arena_scope = ElementArenaScope::enter(&cx.element_arena);
+                                window.draw(cx);
                                 window.advance_scene_animations(cx);
                                 window.present(cx);
-                                arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
                                 format!(
@@ -5704,26 +5635,24 @@ impl Window {
     /// Draws the frame `open_window` left out, for work that needs an element tree now.
     fn draw_if_never_drawn(&mut self, cx: &mut App) {
         if !self.has_drawn() {
-            self.draw(cx).clear(cx);
+            self.draw(cx);
         }
     }
 
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
-    pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
-        let clear = self.draw_frame(cx);
+    pub fn draw(&mut self, cx: &mut App) {
+        self.draw_frame(cx);
         if !self.invalidate_hover_repaints() {
-            return clear;
+            return;
         }
 
         // Sibling hitboxes are only known after prepaint. Correct stale replay
         // before presenting, with at most one extra pass for this draw.
-        clear.clear(cx);
-        let clear = self.draw_frame(cx);
+        self.draw_frame(cx);
         if self.invalidate_hover_repaints() {
             self.invalidator.set_dirty(true);
         }
-        clear
     }
 
     fn invalidate_hover_repaints(&mut self) -> bool {
@@ -5736,7 +5665,8 @@ impl Window {
     }
 
     #[profiling::function]
-    fn draw_frame(&mut self, cx: &mut App) -> ArenaClearNeeded {
+    fn draw_frame(&mut self, cx: &mut App) {
+        let _arena_scope = ElementArenaScope::enter(&cx.element_arena);
         self.frame_time = cx.background_executor().now();
         #[cfg(test)]
         {
@@ -5754,10 +5684,6 @@ impl Window {
         let frame_dirty = self.invalidator.take_frame_dirty();
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_draw();
-
-        // Set up the per-App arena for element allocation during this draw.
-        // This ensures that multiple test Apps have isolated arenas.
-        let arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
         if self.platform_window.prepare_frame() {
             self.refresh();
@@ -5806,7 +5732,7 @@ impl Window {
                 self.sprite_atlas.remove_where(&mut |key| match key {
                     AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
                     AtlasKey::Svg(_) => true,
-                    AtlasKey::Image(_) => false,
+                    AtlasKey::Image(_) | AtlasKey::SvgImage(..) => false,
                 });
                 self.sprite_atlas.take_glyphs_invalidated();
                 self.glyph_cache.clear();
@@ -5969,10 +5895,6 @@ impl Window {
                 .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
             self.debug_frame_overlay.record_frame(draw_duration);
         }
-
-        // Exit the scope to obtain the arena-clear token this draw owes; the
-        // scope's teardown itself happens in `ElementArenaScope::drop`.
-        arena_scope.exit(&cx.element_arena)
     }
 
     fn record_entities_accessed(&mut self, cx: &mut App) {
@@ -5999,7 +5921,7 @@ impl Window {
     #[profiling::function]
     fn present(&mut self, cx: &mut App) {
         if self.presented_pointer.redraw_for_capture {
-            self.draw(cx).clear(cx);
+            self.draw(cx);
         }
         self.memory_used(cx.background_executor().now(), cx);
         #[cfg(feature = "profiler")]
@@ -8165,7 +8087,11 @@ impl Window {
         color: Hsla,
         cx: &App,
     ) -> Result<()> {
-        self.paint_animated_svg(bounds, path, data, transformation, None, color, cx)
+        let content = data.map_or(
+            crate::svg_renderer::SvgContent::Embedded,
+            crate::svg_renderer::SvgContent::Bytes,
+        );
+        self.paint_animated_svg(bounds, path, content, transformation, None, color, cx)
     }
 
     /// Like [`Self::paint_svg`], with an `animation` the window applies before every
@@ -8174,7 +8100,7 @@ impl Window {
         &mut self,
         bounds: Bounds<Pixels>,
         path: SharedString,
-        data: Option<&[u8]>,
+        content: crate::svg_renderer::SvgContent<'_>,
         transformation: TransformationMatrix,
         animation: Option<SpriteAnimation>,
         color: Hsla,
@@ -8186,36 +8112,38 @@ impl Window {
         let bounds = self.snap_bounds(bounds);
 
         let params = RenderSvgParams {
-            path,
+            path: content.atlas_path(&path),
             size: bounds.size.map(|pixels| {
                 DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32)
             }),
         };
-
+        let limit = self.sprite_atlas.max_texture_dimension();
+        let renderer = &cx.svg_renderer;
         let Some(tile) =
             self.sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
-                    let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, data)?
-                    else {
-                        return Ok(None);
-                    };
-                    Ok(Some((size, Cow::Owned(bytes))))
+                    renderer.with_svg(&path, content, |svg| {
+                        let (size, bytes) = svg.render_alpha_mask(params.size, limit)?;
+                        Ok((size, Cow::Owned(bytes)))
+                    })
                 })?
         else {
             return Ok(());
         };
         let content_mask = self.snapped_content_mask();
-        let svg_bounds = Bounds {
-            origin: bounds.center()
-                - Point::new(
-                    ScaledPixels(tile.bounds.size.width.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2.),
-                    ScaledPixels(tile.bounds.size.height.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2.),
-                ),
-            size: tile
-                .bounds
-                .size
-                .map(|value| ScaledPixels(value.0 as f32 / SMOOTH_SVG_SCALE_FACTOR)),
-        };
+        let tile_size = tile.bounds.size;
+        let mut display_size =
+            tile_size.map(|side| ScaledPixels(side.0 as f32 / SMOOTH_SVG_SCALE_FACTOR));
+        if tile_size.width < params.size.width
+            && let Some(intrinsic) =
+                renderer.with_svg(&path, content, |svg| Ok(svg.intrinsic_size()))?
+        {
+            let width = bounds.size.width;
+            let height =
+                f64::from(width.0) * f64::from(intrinsic.height) / f64::from(intrinsic.width);
+            display_size = size(width, ScaledPixels(height as f32));
+        }
+        let svg_bounds = Bounds::centered_at(bounds.center(), display_size);
         let final_bounds = svg_bounds
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
@@ -8279,27 +8207,57 @@ impl Window {
             return Ok(());
         }
 
-        let params = RenderImageParams {
+        let image = RenderImageParams {
             image_id: data.id,
             frame_index,
         };
-        let frame_size = data.size(frame_index);
+        let svg_size = data.svg.as_ref().map(|_| {
+            let size = self
+                .snap_bounds(image_bounds)
+                .size
+                .map(|side| DevicePixels(side.0 as i32));
+            crate::ParsedSvg::paint_raster_size(
+                size.map(|side| DevicePixels(side.0.max(1))),
+                self.sprite_atlas.max_texture_dimension(),
+            )
+        });
+        let svg_tile = data.svg.as_ref().zip(svg_size).and_then(|(svg, size)| {
+            let key = AtlasKey::SvgImage(data.id, size);
+            self.sprite_atlas
+                .get_or_insert_with(key, &mut || {
+                    let (size, bytes) = svg.rasterize_for_paint(size)?;
+                    Ok(Some((size, Cow::Owned(bytes))))
+                })
+                .log_err()
+                .flatten()
+        });
+        let (tile, params) = if let Some(tile) = svg_tile {
+            (tile, PaintedImageKey { image, svg_size })
+        } else {
+            let tile = self
+                .sprite_atlas
+                .get_or_insert_with(image.into(), &mut || {
+                    Ok(Some((
+                        data.size(frame_index),
+                        Cow::Borrowed(
+                            data.as_bytes(frame_index)
+                                .expect("It's the caller's job to pass a valid frame index"),
+                        ),
+                    )))
+                })?
+                .expect("Callback above only returns Some");
+            (
+                tile,
+                PaintedImageKey {
+                    image,
+                    svg_size: None,
+                },
+            )
+        };
+        let frame_size = tile.bounds.size;
         let tile_bytes = (frame_size.width.0.max(0) as usize)
             .saturating_mul(frame_size.height.0.max(0) as usize)
             .saturating_mul(4);
-
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    frame_size,
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
 
         let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
             self.sprite_atlas
@@ -8311,7 +8269,7 @@ impl Window {
 
         self.next_frame.painted_images.push(params);
         self.image_atlas_cache
-            .record_painted(&data, frame_index, tile.texture_id, frame_bytes);
+            .record_painted(&data, params, tile.texture_id, frame_bytes);
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -8427,26 +8385,24 @@ impl Window {
     #[cfg(any(test, feature = "test-support"))]
     #[expect(missing_docs)]
     pub fn has_image_frame_atlas_entry(&self, image_id: ImageId, frame_index: usize) -> bool {
-        self.sprite_atlas
-            .contains(&AtlasKey::from(RenderImageParams {
-                image_id,
-                frame_index,
-            }))
+        let image = RenderImageParams {
+            image_id,
+            frame_index,
+        };
+        self.sprite_atlas.contains(&image.into())
+            || self
+                .image_atlas_cache
+                .resident_tiles
+                .keys()
+                .any(|key| key.image == image && self.sprite_atlas.contains(&key.atlas_key()))
     }
 
     /// Returns whether every frame of an image is present in the sprite atlas.
     #[cfg(any(test, feature = "test-support"))]
     pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
         data.frame_count() > 0
-            && (0..data.frame_count()).all(|frame_index| {
-                self.sprite_atlas.contains(
-                    &RenderImageParams {
-                        image_id: data.id,
-                        frame_index,
-                    }
-                    .into(),
-                )
-            })
+            && (0..data.frame_count())
+                .all(|frame_index| self.has_image_frame_atlas_entry(data.id, frame_index))
     }
 
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which
@@ -9554,7 +9510,7 @@ impl Window {
         // are registered during draw, so draw now to make them reflect any
         // focus change the tap just caused.
         if tapped && self.invalidator.is_dirty() {
-            self.draw(cx).clear(cx);
+            self.draw(cx);
         }
         if self.touch_gestures.has_momentum() {
             self.schedule_touch_momentum_tick();
@@ -9842,7 +9798,7 @@ impl Window {
 
     fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
         if self.invalidator.is_dirty() {
-            self.draw(cx).clear(cx);
+            self.draw(cx);
         }
 
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
@@ -11907,7 +11863,7 @@ mod tests {
             cx.update_window(window.into(), |_, window, cx| {
                 for _ in 0..2 {
                     paints.borrow_mut().clear();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     assert_eq!(
                         *paints.borrow(),
                         ["root deferred", "overlay", "overlay deferred"],
@@ -12895,7 +12851,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 2);
 
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
             .unwrap();
     }
 
@@ -12913,7 +12869,7 @@ mod tests {
 
         assert!(opened.get());
         assert_eq!(cx.windows().len(), 2);
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
             .unwrap();
     }
 
@@ -13491,7 +13447,7 @@ mod tests {
         let draw_a = AnyWindowHandle::from(window)
             .update(cx, |_, window, cx| {
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.rendered_frame.frame_id
             })
             .unwrap();
@@ -13499,7 +13455,7 @@ mod tests {
         let draw_b = AnyWindowHandle::from(window)
             .update(cx, |_, window, cx| {
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.rendered_frame.frame_id
             })
             .unwrap();
@@ -13873,7 +13829,7 @@ mod tests {
         assert!(test_window.simulate_scheduled_frame());
         assert!(!test_window.frame_scheduled());
 
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
             .unwrap();
 
         assert!(
@@ -13947,7 +13903,7 @@ mod tests {
 
         let viewport_size = cx
             .update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.viewport_size()
             })
             .unwrap();
@@ -13968,7 +13924,7 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
 
@@ -14099,7 +14055,7 @@ mod tests {
         for window_size in [size(px(400.), px(300.)), size(px(250.), px(500.))] {
             cx.simulate_resize(window_size);
             cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let update = window.a11y.last_tree_update().unwrap();
                 let (_, root) = update
                     .nodes
@@ -14292,7 +14248,7 @@ mod tests {
         cx.test_window(window)
             .set_start_external_drag_result(platform);
         cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseDownEvent {
                     position: point(px(10.), px(10.)),
@@ -14338,7 +14294,7 @@ mod tests {
 
     fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
         cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
     }
@@ -14707,7 +14663,7 @@ mod tests {
         let window: AnyWindowHandle = cx.add_window(|_, _| Empty).into();
         cx.test_window(window).set_start_external_drag_result(true);
         cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let view = cx.new(|_| Empty);
             cx.start_drag(
                 PathBuf::from("/tmp/ended"),
@@ -14764,7 +14720,7 @@ mod tests {
         cx.test_window(window).set_start_external_drag_result(false);
         let at = point(px(10.), px(10.));
         let refused = cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseMoveEvent {
                     position: at,
@@ -14844,7 +14800,7 @@ mod tests {
         cx.test_window(window).set_start_external_drag_result(false);
         let resolved = Rc::new(Cell::new(0));
         let refused = cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let view = cx.new(|_| Empty);
             let payload_path = path.clone();
             let counter = resolved.clone();
@@ -14914,7 +14870,7 @@ mod tests {
             .into();
         cx.test_window(window).set_start_external_drag_result(true);
         let result = cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let view = cx.new(|_| Empty);
             let payload_path = path.clone();
             cx.start_drag(
@@ -14972,7 +14928,7 @@ mod tests {
                 .set_start_external_drag_result(platform_result);
 
             let update_result = cx.update_window(window, |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.dispatch_event(
                     MouseDownEvent {
                         position: point(px(10.), px(10.)),
@@ -15077,7 +15033,7 @@ mod tests {
         let reentry_position = point(px(30.), px(30.));
         let external_paths = || ExternalPaths([successful_path.clone()].into_iter().collect());
         let update_result = cx.update_window(first_destination, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 FileDropEvent::OwnDragEntered {
                     position: reentry_position,
@@ -15102,7 +15058,7 @@ mod tests {
         );
 
         let update_result = cx.update_window(second_destination, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 PlatformInput::KeyDown(KeyDownEvent {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
@@ -15356,7 +15312,7 @@ mod tests {
 
     fn file_drop_event(cx: &mut TestAppContext, window: AnyWindowHandle, event: FileDropEvent) {
         cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(event.to_platform_input(), cx);
         })
         .unwrap();
@@ -15482,7 +15438,7 @@ mod tests {
         let view = PredicateView(slot.clone());
         let window = cx.add_window(move |_, _| view);
         *slot.borrow_mut() = Some(Box::new(hook) as Box<dyn FnOnce(&mut App)>);
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
             .unwrap();
         assert!(slot.borrow().is_none(), "the predicate did not run");
     }
@@ -15575,7 +15531,7 @@ mod tests {
             let view = cx.new(|_| ReplacingDragView);
             cx.start_drag(1, view, Point::default(), None);
         });
-        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window, |_, window, cx| window.draw(cx))
             .unwrap();
         assert_eq!(dragged(cx), Some(2));
         cx.update_window(window, |_, window, cx| assert!(cx.stop_active_drag(window)))
@@ -15962,7 +15918,7 @@ mod tests {
     fn submit(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
         let position = point(px(30.), px(30.));
         cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let submit = FileDropEvent::Submit { position }.to_platform_input();
             window.dispatch_event(submit, cx).file_drop_accepted
         })
@@ -16953,7 +16909,7 @@ mod tests {
                             .paint_animated_svg(
                                 bounds,
                                 "frame-clock-test.svg".into(),
-                                Some(svg),
+                                crate::svg_renderer::SvgContent::Bytes(svg),
                                 TransformationMatrix::unit(),
                                 Some(animation),
                                 crate::white(),
@@ -17050,7 +17006,7 @@ mod tests {
         let window = cx.add_window(move |_, _| PaintTestView(Rc::new(paint)));
         for scale in [1., 1.25, 1.5, 2., 3.] {
             cx.simulate_window_scale_factor_change(window.into(), scale);
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx))
                 .unwrap();
         }
     }
@@ -17369,7 +17325,7 @@ mod tests {
             for _ in 0..3 {
                 let (alpha, renders, requested_frames) = cx
                     .update_window(window.into(), |_, window, cx| {
-                        window.draw(cx).clear(cx);
+                        window.draw(cx);
                         let quads = &window.rendered_frame.scene.quads;
                         assert_eq!(quads.len(), 1);
                         let alpha = quads.first().expect("child quad").background.solid.a;
@@ -17448,7 +17404,7 @@ mod tests {
         let update_result = cx.update_window(window.into(), |_, window, cx| {
             window.hovered.set(true);
             window.active.set(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseMoveEvent {
                     position: handle_position,
@@ -17482,7 +17438,7 @@ mod tests {
                 CursorStyle::ResizeColumn
             );
 
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseUpEvent {
                     position: drag_position,
@@ -17492,7 +17448,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
         assert!(
             update_result.is_ok(),
@@ -17519,19 +17475,19 @@ mod tests {
             }
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
 
         active_frame.set(1);
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
 
         active_frame.set(2);
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 2)));
@@ -17555,7 +17511,7 @@ mod tests {
         for frame_index in 0..3 {
             active_frame.set(frame_index);
             view.update(cx, |_, cx| cx.notify());
-            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx));
         }
 
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
@@ -17579,14 +17535,14 @@ mod tests {
             }
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
 
         view.update(cx, |view, cx| {
             view.image = Some(image_b.clone());
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
 
@@ -17594,7 +17550,7 @@ mod tests {
             view.image = Some(image_c.clone());
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_c.id, 0)));
@@ -17612,14 +17568,14 @@ mod tests {
             cached_child: None,
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |view, cx| {
             view.image = None;
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         drop(image);
@@ -17640,10 +17596,10 @@ mod tests {
 
         frame_index.set(1);
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         frame_index.set(0);
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
 
         cx.update(|window, _| window.drop_image(image.clone()).unwrap());
@@ -17652,7 +17608,7 @@ mod tests {
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 1)));
 
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)));
     }
 
@@ -17677,7 +17633,7 @@ mod tests {
             }
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert_eq!(child_render_count.get(), 1);
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
@@ -17685,7 +17641,7 @@ mod tests {
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert_eq!(child_render_count.get(), 1);
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
@@ -17693,7 +17649,7 @@ mod tests {
             view.cached_child = None;
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
         drop(image);
     }
@@ -17745,7 +17701,7 @@ mod tests {
                     )))
                 })
                 .unwrap();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         assert!(cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
@@ -17754,12 +17710,48 @@ mod tests {
 
         cx.update(|window, cx| {
             window.set_scale_factor(initial_scale + 1.0);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_svg)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+    }
+
+    #[gpui::test]
+    fn escaped_element_is_invalidated_when_draw_returns(cx: &mut TestAppContext) {
+        struct StashView(Rc<RefCell<Option<crate::AnyElement>>>);
+
+        impl Render for StashView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                *self.0.borrow_mut() = Some(div().into_any_element());
+                crate::Empty
+            }
+        }
+
+        let stashed = Rc::new(RefCell::new(None));
+        let window = cx.add_window(|_, _| StashView(Rc::clone(&stashed)));
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
+            .unwrap();
+        assert!(
+            !stashed
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .arena_allocation_is_valid()
+        );
+    }
+
+    #[gpui::test]
+    fn escaped_element_is_invalidated_when_drawing_unwinds(cx: &mut App) {
+        let mut escaped = None;
+        let draw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = super::ElementArenaScope::enter(&cx.element_arena);
+            escaped = Some(div().into_any_element());
+            panic!("drawing aborted");
+        }));
+        assert!(draw.is_err());
+        assert!(!escaped.unwrap().arena_allocation_is_valid());
     }
 
     #[test]
@@ -17782,14 +17774,42 @@ mod tests {
         let tile_a = atlas
             .insert_image_on_texture(params_a, 0)
             .expect("tile a inserted");
-        cache.record_painted(&image_a, 0, tile_a.texture_id, 8 * 8 * 4);
-        cache.finish_frame(&atlas, &[params_a]);
+        cache.record_painted(
+            &image_a,
+            super::PaintedImageKey {
+                image: params_a,
+                svg_size: None,
+            },
+            tile_a.texture_id,
+            8 * 8 * 4,
+        );
+        cache.finish_frame(
+            &atlas,
+            &[super::PaintedImageKey {
+                image: params_a,
+                svg_size: None,
+            }],
+        );
 
         let tile_b = atlas
             .insert_image_on_texture(params_b, 1)
             .expect("tile b inserted");
-        cache.record_painted(&image_b, 0, tile_b.texture_id, 8 * 8 * 4);
-        cache.finish_frame(&atlas, &[params_b]);
+        cache.record_painted(
+            &image_b,
+            super::PaintedImageKey {
+                image: params_b,
+                svg_size: None,
+            },
+            tile_b.texture_id,
+            8 * 8 * 4,
+        );
+        cache.finish_frame(
+            &atlas,
+            &[super::PaintedImageKey {
+                image: params_b,
+                svg_size: None,
+            }],
+        );
 
         assert!(atlas.contains(&AtlasKey::from(params_a)));
         assert!(atlas.contains(&AtlasKey::from(params_b)));
@@ -17945,7 +17965,7 @@ mod tests {
             FramedQuadsView { child }
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         let check = |window: &Window| {
             let painted = window.painted_quads();
             assert_eq!(
@@ -17972,7 +17992,7 @@ mod tests {
         cx.update(|window, _| check(window));
 
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert_eq!(child_renders.get(), 1, "the child paint was replayed");
         cx.update(|window, _| check(window));
     }
@@ -18073,7 +18093,7 @@ mod inspector_tests {
                 let root = root.downcast::<InspectorTestRoot>().expect("test root");
                 let child_widths = root.read(cx).child.read(cx).child_widths.clone();
                 window.toggle_inspector(cx);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(child_widths.borrow().as_slice(), &[px(10.); 3]);
                 let path = window
                     .rendered_frame
@@ -18127,7 +18147,7 @@ mod inspector_tests {
                         .active_element_id(),
                     Some(&selected_id)
                 );
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.with_inspector_state::<DivInspectorState, _>(
                     Some(&selected_id),
                     cx,
@@ -18141,7 +18161,7 @@ mod inspector_tests {
                     },
                 );
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(
                     child_widths.borrow().as_slice(),
                     &[px(10.), px(25.), px(10.)]
@@ -18190,8 +18210,8 @@ mod inspector_tests {
 
     fn assert_closed_inspector(window: AnyWindowHandle, cx: &mut TestAppContext) {
         cx.update_window(window, |root, window, cx| {
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
+            window.draw(cx);
             let root = root.downcast::<InspectorTestRoot>().expect("test root");
             assert_eq!(
                 root.read(cx)

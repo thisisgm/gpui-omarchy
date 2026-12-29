@@ -403,7 +403,7 @@ mod tests {
     }
 
     fn draw(cx: &mut TestAppContext, handle: WindowHandle<Pane>) {
-        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx))
             .unwrap();
     }
 

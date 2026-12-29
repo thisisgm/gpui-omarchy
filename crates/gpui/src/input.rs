@@ -362,7 +362,7 @@ mod tests {
         let test_window = cx.test_window(window.into());
         let window = AnyWindowHandle::from(window);
         let draw = |cx: &mut TestAppContext| {
-            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            cx.update_window(window, |_, window, cx| window.draw(cx))
                 .unwrap();
         };
 
@@ -446,7 +446,7 @@ mod tests {
         let first_focus = view.read_with(cx, |view, _| view.focus_handle.clone());
         cx.update_window(window, |_, window, cx| {
             window.focus(&first_focus, cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.notify_text_input_changed(&first_focus);
             window.notify_text_selection_changed(&first_focus);
         })
@@ -470,7 +470,7 @@ mod tests {
         assert!(!installed_handler.query_accepts_focused_text_input());
         test_window.set_input_handler(installed_handler);
         cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.notify_text_input_changed(&first_focus);
         })
         .unwrap();
@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(installed_handler.focus_id(), Some(second_focus.id));
         test_window.set_input_handler(installed_handler);
         cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.notify_text_selection_changed(&second_focus);
         })
         .unwrap();
@@ -497,12 +497,12 @@ mod tests {
             cx.notify();
         });
         cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.notify_text_input_changed(&second_focus);
             window.notify_text_selection_changed(&second_focus);
             let ordinary_focus = cx.focus_handle();
             window.focus(&ordinary_focus, cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.notify_text_input_changed(&ordinary_focus);
         })
         .unwrap();
@@ -580,7 +580,7 @@ mod tests {
             .unwrap();
         let initial_renders = renders.get();
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.rendered_frame.input_handlers.len(), 2);
             assert!(
                 window
@@ -599,7 +599,7 @@ mod tests {
             })
             .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(
                 renders.get(),
                 after_first_draw,

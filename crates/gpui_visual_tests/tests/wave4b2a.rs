@@ -77,7 +77,7 @@ fn fade_image(label: FadeLabel, mode: TextRenderingMode) -> Result<RgbaImage> {
     })?;
     cx.simulate_window_scale_factor_change(window.into(), 1.);
     cx.simulate_window_subpixel_rendering_support(window.into(), true);
-    cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+    cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
     let image = cx.capture_screenshot(window.into())?;
     cx.update_window(window.into(), |_, window, _| {
         let expected = if label.short {
@@ -223,7 +223,7 @@ fn wave4b2a_cap_height_centers_capitals_in_a_fixed_line() -> Result<()> {
     let mut cx = app()?;
     let window = cx.open_window(size(px(180.), px(40.)), |_, cx| cx.new(|_| Pill))?;
     cx.simulate_window_scale_factor_change(window.into(), 1.);
-    cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+    cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
     let image = cx.capture_screenshot(window.into())?;
     let center = |x| {
         let rows: Vec<_> = (0..40)
@@ -309,7 +309,7 @@ fn wave4b2a_present_pixels_pointer_and_accesskit_share_bounds() -> Result<()> {
             })
         })?;
         cx.simulate_window_scale_factor_change(window.into(), 1.);
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
         let image = cx.capture_screenshot(window.into())?;
         let blue = |x, y| image.get_pixel(x, y).0 == [0x30, 0x80, 0xc0, 255];
         assert!(
@@ -383,7 +383,7 @@ fn wave4b2a_present_pixels_pointer_and_accesskit_share_bounds() -> Result<()> {
             scales.set((scale, 1.));
             cx.update_window(window.into(), |_, window, cx| {
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })?;
             let image = cx.capture_screenshot(window.into())?;
             if let Some(control) = &identity {
@@ -452,7 +452,7 @@ fn wave4b2a_cached_subtrees_rebuild_when_the_presentation_changes() -> Result<()
     let sample = |scale_factor, expected, cx: &mut HeadlessAppContext| -> Result<()> {
         scale.set(scale_factor);
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let count = window.frame_cache_stats();
             assert_eq!(count.hits, 0);
             assert_eq!(count.misses, 2);

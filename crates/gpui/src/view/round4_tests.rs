@@ -64,7 +64,7 @@ impl Render for RedrawChild {
                 if clicks == 1 {
                     state.mounted.set(!state.unmount_on_click);
                     cx.notify(state.parent.get().unwrap());
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                 }
             })
     }
@@ -113,7 +113,7 @@ fn redraw_in_mouse_callback(cx: &mut TestAppContext, unmount: bool) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.simulate_mouse_move(point(px(20.), px(20.)), cx);
         window.refresh();
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         window.dispatch_event(mouse_down(20.), cx);
         assert_eq!(
             state.clicks.get(),
@@ -189,11 +189,11 @@ fn round4_nested_cached_view_sees_notify_during_parent_render(cx: &mut TestAppCo
     let parent = handle.update(cx, |root, _, _| root.0.entity_id()).unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
         window.refresh();
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(!white_at_pointer(window));
 
         cx.notify(parent);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(
             window.frame_cache_stats().hits,
             1,
@@ -202,7 +202,7 @@ fn round4_nested_cached_view_sees_notify_during_parent_render(cx: &mut TestAppCo
 
         light.set(true);
         cx.notify(parent);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(white_at_pointer(window), "parent render notified the child");
     })
     .unwrap();
@@ -295,13 +295,13 @@ fn deferred_notification_during_render(
     });
     cx.update_window(handle.into(), |root, window, cx| {
         window.refresh();
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(!white_at_pointer(window));
 
         if notify_parent {
             cx.notify(root.entity_id());
         }
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(
             window.frame_cache_stats().hits,
             2,
@@ -312,7 +312,7 @@ fn deferred_notification_during_render(
         if notify_parent {
             cx.notify(root.entity_id());
         }
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(
             white_at_pointer(window),
             "deferred paint must see the notification on the same draw"
@@ -364,12 +364,12 @@ fn layout_hover_stays_put(cx: &mut TestAppContext, group: bool) {
     let handle = cx.add_window(|_, _| LayoutHover { group });
     cx.update_window(handle.into(), |_, window, cx| {
         window.simulate_mouse_move(point(px(80.), px(80.)), cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         window.simulate_mouse_move(point(px(20.), px(10.)), cx);
         let tops: Vec<_> = (0..8)
             .map(|_| {
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window
                     .rendered_frame
                     .pointer
@@ -448,12 +448,12 @@ fn change_overlay(cx: &mut TestAppContext, initially_covered: bool) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.simulate_mouse_move(point(px(20.), px(20.)), cx);
         window.refresh();
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(white_at_pointer(window), !initially_covered);
 
         covered.set(!initially_covered);
         cx.notify(parent);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_eq!(
             white_at_pointer(window),
             initially_covered,
@@ -507,14 +507,14 @@ fn round4_id_group_active_preserves_sibling_replay(cx: &mut TestAppContext) {
     let sibling_builds = Rc::new(Cell::new(0));
     let handle = cx.add_window(|_, _| IdGroupHost(sibling_builds.clone()));
     cx.update_window(handle.into(), |_, window, cx| {
-        window.draw(cx).clear(cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
+        window.draw(cx);
         assert_eq!(window.frame_cache_stats().hits, 2);
         let before = sibling_builds.get();
         assert!(!white_at_pointer(window));
 
         window.dispatch_event(mouse_down(70.), cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(
             white_at_pointer(window),
             "press must paint the group active"
@@ -530,7 +530,7 @@ fn round4_id_group_active_preserves_sibling_replay(cx: &mut TestAppContext) {
             }),
             cx,
         );
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(!white_at_pointer(window), "release must clear group active");
         assert_eq!(
             (press_hits, window.frame_cache_stats().hits),

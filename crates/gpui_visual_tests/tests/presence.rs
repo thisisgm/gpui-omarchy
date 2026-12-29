@@ -143,7 +143,7 @@ impl Harness {
     fn draw(&mut self) {
         self.window(|window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
     }
 

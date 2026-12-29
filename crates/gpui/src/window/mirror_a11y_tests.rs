@@ -106,7 +106,7 @@ fn mirrored_element_a11y_bounds_match_painted_quads(cx: &mut TestAppContext) {
                 window.a11y.set_active_for_test(true);
                 window.set_layout_mirrored(mirrored);
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
 
                 let (_, btn_rect) = find_a11y_node(window, "Primary");
                 let (_, list_rect) = find_a11y_node(window, "Items");
@@ -204,7 +204,7 @@ fn mirrored_a11y_edges_are_whole_device_pixels_at_fractional_scale(cx: &mut Test
             window.a11y.set_active_for_test(true);
             window.set_layout_mirrored(mirrored);
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let (_, rect) = find_a11y_node(window, "Fractional");
             let expected = Rect {
@@ -309,7 +309,7 @@ fn unmirrored_region_a11y_bounds_keep_ltr_order_and_match_painted_quads(cx: &mut
             window.a11y.set_active_for_test(true);
             window.set_layout_mirrored(true);
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let (_, toolbar_rect) = find_a11y_node(window, "Toolbar");
             let (id_a, rect_a) = find_a11y_node(window, "Button A");
@@ -452,7 +452,7 @@ fn synthetic_a11y_children_bounds_are_not_double_mirrored(cx: &mut TestAppContex
             window.a11y.set_active_for_test(true);
             window.set_layout_mirrored(true);
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let (_, mirrored_host_rect) = find_a11y_node(window, "Mirrored Host");
             let (_, unmirrored_host_rect) = find_a11y_node(window, "Unmirrored Host");
@@ -527,7 +527,7 @@ fn a11y_click_action_on_mirrored_overlay_over_unmirrored_region_hits_overlay(
             window.a11y.set_active_for_test(true);
             window.set_layout_mirrored(true);
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let (card_id, card_rect) = find_a11y_node(window, "card");
             let (b_id, b_rect) = find_a11y_node(window, "b");
@@ -717,7 +717,7 @@ fn custom_a11y_bounds_in_unmirrored_region_clicks_painted_element_and_preserves_
             window.a11y.set_active_for_test(true);
             window.set_layout_mirrored(true);
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let (custom_id, custom_rect) = find_a11y_node(window, "Custom A");
             let (nested_id, _) = find_a11y_node(window, "Nested");
@@ -853,7 +853,7 @@ fn list_autoscroll_retry_updates_a11y_click_bounds_to_painted_position(cx: &mut 
             window.a11y.set_active_for_test(true);
             window.set_layout_mirrored(mirrored);
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             assert_eq!(
                 item1_prepaints.get(),
@@ -954,7 +954,7 @@ fn unpainted_descendant_in_hidden_wrapper_has_no_a11y_click_bounds(cx: &mut Test
             window.a11y.set_active_for_test(true);
             window.set_layout_mirrored(true);
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let (hidden_id, _) = find_a11y_node(window, "Hidden A");
             let (nested_id, _) = find_a11y_node(window, "Nested");
