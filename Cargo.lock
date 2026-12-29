@@ -2318,6 +2318,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_semantic"
+version = "0.3.0"
+
+[[package]]
 name = "gpui_shared_string"
 version = "0.3.0"
 dependencies = [

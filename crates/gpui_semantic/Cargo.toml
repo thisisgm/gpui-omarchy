@@ -1,0 +1,11 @@
+[package]
+name = "gpui_semantic"
+version = "0.3.0"
+edition.workspace = true
+publish = false
+license = "Apache-2.0"
+description = "Shared semantic tokens and widget state for GUI and TUI applications"
+repository.workspace = true
+
+[lints]
+workspace = true

@@ -10,6 +10,7 @@ members = [
     "crates/gpui_platform_linux",
     "crates/gpui_renderer_wgpu",
     "crates/gpui_scheduler",
+    "crates/gpui_semantic",
     "crates/gpui_shared_string",
     "crates/gpui_util",
     "crates/gpui_visual_tests",
@@ -34,6 +35,7 @@ gpui_platform = { path = "crates/gpui_platform", default-features = false , pack
 gpui_platform_linux = { path = "crates/gpui_platform_linux", default-features = false , package = "gpui_platform_linux", version = "=0.3.0" }
 gpui_renderer_wgpu = { path = "crates/gpui_renderer_wgpu" , package = "gpui_renderer_wgpu", version = "=0.3.0" }
 gpui_scheduler = { path = "crates/gpui_scheduler" , package = "gpui_scheduler", version = "=0.3.0" }
+gpui_semantic = { path = "crates/gpui_semantic" }
 gpui_shared_string = { path = "crates/gpui_shared_string" , package = "gpui_shared_string", version = "=0.3.0" }
 gpui_util = { path = "crates/gpui_util" , package = "gpui_util", version = "=0.3.0" }
 http_client = { path = "crates/http_client" , package = "gpui_http_client", version = "=0.3.0" }
