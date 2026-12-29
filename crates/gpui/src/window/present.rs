@@ -92,6 +92,11 @@ pub(crate) struct PresentScope {
     pub(crate) clip: Bounds<Pixels>,
 }
 
+pub(super) struct PresentedHitbox {
+    pub(super) scope: PresentScope,
+    pub(super) raw_masks: Range<usize>,
+}
+
 impl PresentScope {
     pub(crate) fn visible_bounds(self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
         self.map.bounds(bounds).intersect(&self.clip)
@@ -182,7 +187,7 @@ impl PointerFrame {
         index: usize,
         hitbox: &Hitbox,
     ) -> Option<Bounds<Pixels>> {
-        let scope = self.presented_hitboxes.get(&hitbox.id)?;
+        let scope = self.presented_hitboxes.get(&hitbox.id)?.scope;
         let mut bounds = hitbox.bounds;
         if self.mirror_input.enabled {
             let delta = self

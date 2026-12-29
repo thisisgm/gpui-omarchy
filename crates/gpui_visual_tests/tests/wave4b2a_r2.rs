@@ -2,6 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    ops::Range,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -1610,45 +1611,135 @@ fn check_pushed_header(scale: f32) {
 
 #[test]
 fn scaled_unmirrored_direct_canvas_keeps_centered_mask() {
-    check_direct_canvas_mask(0., 300., 100., 80..160);
+    check_direct_canvas_mask(0.0..300.0, None, 100.0..200.0, (0.8, 0.), 80..160, 48..96);
 }
 
 #[test]
 fn scaled_unmirrored_direct_canvas_keeps_shifted_mask() {
-    check_direct_canvas_mask(10., 220., 70., 104..184);
+    check_direct_canvas_mask(10.0..230.0, None, 70.0..170.0, (0.8, 0.), 104..184, 48..96);
 }
 
-fn check_direct_canvas_mask(left: f32, width: f32, mask_left: f32, green_x: std::ops::Range<u32>) {
+#[test]
+fn scaled_unmirrored_direct_canvas_shared_edge() {
+    check_direct_canvas_mask(
+        0.0..300.0,
+        Some(0.0..200.0),
+        100.0..200.0,
+        (0.8, 0.),
+        80..160,
+        48..96,
+    );
+}
+
+#[test]
+fn scaled_unmirrored_direct_canvas_wider_local_mask() {
+    check_direct_canvas_mask(
+        0.0..300.0,
+        Some(0.0..200.0),
+        100.0..300.0,
+        (0.8, 0.),
+        80..240,
+        48..96,
+    );
+}
+
+#[test]
+fn scaled_unmirrored_direct_canvas_empty_intersection() {
+    check_direct_canvas_mask(
+        0.0..300.0,
+        Some(0.0..100.0),
+        100.0..200.0,
+        (0.8, 0.),
+        0..0,
+        48..96,
+    );
+}
+
+#[test]
+fn scaled_unmirrored_direct_canvas_negative_delta() {
+    check_direct_canvas_mask(
+        70.0..290.0,
+        Some(0.0..230.0),
+        130.0..230.0,
+        (1.25, 40.),
+        77..203,
+        75..150,
+    );
+}
+
+#[test]
+fn scaled_unmirrored_direct_canvas_cut_by_ancestor() {
+    check_direct_canvas_mask(
+        0.0..300.0,
+        Some(20.0..180.0),
+        100.0..200.0,
+        (0.8, 0.),
+        96..160,
+        48..96,
+    );
+}
+
+#[test]
+fn scaled_unmirrored_direct_canvas_cut_by_window() {
+    check_direct_canvas_mask(-50.0..210.0, None, 0.0..70.0, (0.8, 0.), 112..168, 48..96);
+}
+
+fn check_direct_canvas_mask(
+    region_x: Range<f32>,
+    outer_x: Option<Range<f32>>,
+    local_x: Range<f32>,
+    (scale, origin_x): (f32, f32),
+    green_x: Range<u32>,
+    green_y: Range<u32>,
+) {
     let hits = Rc::new(Cell::new(0));
     let clicks = hits.clone();
+    let left = region_x.start;
+    let width = region_x.end - left;
+    let mask = ContentMask {
+        bounds: Bounds::new(
+            point(px(local_x.start), px(60.)),
+            size(px(local_x.end - local_x.start), px(60.)),
+        ),
+    };
+    let outer = outer_x.map(|x| ContentMask {
+        bounds: Bounds::new(
+            point(px(x.start), px(0.)),
+            size(px(x.end - x.start), px(200.)),
+        ),
+    });
     let mut harness = Harness::new(300., 200., move |window, _| {
         window.set_layout_mirrored(true);
         let clicks = clicks.clone();
-        let mask = ContentMask {
-            bounds: Bounds::new(point(px(mask_left), px(60.)), size(px(100.), px(60.))),
-        };
         let region = canvas(
             move |bounds, window, _| {
-                window.with_content_mask(Some(mask), |window| {
-                    window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                window.with_content_mask(outer, |window| {
+                    window.with_content_mask(Some(mask), |window| {
+                        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                    })
                 })
             },
             move |bounds, hitbox, window, _| {
-                window.with_unmirrored(bounds, |window| {
-                    window.with_content_mask(Some(mask), |window| {
-                        window.paint_quad(fill(bounds, rgb(0x00ff00)));
-                    });
-                    window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
-                        if phase.bubble() && hitbox.is_hovered(window) {
-                            clicks.set(clicks.get() + 1);
-                        }
+                window.with_content_mask(outer, |window| {
+                    window.with_unmirrored(bounds, |window| {
+                        window.with_content_mask(Some(mask), |window| {
+                            window.paint_quad(fill(bounds, rgb(0x00ff00)));
+                        });
+                        window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                            if phase.bubble() && hitbox.is_hovered(window) {
+                                clicks.set(clicks.get() + 1);
+                            }
+                        });
                     });
                 });
             },
         );
         white_root()
-            .child(scaled(
-                0.8,
+            .child(present_transform(
+                PresentTransform {
+                    scale,
+                    origin: point(px(origin_x), px(0.)),
+                },
                 div()
                     .size_full()
                     .child(at(left, 0., width, 200.).child(region.size_full())),
@@ -1657,12 +1748,14 @@ fn check_direct_canvas_mask(left: f32, width: f32, mask_left: f32, green_x: std:
     });
 
     let image = harness.screenshot();
-    assert_eq!(image.get_pixel(120, 72).0[..3], [0, 255, 0]);
-    assert_eq!(image.get_pixel(200, 72).0[..3], [255, 255, 255]);
     let (mut missed, mut outside) = (0, 0);
     for (x, y, pixel) in image.enumerate_pixels() {
         let green = pixel.0[..3] == [0, 255, 0];
-        assert_eq!(green, green_x.contains(&x) && (48..96).contains(&y));
+        assert_eq!(
+            green,
+            green_x.contains(&x) && green_y.contains(&y),
+            "unexpected paint at ({x}, {y})"
+        );
         let before = hits.get();
         dispatch_click(&mut harness, x as f32 + 0.5, y as f32 + 0.5);
         let clicked = hits.get() != before;

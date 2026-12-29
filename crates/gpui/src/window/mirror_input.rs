@@ -270,7 +270,7 @@ impl Window {
             .mirror
             .region_delta()
             .zip(self.present_scope)
-            .map(|(delta, paint)| (delta, paint, self.content_mask().bounds));
+            .map(|(delta, paint)| (delta, paint, self.scale_factor()));
         let mut changed = false;
         let pointer = &mut self.next_frame.pointer;
         for index in range {
@@ -290,34 +290,27 @@ impl Window {
             let input = &mut pointer.mirror_input;
             changed |= input.bounds(index, hitbox) != physical;
             input.stamp(index, scope, physical);
-            if let Some((delta, paint, logical_mask)) = presentation
+            if let Some((delta, paint, scale_factor)) = presentation
                 && let Some(hit) = pointer.presented_hitboxes.get_mut(&hitbox.id)
-                && hit.map == paint.map
+                && hit.scope.map == paint.map
             {
-                let mut clip = paint.clip;
-                let mask = hitbox.content_mask.bounds;
-                // The paint clip already places ancestor edges. Move only the
-                // tighter edges that prepaint added for this hitbox.
-                if mask != logical_mask {
-                    let moved = paint.map.bounds(mask + point(delta, Pixels::ZERO));
-                    let mut min = clip.origin;
-                    let mut max = clip.bottom_right();
-                    if mask.left() > logical_mask.left() {
-                        min.x = min.x.max(moved.left());
-                    }
-                    if mask.top() > logical_mask.top() {
-                        min.y = min.y.max(moved.top());
-                    }
-                    if mask.right() < logical_mask.right() {
-                        max.x = max.x.min(moved.right());
-                    }
-                    if mask.bottom() < logical_mask.bottom() {
-                        max.y = max.y.min(moved.bottom());
-                    }
-                    clip = Bounds::from_corners(min, max.max(&min));
-                }
-                changed |= hit.clip != clip;
-                hit.clip = clip;
+                let masks = &pointer.presented_raw_masks[hit.raw_masks.clone()];
+                // Paint already applied the active ancestor prefix. Map the raw
+                // prepaint suffix, including edges that the ancestors had clipped.
+                let inherited = self
+                    .mirror
+                    .raw_masks()
+                    .zip(masks)
+                    .take_while(|(painted, prepaint)| painted == *prepaint)
+                    .count();
+                let clip = masks[inherited..].iter().fold(paint.clip, |clip, mask| {
+                    clip.intersect(&paint.map.bounds(*mask + point(delta, Pixels::ZERO)))
+                });
+                // Paint covers whole device pixels, including at fractional clip edges.
+                let clip = Self::cover_bounds_at_scale(clip, scale_factor)
+                    .map(|value| px(value.0 / scale_factor));
+                changed |= hit.scope.clip != clip;
+                hit.scope.clip = clip;
             }
         }
         if changed {

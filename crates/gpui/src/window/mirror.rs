@@ -27,11 +27,16 @@ impl MirrorUnit {
     }
 }
 
+struct MirrorMask {
+    raw: Bounds<Pixels>,
+    physical: Bounds<Pixels>,
+}
+
 #[derive(Default)]
 pub(crate) struct Mirror {
     pub(crate) enabled: bool,
-    /// Physical content masks, parallel to the window's logical mask stack while enabled.
-    masks: Vec<Bounds<Pixels>>,
+    /// Raw and physical masks, parallel to the window's logical stack while enabled.
+    masks: Vec<MirrorMask>,
     unit: Option<MirrorUnit>,
     pub(crate) scope: Option<usize>,
     pub(crate) hitbox_start: usize,
@@ -108,7 +113,10 @@ impl Mirror {
     pub(crate) fn push_mask(&mut self, logical: Bounds<Pixels>) {
         if self.enabled {
             let physical = self.bounds(logical).intersect(&self.mask());
-            self.masks.push(physical);
+            self.masks.push(MirrorMask {
+                raw: logical,
+                physical,
+            });
         }
     }
 
@@ -116,6 +124,10 @@ impl Mirror {
         if self.enabled {
             self.masks.pop();
         }
+    }
+
+    pub(crate) fn raw_masks(&self) -> impl Iterator<Item = Bounds<Pixels>> + '_ {
+        self.masks.iter().map(|mask| mask.raw)
     }
 
     pub(crate) fn region_delta(&self) -> Option<Pixels> {
@@ -139,7 +151,7 @@ impl Mirror {
     fn mask(&self) -> Bounds<Pixels> {
         self.masks
             .last()
-            .copied()
+            .map(|mask| mask.physical)
             .unwrap_or_else(|| Bounds::new(Point::default(), self.viewport))
     }
 

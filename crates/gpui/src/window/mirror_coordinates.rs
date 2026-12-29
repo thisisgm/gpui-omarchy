@@ -71,7 +71,7 @@ impl Window {
         index: usize,
     ) -> Point<Pixels> {
         let frame = self.pointer_for_read();
-        let Some(scope) = frame.presented_hitboxes.get(&hitbox) else {
+        let Some(hit) = frame.presented_hitboxes.get(&hitbox) else {
             return self.mouse_position();
         };
         let owner = frame
@@ -84,7 +84,7 @@ impl Window {
             self.pointer_position_for_read(),
             owner,
             false,
-            Some(scope.map),
+            Some(hit.scope.map),
         )
         .0
     }
@@ -155,7 +155,7 @@ impl PointerFrame {
         let position = self
             .presented_hitboxes
             .get(&hitbox)
-            .map_or(physical, |scope| scope.map.inverse(physical));
+            .map_or(physical, |hit| hit.scope.map.inverse(physical));
         let (logical, unmirrored, reflected) = if self.mirror_input.enabled {
             let owner = self.mirror_input.hit_scope(&self.hitboxes, hitbox);
             self.mirror_mapping(position, owner, false, None, &self.hit_test(physical))
