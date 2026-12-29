@@ -82,7 +82,9 @@ mod first_draw_tests;
 #[cfg(test)]
 mod glyph_run_tests;
 mod image_atlas;
-use image_atlas::{MAX_INACTIVE_IMAGE_ATLAS_BYTES, PaintedImageKey, WindowImageAtlasCache};
+use image_atlas::{
+    MAX_INACTIVE_IMAGE_ATLAS_BYTES, PaintedImageKey, PaintedImageTile, WindowImageAtlasCache,
+};
 #[cfg(test)]
 mod inspection_tests;
 mod memory;
@@ -1295,7 +1297,7 @@ pub struct PaintedText {
 
 pub(crate) struct Frame {
     pub(crate) frame_id: u64,
-    image_atlas_epoch: u64,
+    image_atlas_epoch: Cell<u64>,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -1311,7 +1313,7 @@ pub(crate) struct Frame {
     group_hitbox_count: usize,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
-    painted_images: Vec<PaintedImageKey>,
+    painted_images: Vec<PaintedImageTile>,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
@@ -1569,7 +1571,7 @@ impl Frame {
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
             frame_id: 0,
-            image_atlas_epoch: 0,
+            image_atlas_epoch: Cell::new(0),
             focus: None,
             window_active: false,
             element_states: FxHashMap::default(),
@@ -2830,7 +2832,7 @@ impl Window {
                     handle
                         .update(&mut cx, |_, window, cx| {
                             window.tick_scene_animations(cx);
-                            window.present(cx);
+                            window.present_scene(cx, true);
                         })
                         .with_context(|| {
                             format!("presenting frame for window {:?}", handle.window_id())
@@ -4229,7 +4231,7 @@ impl Window {
     }
 
     /// Renders the current frame's scene to a texture without presenting it to the screen.
-    /// Draw a fresh frame first if an image was evicted after the last draw.
+    /// Draw a fresh frame first if a tile used by this scene was evicted.
     #[cfg(any(test, feature = "headless-renderer"))]
     pub fn render_to_image(&self) -> anyhow::Result<crate::BgraImage> {
         anyhow::ensure!(
@@ -5481,7 +5483,9 @@ impl Window {
         self.next_draw_id = self.next_draw_id.wrapping_add(1).max(1);
         self.next_frame.frame_id = self.next_draw_id;
         self.next_frame.scene.draw_id = self.next_draw_id;
-        self.next_frame.image_atlas_epoch = self.image_atlas_epoch;
+        self.next_frame
+            .image_atlas_epoch
+            .set(self.image_atlas_epoch);
         let previous_draw = CURRENT_DRAW_ID
             .with(|current| current.replace(Some((self.handle.window_id(), self.next_draw_id))));
         let _draw_scope =
@@ -5728,18 +5732,30 @@ impl Window {
         self.invalidator.replace_views(views);
     }
 
-    #[profiling::function]
     fn present(&mut self, cx: &mut App) {
-        if self.presented_pointer.redraw_for_capture {
+        self.present_scene(cx, false);
+    }
+
+    #[profiling::function]
+    fn present_scene(&mut self, cx: &mut App, reuse_scene: bool) {
+        let redraw_for_capture = self.presented_pointer.redraw_for_capture;
+        if redraw_for_capture {
             self.draw(cx);
         }
         self.memory_used(cx.background_executor().now(), cx);
+        let mut images_evicted = self.rendered_images_evicted();
+        if reuse_scene && images_evicted && !redraw_for_capture {
+            self.draw(cx);
+            self.advance_scene_animations(cx);
+            images_evicted = self.rendered_images_evicted();
+        }
         #[cfg(feature = "profiler")]
         let high_rate_input = self
             .input_rate_tracker
             .borrow()
             .is_high_rate(cx.background_executor().now());
         let event = self.submit_scene(
+            images_evicted,
             #[cfg(feature = "profiler")]
             high_rate_input,
         );
@@ -5750,13 +5766,14 @@ impl Window {
 
     fn submit_scene(
         &mut self,
+        images_evicted: bool,
         #[cfg(feature = "profiler")] high_rate_input: bool,
     ) -> Option<FrameFeedbackEvent> {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
-        let submission = if self.rendered_images_evicted() {
+        let submission = if images_evicted {
             // Paint itself can evict a tile after another element has used it.
             self.refresh();
             crate::FrameSubmission::Failed
@@ -8123,9 +8140,10 @@ impl Window {
             tile_bytes
         };
 
-        self.next_frame.painted_images.push(params);
-        self.image_atlas_cache
-            .record_painted(&data, params, tile.texture_id, frame_bytes);
+        let painted =
+            self.image_atlas_cache
+                .record_painted(&data, params, tile.texture_id, frame_bytes);
+        self.next_frame.painted_images.push(painted);
 
         let sub_tile = if visible_bounds == image_bounds {
             tile
@@ -8215,8 +8233,9 @@ impl Window {
             .drop_now(&data, self.sprite_atlas.as_ref())
         {
             self.image_atlas_epoch = self.image_atlas_epoch.wrapping_add(1);
-            if self.needs_present.get().is_pending() {
-                self.refresh();
+            if self.needs_present.get().is_pending() && self.invalidator.not_drawing() {
+                // Let the next frame request validate pending paint before retrying it.
+                self.platform_window.schedule_frame();
             }
         }
 
@@ -8224,8 +8243,18 @@ impl Window {
     }
 
     fn rendered_images_evicted(&self) -> bool {
-        self.rendered_frame.image_atlas_epoch != self.image_atlas_epoch
-            && !self.rendered_frame.painted_images.is_empty()
+        let frame = &self.rendered_frame;
+        if frame.image_atlas_epoch.get() == self.image_atlas_epoch {
+            return false;
+        }
+        if self
+            .image_atlas_cache
+            .has_evicted_tiles(&frame.painted_images)
+        {
+            return true;
+        }
+        frame.image_atlas_epoch.set(self.image_atlas_epoch);
+        false
     }
 
     pub(crate) fn reap_dropped_images(&mut self) {
@@ -17906,7 +17935,7 @@ mod tests {
         let tile_a = atlas
             .insert_image_on_texture(params_a, 0)
             .expect("tile a inserted");
-        cache.record_painted(
+        let painted_a = cache.record_painted(
             &image_a,
             super::PaintedImageKey {
                 image: params_a,
@@ -17915,18 +17944,12 @@ mod tests {
             tile_a.texture_id,
             8 * 8 * 4,
         );
-        cache.finish_frame(
-            &atlas,
-            &[super::PaintedImageKey {
-                image: params_a,
-                svg_size: None,
-            }],
-        );
+        cache.finish_frame(&atlas, &[painted_a]);
 
         let tile_b = atlas
             .insert_image_on_texture(params_b, 1)
             .expect("tile b inserted");
-        cache.record_painted(
+        let painted_b = cache.record_painted(
             &image_b,
             super::PaintedImageKey {
                 image: params_b,
@@ -17935,13 +17958,7 @@ mod tests {
             tile_b.texture_id,
             8 * 8 * 4,
         );
-        cache.finish_frame(
-            &atlas,
-            &[super::PaintedImageKey {
-                image: params_b,
-                svg_size: None,
-            }],
-        );
+        cache.finish_frame(&atlas, &[painted_b]);
 
         assert!(atlas.contains(&AtlasKey::from(params_a)));
         assert!(atlas.contains(&AtlasKey::from(params_b)));

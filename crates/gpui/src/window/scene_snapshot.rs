@@ -7,7 +7,7 @@ use crate::scene::PaintOperation;
 /// external surfaces, and backdrop effects cannot be represented as ghosts.
 pub struct SceneSnapshot {
     operations: Vec<PaintOperation>,
-    images: Vec<PaintedImageKey>,
+    images: Vec<PaintedImageTile>,
     window: WindowId,
     atlas_generation: u64,
     viewport: Size<Pixels>,

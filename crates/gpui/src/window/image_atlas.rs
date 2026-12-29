@@ -25,7 +25,14 @@ impl PaintedImageKey {
     }
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) struct PaintedImageTile {
+    key: PaintedImageKey,
+    generation: u64,
+}
+
 struct ResidentImageTile {
+    generation: u64,
     texture_id: AtlasTextureId,
     bytes: usize,
     last_used_frame: u64,
@@ -57,6 +64,7 @@ struct InactiveTextureGroup {
 
 pub(super) struct WindowImageAtlasCache {
     frame_counter: u64,
+    next_tile_generation: u64,
     pub(super) max_inactive_bytes: usize,
     resident_tiles: FxHashMap<PaintedImageKey, ResidentImageTile>,
     live_images: FxHashMap<ImageId, LiveImage>,
@@ -70,6 +78,7 @@ impl WindowImageAtlasCache {
     pub(super) fn new(max_inactive_bytes: usize) -> Self {
         Self {
             frame_counter: 0,
+            next_tile_generation: 0,
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
             live_images: FxHashMap::default(),
@@ -83,10 +92,10 @@ impl WindowImageAtlasCache {
     pub(super) fn record_painted(
         &mut self,
         data: &Arc<RenderImage>,
-        params: PaintedImageKey,
+        key: PaintedImageKey,
         texture_id: AtlasTextureId,
         bytes: usize,
-    ) {
+    ) -> PaintedImageTile {
         let image = self
             .live_images
             .entry(data.id)
@@ -98,19 +107,27 @@ impl WindowImageAtlasCache {
         let frame_count = data.frame_count();
         let animation_over_budget =
             frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
-        let entry = self.resident_tiles.entry(params);
-        if matches!(&entry, Entry::Vacant(_)) {
-            image.tile_count += 1;
-            if params.svg_size.is_some() {
-                image.svg_tiles.insert(params);
+        let entry = self.resident_tiles.entry(key);
+        let generation = match &entry {
+            Entry::Occupied(entry) => entry.get().generation,
+            Entry::Vacant(_) => {
+                image.tile_count += 1;
+                if key.svg_size.is_some() {
+                    image.svg_tiles.insert(key);
+                }
+                // Atlas slots and image IDs can both be reused after a drop.
+                self.next_tile_generation = self.next_tile_generation.wrapping_add(1);
+                self.next_tile_generation
             }
-        }
+        };
         entry.insert_entry(ResidentImageTile {
+            generation,
             texture_id,
             bytes,
             last_used_frame: self.frame_counter,
             animation_over_budget,
         });
+        PaintedImageTile { key, generation }
     }
 
     pub(super) fn drop_now(
@@ -163,6 +180,14 @@ impl WindowImageAtlasCache {
         removed_tiles
     }
 
+    pub(super) fn has_evicted_tiles(&self, painted: &[PaintedImageTile]) -> bool {
+        painted.iter().any(|paint| {
+            self.resident_tiles
+                .get(&paint.key)
+                .is_none_or(|tile| tile.generation != paint.generation)
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn drop_stats(&self) -> (usize, usize, usize) {
         (self.live_images.len(), self.drop_work, self.prune_work)
@@ -184,7 +209,7 @@ impl WindowImageAtlasCache {
     pub(super) fn finish_frame(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
-        rendered_painted: &[PaintedImageKey],
+        rendered_painted: &[PaintedImageTile],
     ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         if self.resident_tiles.is_empty() {
@@ -192,8 +217,10 @@ impl WindowImageAtlasCache {
         }
         let current_frame = self.frame_counter;
 
-        for params in rendered_painted {
-            if let Some(tile) = self.resident_tiles.get_mut(params) {
+        for paint in rendered_painted {
+            if let Some(tile) = self.resident_tiles.get_mut(&paint.key)
+                && tile.generation == paint.generation
+            {
                 tile.last_used_frame = current_frame;
             }
         }
@@ -276,8 +303,8 @@ impl WindowImageAtlasCache {
     pub(super) fn reap_dropped_images(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
-        rendered_painted: &[PaintedImageKey],
-        next_painted: &[PaintedImageKey],
+        rendered_painted: &[PaintedImageTile],
+        next_painted: &[PaintedImageTile],
     ) {
         if !self
             .live_images
@@ -292,11 +319,16 @@ impl WindowImageAtlasCache {
             .copied()
             .collect();
         let live_images = &mut self.live_images;
-        self.resident_tiles.retain(|params, _| {
+        self.resident_tiles.retain(|params, tile| {
             let image = live_images
                 .get_mut(&params.image.image_id)
                 .expect("resident image");
-            if image.weak.strong_count() > 0 || painted.contains(params) {
+            if image.weak.strong_count() > 0
+                || painted.contains(&PaintedImageTile {
+                    key: *params,
+                    generation: tile.generation,
+                })
+            {
                 return true;
             }
             sprite_atlas.remove(&params.atlas_key());

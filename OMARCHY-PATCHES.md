@@ -225,10 +225,11 @@ Follow-up commit, from running the Flea test suite on the port:
   explicitly requests presentation, and Wayland keeps its own retry policy.
   Explicit image drops still evict immediately and retire the image's weak
   entry directly, including tiles rasterized at different SVG sizes. An
-  eviction epoch invalidates cached and pending paint that may reference
-  reclaimed image tiles. Weak entries for implicit drops are pruned in one
-  pass. The X11 refresh, bulk atlas, and slot-reuse pixel tests cover these
-  fork behaviors. Adapter classification tests cover the legacy Mesa fallback.
+  eviction epoch triggers tile generation checks before cached paint is reused
+  or a scene is submitted. Drops of unrelated images leave valid paint intact.
+  Weak entries for implicit drops are pruned in one pass. The X11 refresh, bulk
+  atlas, and eviction pixel tests cover these fork behaviors. Adapter
+  classification tests cover the legacy Mesa fallback.
   The catalog exercises installed Vulkan and OpenGL drivers.
 - `Window::painted_quads` returns each quad as `paint_quad` received it, at the
   draw order of its first kept piece, instead of the interior and border strips
