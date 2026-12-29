@@ -13,6 +13,57 @@ use gpui_devtools::{
     AllocScope, FrameStep, FrameTape, HeadlessBackend, Host, StepBudget, TapeFull, count_allocs,
 };
 
+#[test]
+fn cached_svg_paint_allocates_nothing() -> Result<()> {
+    use std::{cell::Cell, rc::Rc};
+
+    let mut host = host(even_text(), HeadlessBackend::Noop);
+    let count = Rc::new(Cell::new(None));
+    let fixture = Fixture::new({
+        let count = count.clone();
+        let path = gpui::SharedString::from(String::from("cached-icon.svg"));
+        move || {
+            let count = count.clone();
+            let path = path.clone();
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, cx| {
+                    let (result, allocations) = count_allocs(|| -> Result<()> {
+                        for index in 0..8 {
+                            let bounds = Bounds::new(gpui::point(px(index as f32 * 30.), px(0.)), size(px(26.), px(13.)));
+                            window.paint_svg(
+                                bounds,
+                                path.clone(),
+                                Some(br#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="11"><rect width="22" height="11"/></svg>"#),
+                                gpui::TransformationMatrix::unit(),
+                                gpui::white(),
+                                cx,
+                            )?;
+                        }
+                        Ok(())
+                    });
+                    result.unwrap();
+                    count.set(Some(allocations));
+                },
+            )
+            .size_full()
+        }
+    });
+    let window = host.open(size(px(260.), px(30.)), |_, cx| cx.new(|_| fixture))?;
+    // Warm the atlas and both scene buffers before counting paint calls.
+    for _ in 0..4 {
+        host.update_window(window, |window, cx| window.draw(cx))?;
+    }
+    for _ in 0..3 {
+        count.set(None);
+        host.update_window(window, |window, cx| window.draw(cx))?;
+        let allocations = count.take().expect("each frame must paint the SVGs");
+        assert_eq!(allocations.allocs, 0);
+        assert_eq!(allocations.bytes, 0);
+    }
+    Ok(())
+}
+
 struct Row(usize);
 
 impl Render for Row {

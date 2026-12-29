@@ -206,7 +206,7 @@ impl Element for Svg {
                     window
                         .paint_animated_svg(
                             bounds,
-                            format!("__external_svg__{path}").into(),
+                            path.clone(),
                             SvgContent::Parsed(bytes.as_ref()),
                             transformation,
                             animation,

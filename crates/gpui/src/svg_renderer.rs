@@ -211,20 +211,6 @@ pub(crate) enum SvgContent<'a> {
     Parsed(&'a ParsedSvg),
 }
 
-impl SvgContent<'_> {
-    pub(crate) fn atlas_path(self, path: &SharedString) -> SharedString {
-        // Keep ordinary asset paths allocation-free, but escape the namespace
-        // reserved for generated keys even when the asset name is itself a key.
-        match self {
-            Self::Embedded if path.starts_with("__") => format!("__embedded_svg__{path}").into(),
-            Self::Bytes(_) if !path.starts_with("__binary_svg__") => {
-                format!("__bytes_svg__{path}").into()
-            }
-            Self::Embedded | Self::Bytes(_) | Self::Parsed(_) => path.clone(),
-        }
-    }
-}
-
 impl ParsedSvg {
     /// Dimensions of the SVG document before it is scaled or rasterized.
     pub fn intrinsic_size(&self) -> Size<f32> {
@@ -668,15 +654,12 @@ impl SvgRenderer {
         svg: &ParsedSvg,
         size: impl Into<SvgSize>,
     ) -> Result<Arc<RenderImage>, usvg::Error> {
-        let (size, image_scale_factor) = match size.into() {
-            SvgSize::Size(size) => (SvgSize::Size(size), 1.0),
-            SvgSize::ExactSize(size) => (SvgSize::ExactSize(size), 1.0),
-            SvgSize::ScaleFactor(scale_factor) => (
-                SvgSize::ScaleFactor(scale_factor * SMOOTH_SVG_SCALE_FACTOR),
-                SMOOTH_SVG_SCALE_FACTOR,
-            ),
+        let requested = size.into();
+        let raster_size = match requested {
+            SvgSize::ScaleFactor(scale) => SvgSize::ScaleFactor(scale * SMOOTH_SVG_SCALE_FACTOR),
+            size => size,
         };
-        let pixmap = rasterize_tree(&svg.0, size, MAX_SIZE)?;
+        let pixmap = rasterize_tree(&svg.0, raster_size, MAX_SIZE)?;
         let mut buffer =
             image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
 
@@ -685,7 +668,7 @@ impl SvgRenderer {
         }
 
         let mut image = RenderImage::new(SmallVec::from_const([Frame::new(buffer)]));
-        image.scale_factor = image_scale_factor;
+        image.svg_display_size = Some(requested.resolve(svg.intrinsic_size()).map(crate::px));
         Ok(Arc::new(image))
     }
 
@@ -771,6 +754,19 @@ fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
     out
 }
 
+impl SvgSize {
+    fn resolve(self, intrinsic: Size<f32>) -> Size<f32> {
+        match self {
+            Self::Size(size) => {
+                let scale = size.width.0 as f32 / intrinsic.width;
+                intrinsic.map(|side| side * scale)
+            }
+            Self::ExactSize(size) => size.map(|side| side.0 as f32),
+            Self::ScaleFactor(scale) => intrinsic.map(|side| side * scale),
+        }
+    }
+}
+
 /// Limit pixmap dimensions to avoid texture allocation panics (#56466).
 const MAX_SIZE: DevicePixels = DevicePixels(8192);
 
@@ -792,14 +788,7 @@ fn rasterize_tree(
     max_dimension: DevicePixels,
 ) -> Result<Pixmap, usvg::Error> {
     let svg_size = tree.size();
-    let (width, height) = match size {
-        SvgSize::Size(size) => {
-            let scale = i32::from(size.width) as f32 / svg_size.width();
-            (svg_size.width() * scale, svg_size.height() * scale)
-        }
-        SvgSize::ExactSize(size) => (i32::from(size.width) as f32, i32::from(size.height) as f32),
-        SvgSize::ScaleFactor(scale) => (svg_size.width() * scale, svg_size.height() * scale),
-    };
+    let Size { width, height } = size.resolve(Size::new(svg_size.width(), svg_size.height()));
 
     if width > MAX_SIZE.0 as f32 {
         log::warn!("Attempted to render pixmap where width ({width}) > MAX_SIZE ({MAX_SIZE:?})");
@@ -893,7 +882,7 @@ impl FontResolver for FontDatabase {
     }
 
     fn select_fallback(&self, ch: char, _: &usvg::Font, used: &[FontKey]) -> Option<FontKey> {
-        self.select_fallback_impl(ch, used, &[])
+        self.select_fallback_impl(ch, used, EMOJI_FONT_FAMILIES)
     }
 
     fn load(&self, key: FontKey) -> Option<FontData> {
@@ -909,6 +898,12 @@ impl FontResolver for FontDatabase {
                         data: data.clone(),
                         index,
                     });
+                }
+                if std::fs::metadata(&path).ok()?.len() > files.remaining_owned_bytes {
+                    // Keep uncached fonts available without holding the shared cache lock
+                    // across a read that cannot populate it.
+                    drop(files);
+                    return Some(FontData::new(std::fs::read(&path).ok()?, index));
                 }
                 let data = Arc::new(std::fs::read(&path).ok()?);
                 let size = data.len() as u64;
@@ -1226,6 +1221,39 @@ mod tests {
     const IBM_PLEX_REGULAR: &[u8] =
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
     const LILEX_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn svg_supplied_fonts_prefer_the_emoji_face() -> Result<()> {
+        // Both synthetic fallback faces cover U+2705. Load the monochrome face first.
+        let mut fonts: Vec<crate::SharedFontData> = vec![Arc::new(IBM_PLEX_REGULAR)];
+        for hex in include_str!("../test_fonts/svg-emoji-fallback.hex").lines() {
+            let font = hex
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|byte| u8::from_str_radix(std::str::from_utf8(byte).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>();
+            fonts.push(Arc::new(font));
+        }
+        let emoji = fonts.last().unwrap().clone();
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let ParsedSvg(tree, _) = renderer.parse_svg_with_fonts(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+                <text id="line" y="25" font-family="IBM Plex Sans">&#x2705;</text>
+            </svg>"#,
+            fonts,
+        )?;
+        let Some(usvg::Node::Text(line)) = tree.node_by_id("line") else {
+            panic!("expected SVG text");
+        };
+        let glyph = &line.layouted()[0].positioned_glyphs[0];
+        assert_ne!(glyph.id.0, 0);
+        assert!(
+            tree.font(glyph.font).unwrap().as_bytes() == emoji.as_ref().as_ref(),
+            "expected Noto Color Emoji to win over the earlier monochrome face"
+        );
+        Ok(())
+    }
 
     #[test]
     fn svg_text_falls_back_to_format_13_glyphs() -> Result<()> {

@@ -118,21 +118,20 @@ than ported. Lazy path textures are superseded by the 0.3.0 path tile pipeline.
 
 Ported on this branch in the slim build commit that follows the import:
 
-- Slim optional features, Linux part: `oo7`, `notify-rust` and `ashpd` sit behind
-  the `credentials`, `notifications` and `xdg-portal` features of
+- Slim optional features, Linux part: `oo7` sits behind `credentials` and
+  `ashpd` behind `notifications` and `xdg-portal` in
   `gpui_platform_linux` and `gpui_platform`; `font-kit` is a feature of both;
   DDS, OpenEXR, farbfeld, HDR, QOI, TGA and rayon sit behind `gpui`'s
   `extra-image-formats`; the Linux wgpu build drops the `metal` and `webgpu`
   features. Default features keep every service. With
   `default-features = false` and `wayland`, `x11`, `font-kit`, `multithreaded`
-  on `gpui_platform`, the tree has no `zbus` 6, `ashpd`, `oo7` or `notify-rust`.
-  Since Wave 3B-2, `notifications` also enables `ashpd` and no code uses `notify-rust`.
+  on `gpui_platform`, the tree has no `zbus` 6, `ashpd` or `oo7`.
   Without `xdg-portal`, file pickers return an error, idle sleep prevention is
   unavailable, sleep, wake and power profile events are not reported, and URIs
   open through the desktop launchers only.
 - Linux platform without smol: `async-process` runs the launchers and the GPUI
-  background executor runs the logind listener; `smol` remains a development
-  dependency of the power profile test.
+  background executor runs the logind listener. The power profile test uses
+  `async-io`.
 - Intra-fork path dependencies: superseded, since every 0.3.0 workspace
   dependency already names a sibling path with an exact version.
 
@@ -950,10 +949,8 @@ them all:
   connection when it is dropped. Without an executor thread nothing runs that task, and it
   would keep the socket open.
 
-It uses the `zbus` that `ashpd` brings. `notify-rust` opens a connection for each
-notification and panics if a connection breaks at the wrong time. Nothing uses it any
-more. It is still listed for the `notifications` feature, so that `Cargo.lock` stays as it
-is, and can go with the next change of dependencies.
+It uses the `zbus` that `ashpd` brings. The notification worker replaced
+`notify-rust`, which has been removed from the manifests and lockfile.
 
 ### Backdrop blur
 

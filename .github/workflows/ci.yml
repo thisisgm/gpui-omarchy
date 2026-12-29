@@ -92,8 +92,10 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: |
           set -euo pipefail
-          if cargo tree --locked -p gpui_platform --no-default-features --features "$SLIM_FEATURES" -i zbus@6 >/dev/null 2>&1; then
-            echo "::error::slim gpui_platform build pulled zbus@6 back in"
+          tree=$(cargo tree --locked -p gpui_platform --no-default-features \
+            --features "$SLIM_FEATURES" --edges normal,build --prefix none --format '{p}')
+          if printf '%s\n' "$tree" | grep -E '^(zbus v6\.|(ashpd|oo7|notify-rust|smol|zed-scap|scap|jiff|icu_segmenter|regex) v)'; then
+            echo "::error::Unexpected dependency in the slim Linux build"
             exit 1
           fi
           cargo tree --locked --workspace --target all --all-features >/dev/null

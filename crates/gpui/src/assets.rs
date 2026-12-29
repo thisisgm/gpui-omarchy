@@ -46,8 +46,8 @@ pub struct RenderImageParams {
 pub struct RenderImage {
     /// The ID associated with this image
     pub id: ImageId,
-    /// The scale factor of this image on render.
-    pub(crate) scale_factor: f32,
+    /// The SVG's requested display size before supersampling or capping.
+    pub(crate) svg_display_size: Option<Size<Pixels>>,
     pub(crate) svg: Option<Arc<crate::ParsedSvg>>,
     data: SmallVec<[Frame; 1]>,
 }
@@ -67,7 +67,7 @@ impl RenderImage {
 
         Self {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
-            scale_factor: 1.0,
+            svg_display_size: None,
             svg: None,
             data: data.into(),
         }
@@ -93,11 +93,34 @@ impl RenderImage {
 
     /// Get the size of this image, in pixels for display, adjusted for the scale factor.
     pub(crate) fn render_size(&self, frame_index: usize) -> Size<Pixels> {
-        if let Some(svg) = &self.svg {
-            return svg.intrinsic_size().map(Pixels::from);
+        self.svg_display_size.unwrap_or_else(|| {
+            self.size(frame_index)
+                .map(|side| Pixels::from(side.0 as f32))
+        })
+    }
+
+    pub(crate) fn raster_for_atlas(
+        &self,
+        frame_index: usize,
+        svg_limit: Option<DevicePixels>,
+    ) -> (Size<DevicePixels>, Cow<'_, [u8]>) {
+        let buffer = self.data[frame_index].buffer();
+        let size = self.size(frame_index);
+        if let Some(limit) = svg_limit {
+            let capped = crate::ParsedSvg::paint_raster_size(size, limit);
+            if capped != size {
+                // The decoded buffer has straight alpha. Nearest preserves its color and alpha
+                // without filtering RGB from transparent pixels into visible edges.
+                let resized = image::imageops::resize(
+                    buffer,
+                    capped.width.0 as u32,
+                    capped.height.0 as u32,
+                    image::imageops::FilterType::Nearest,
+                );
+                return (capped, Cow::Owned(resized.into_raw()));
+            }
         }
-        self.size(frame_index)
-            .map(|v| (v.0 as f32 / self.scale_factor).into())
+        (size, Cow::Borrowed(buffer.as_raw()))
     }
 
     /// Get the delay of this frame from the previous

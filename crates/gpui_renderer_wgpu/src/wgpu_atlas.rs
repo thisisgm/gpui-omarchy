@@ -346,6 +346,14 @@ impl PlatformAtlas for WgpuAtlas {
         self.state.lock().get_or_insert_with(key, build)
     }
 
+    fn get_or_insert_svg_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<gpui::SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<gpui::SvgAtlasTile>> {
+        self.state.lock().get_or_insert_svg_with(key, build)
+    }
+
     fn remove(&self, key: &AtlasKey) {
         self.remove_and_reclaim(|state| state.remove(key));
     }

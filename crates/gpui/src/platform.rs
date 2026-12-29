@@ -2058,6 +2058,8 @@ pub fn get_gamma_correction_ratios(gamma: f32) -> [f32; 4] {
 pub enum AtlasKey {
     Glyph(RenderGlyphParams),
     Svg(RenderSvgParams),
+    SvgBytes(RenderSvgParams),
+    SvgExternal(RenderSvgParams),
     Image(RenderImageParams),
     SvgImage(crate::ImageId, Size<DevicePixels>),
 }
@@ -2075,7 +2077,9 @@ impl AtlasKey {
                     AtlasTextureKind::Monochrome
                 }
             }
-            AtlasKey::Svg(_) => AtlasTextureKind::Monochrome,
+            AtlasKey::Svg(_) | AtlasKey::SvgBytes(_) | AtlasKey::SvgExternal(_) => {
+                AtlasTextureKind::Monochrome
+            }
             AtlasKey::Image(_) | AtlasKey::SvgImage(..) => AtlasTextureKind::Polychrome,
         }
     }
@@ -2099,6 +2103,14 @@ impl From<RenderImageParams> for AtlasKey {
     }
 }
 
+/// A monochrome raster with its unscaled SVG dimensions.
+pub type SvgAtlasRaster<'a> = (Size<DevicePixels>, Cow<'a, [u8]>, Size<f32>);
+
+/// The atlas tile and any SVG dimensions recorded when it was inserted.
+pub type SvgAtlasTile = (AtlasTile, Option<Size<f32>>);
+
+type AtlasRaster<'a> = (Size<DevicePixels>, Cow<'a, [u8]>, Option<Size<f32>>);
+
 #[expect(missing_docs)]
 pub trait PlatformAtlas {
     /// Maximum width or height of a texture in this atlas.
@@ -2112,6 +2124,23 @@ pub trait PlatformAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
+    /// Inserts a monochrome SVG tile together with its intrinsic dimensions.
+    /// Atlases that only implement the generic builder can return no dimensions on a hit.
+    fn get_or_insert_svg_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
+        let mut intrinsic_size = None;
+        let tile = self.get_or_insert_with(key, &mut || {
+            Ok(build()?.map(|(size, bytes, intrinsic)| {
+                intrinsic_size = Some(intrinsic);
+                (size, bytes)
+            }))
+        })?;
+        Ok(tile.map(|tile| (tile, intrinsic_size)))
+    }
+
     fn remove(&self, key: &AtlasKey);
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
@@ -2186,7 +2215,7 @@ impl AtlasInvalidationFlag {
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    tiles_by_key: FxHashMap<AtlasKey, SvgAtlasTile>,
     /// The draw that last used each tile, as far as [`Self::mark_used`] was told.
     last_used: FxHashMap<(AtlasTextureId, TileId), u64>,
     last_marked_draw: u64,
@@ -2268,6 +2297,27 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        let entry = self.get_or_insert_entry_with(key, || {
+            Ok(build()?.map(|(size, bytes)| (size, bytes, None)))
+        })?;
+        Ok(entry.map(|(tile, _)| tile))
+    }
+
+    pub fn get_or_insert_svg_with<'a>(
+        &mut self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
+        self.get_or_insert_entry_with(key, || {
+            Ok(build()?.map(|(size, bytes, intrinsic_size)| (size, bytes, Some(intrinsic_size))))
+        })
+    }
+
+    fn get_or_insert_entry_with<'a>(
+        &mut self,
+        key: AtlasKey,
+        mut build: impl FnMut() -> Result<Option<AtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
         if let AtlasKey::Glyph(params) = &key {
             let epoch = params.font_id.text_epoch();
             anyhow::ensure!(epoch >= self.text_epoch, "stale text epoch atlas insertion");
@@ -2282,23 +2332,23 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
-                let Some((size, bytes)) = build()? else {
+                let Some((size, bytes, intrinsic_size)) = build()? else {
                     return Ok(None);
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_) | AtlasKey::SvgImage(..));
                 let tile =
                     self.backend
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
-                entry.insert(tile);
+                entry.insert((tile, intrinsic_size));
                 self.last_used
                     .insert((tile.texture_id, tile.tile_id), self.last_marked_draw);
-                Ok(Some(tile))
+                Ok(Some((tile, intrinsic_size)))
             }
         }
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
-        if let Some(tile) = self.tiles_by_key.remove(key) {
+        if let Some((tile, _)) = self.tiles_by_key.remove(key) {
             // A glyph run may still hold this tile, and its region can now go to another glyph.
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.generation = next_atlas_generation();
@@ -2335,7 +2385,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         let last_used = &mut self.last_used;
         let before = self.tiles_by_key.len();
         let mut removed_glyph = false;
-        self.tiles_by_key.retain(|key, tile| {
+        self.tiles_by_key.retain(|key, (tile, _)| {
             let id = (tile.texture_id, tile.tile_id);
             if predicate(key, last_used.get(&id).copied().unwrap_or_default()) {
                 removed_glyph |= matches!(key, AtlasKey::Glyph(_));
@@ -2435,6 +2485,14 @@ impl PlatformAtlas for HeadlessAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
         self.state.lock().get_or_insert_with(key, build)
+    }
+
+    fn get_or_insert_svg_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
+        self.state.lock().get_or_insert_svg_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {

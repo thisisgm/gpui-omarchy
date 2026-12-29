@@ -89,6 +89,8 @@ mod memory_tests;
 mod mirror;
 mod present;
 mod scene_snapshot;
+#[cfg(test)]
+mod svg_tests;
 mod text_fade;
 pub use present::PresentTransform;
 use present::PresentedHitbox;
@@ -1803,8 +1805,8 @@ impl WindowImageAtlasCache {
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
         let frame_count = data.frame_count();
-        let evict_when_inactive = params.svg_size.is_some()
-            || frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
+        let evict_when_inactive =
+            frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
         self.resident_tiles.insert(
             params,
             ResidentImageTile {
@@ -3015,7 +3017,6 @@ impl Window {
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
                                 }
-                                let _arena_scope = ElementArenaScope::enter(&cx.element_arena);
                                 window.draw(cx);
                                 window.advance_scene_animations(cx);
                                 window.present(cx);
@@ -5731,7 +5732,7 @@ impl Window {
                 let scale_factor = self.scale_factor;
                 self.sprite_atlas.remove_where(&mut |key| match key {
                     AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
-                    AtlasKey::Svg(_) => true,
+                    AtlasKey::Svg(_) | AtlasKey::SvgBytes(_) | AtlasKey::SvgExternal(_) => true,
                     AtlasKey::Image(_) | AtlasKey::SvgImage(..) => false,
                 });
                 self.sprite_atlas.take_glyphs_invalidated();
@@ -8112,21 +8113,25 @@ impl Window {
         let bounds = self.snap_bounds(bounds);
 
         let params = RenderSvgParams {
-            path: content.atlas_path(&path),
+            path: path.clone(),
             size: bounds.size.map(|pixels| {
                 DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32)
             }),
         };
+        let requested_size = params.size;
+        let key = match content {
+            crate::svg_renderer::SvgContent::Embedded => AtlasKey::Svg(params),
+            crate::svg_renderer::SvgContent::Bytes(_) => AtlasKey::SvgBytes(params),
+            crate::svg_renderer::SvgContent::Parsed(_) => AtlasKey::SvgExternal(params),
+        };
         let limit = self.sprite_atlas.max_texture_dimension();
         let renderer = &cx.svg_renderer;
-        let Some(tile) =
-            self.sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    renderer.with_svg(&path, content, |svg| {
-                        let (size, bytes) = svg.render_alpha_mask(params.size, limit)?;
-                        Ok((size, Cow::Owned(bytes)))
-                    })
-                })?
+        let Some((tile, intrinsic)) = self.sprite_atlas.get_or_insert_svg_with(key, &mut || {
+            renderer.with_svg(&path, content, |svg| {
+                let (size, bytes) = svg.render_alpha_mask(requested_size, limit)?;
+                Ok((size, Cow::Owned(bytes), svg.intrinsic_size()))
+            })
+        })?
         else {
             return Ok(());
         };
@@ -8134,14 +8139,18 @@ impl Window {
         let tile_size = tile.bounds.size;
         let mut display_size =
             tile_size.map(|side| ScaledPixels(side.0 as f32 / SMOOTH_SVG_SCALE_FACTOR));
-        if tile_size.width < params.size.width
-            && let Some(intrinsic) =
-                renderer.with_svg(&path, content, |svg| Ok(svg.intrinsic_size()))?
-        {
-            let width = bounds.size.width;
-            let height =
-                f64::from(width.0) * f64::from(intrinsic.height) / f64::from(intrinsic.width);
-            display_size = size(width, ScaledPixels(height as f32));
+        if tile_size.width < requested_size.width {
+            // A custom atlas can omit the size metadata. Built-in atlases always cache it.
+            let intrinsic = match intrinsic {
+                Some(size) => Some(size),
+                None => renderer.with_svg(&path, content, |svg| Ok(svg.intrinsic_size()))?,
+            };
+            if let Some(intrinsic) = intrinsic {
+                let width = bounds.size.width;
+                let height =
+                    f64::from(width.0) * f64::from(intrinsic.height) / f64::from(intrinsic.width);
+                display_size = size(width, ScaledPixels(height as f32));
+            }
         }
         let svg_bounds = Bounds::centered_at(bounds.center(), display_size);
         let final_bounds = svg_bounds
@@ -8211,6 +8220,9 @@ impl Window {
             image_id: data.id,
             frame_index,
         };
+        let svg_limit = data
+            .svg_display_size
+            .map(|_| self.sprite_atlas.max_texture_dimension());
         let svg_size = data.svg.as_ref().map(|_| {
             let size = self
                 .snap_bounds(image_bounds)
@@ -8218,7 +8230,7 @@ impl Window {
                 .map(|side| DevicePixels(side.0 as i32));
             crate::ParsedSvg::paint_raster_size(
                 size.map(|side| DevicePixels(side.0.max(1))),
-                self.sprite_atlas.max_texture_dimension(),
+                svg_limit.expect("vector images have a logical size"),
             )
         });
         let svg_tile = data.svg.as_ref().zip(svg_size).and_then(|(svg, size)| {
@@ -8237,13 +8249,7 @@ impl Window {
             let tile = self
                 .sprite_atlas
                 .get_or_insert_with(image.into(), &mut || {
-                    Ok(Some((
-                        data.size(frame_index),
-                        Cow::Borrowed(
-                            data.as_bytes(frame_index)
-                                .expect("It's the caller's job to pass a valid frame index"),
-                        ),
-                    )))
+                    Ok(Some(data.raster_for_atlas(frame_index, svg_limit)))
                 })?
                 .expect("Callback above only returns Some");
             (
