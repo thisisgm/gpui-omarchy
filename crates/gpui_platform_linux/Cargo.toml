@@ -59,7 +59,6 @@ x11 = [
     "as-raw-xcb-connection",
     "x11rb",
     "xkbcommon/x11",
-    "gpui/x11",
     "xim",
     "open",
 ]
@@ -91,11 +90,13 @@ oo7 = { workspace = true, optional = true, features = [
 calloop = "0.14.3"
 raw-window-handle.workspace = true
 
-# Display backends, which illumos doesn't support
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-# Used in both windowing options
+# Notifications can run without a display backend.
 ashpd = { workspace = true, optional = true }
-zruntime = { version = "0.2", features = ["helper"], optional = true }
+# Match the runtime used by ashpd's D-Bus connection.
+zruntime = { version = "0.3", features = ["helper"], optional = true }
+
+# Display backends, which illumos does not support.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 open = { version = "5.2.0", optional = true }
 xkbcommon = { workspace = true, optional = true }
 

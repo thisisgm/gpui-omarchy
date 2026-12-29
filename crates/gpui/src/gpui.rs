@@ -84,6 +84,7 @@ mod hot_reload;
     target_os = "windows",
     target_os = "linux",
     target_os = "freebsd",
+    target_os = "illumos",
     target_family = "wasm",
     feature = "test-support",
     feature = "bench-support"
@@ -122,6 +123,7 @@ pub mod private {
     target_os = "windows",
     target_os = "linux",
     target_os = "freebsd",
+    target_os = "illumos",
     target_family = "wasm"
 ))]
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};

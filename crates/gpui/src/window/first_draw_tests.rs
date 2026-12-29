@@ -224,6 +224,30 @@ fn a_window_that_sizes_itself_is_first_presented_at_that_size(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn setting_bounds_in_first_render_holds_the_first_present(cx: &mut TestAppContext) {
+    let fitted = size(px(320.), px(240.));
+    let opened = open(
+        cx,
+        true,
+        |_, _| {},
+        move |renders, window, _| {
+            if renders == 1 {
+                window.set_bounds(Bounds::new(Point::default(), fitted), None);
+            }
+        },
+    );
+    opened.request_frame(cx);
+    assert_eq!(opened.renders(), [REQUESTED]);
+    assert_eq!(opened.presents(cx), 0, "the old size must not be presented");
+    assert!(cx.test_window(opened.window.into()).frame_scheduled());
+
+    cx.run_until_parked();
+    opened.request_frame(cx);
+    assert_eq!(opened.renders(), [REQUESTED, fitted]);
+    assert_eq!(opened.presents(cx), 1);
+}
+
+#[gpui::test]
 fn a_resize_the_platform_ignores_holds_only_one_frame(cx: &mut TestAppContext) {
     let opened = open(
         cx,

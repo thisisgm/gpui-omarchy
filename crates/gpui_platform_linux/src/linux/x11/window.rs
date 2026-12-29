@@ -24,7 +24,9 @@ use x11rb::{
     protocol::{
         shape, sync,
         xinput::{self, ConnectionExt as _},
-        xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
+        xproto::{
+            self, ClientMessageEvent, ConnectionExt, GetGeometryReply, TranslateCoordinatesReply,
+        },
     },
     wrapper::ConnectionExt as _,
     xcb_ffi::XCBConnection,
@@ -98,11 +100,10 @@ x11rb::atom_manager! {
     }
 }
 
-fn query_render_extent(
-    xcb: &Arc<XCBConnection>,
-    x_window: xproto::Window,
+fn render_extent_from_geometry(
+    geometry: Result<Cookie<'_, XCBConnection, GetGeometryReply>, ConnectionError>,
 ) -> anyhow::Result<Size<DevicePixels>> {
-    let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
+    let reply = get_reply(|| "X11 GetGeometry failed.", geometry)?;
     Ok(Size {
         width: DevicePixels(reply.width as i32),
         height: DevicePixels(reply.height as i32),
@@ -270,7 +271,7 @@ pub struct Callbacks {
     input: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
     visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
-    hovered_status_change: Option<Box<dyn FnMut(bool)>>,
+    hovered_status_change: Option<Box<dyn FnMut(gpui::PointerHoverChange)>>,
     resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved: Option<Box<dyn FnMut()>>,
     should_close: Option<Box<dyn FnMut() -> bool>>,
@@ -818,7 +819,7 @@ impl X11WindowState {
                 let config = WgpuSurfaceConfig {
                     // Note: this has to be done after the GPU init, or otherwise
                     // the sizes are immediately invalidated.
-                    size: query_render_extent(xcb, x_window)?,
+                    size: render_extent_from_geometry(xcb.as_ref().get_geometry(x_window))?,
                     // We set it to transparent by default, even if we have client-side
                     // decorations, since those seem to work on X11 even without `true` here.
                     // If the window appearance changes, then the renderer will get updated
@@ -1358,18 +1359,14 @@ impl X11WindowStatePtr {
                 || bounds.size.height != state.bounds.size.height;
             let previous_origin = state.bounds.origin;
 
-            if is_synthetic {
-                // Per ICCCM section 4.1.5, synthetic ConfigureNotify events carry root-relative
-                // coordinates directly.
-                state.bounds.origin = bounds.origin;
-            } else {
-                // Real server ConfigureNotify coordinates are parent-relative (frame-relative
-                // under a reparenting WM), so translate `(0, 0)` to root coordinates.
-                match get_reply(
-                    || "X11 TranslateCoordinates failed.",
-                    self.xcb
-                        .translate_coordinates(self.x_window, state.x_root_window, 0, 0),
-                ) {
+            // Real notifications are parent-relative. Send both requests before waiting for replies.
+            let translation = (!is_synthetic).then(|| {
+                self.xcb
+                    .translate_coordinates(self.x_window, state.x_root_window, 0, 0)
+            });
+            let geometry = self.xcb.as_ref().get_geometry(self.x_window);
+            if let Some(translation) = translation {
+                match get_reply(|| "X11 TranslateCoordinates failed.", translation) {
                     Ok(reply) => {
                         state.bounds.origin = Point::new(
                             px(reply.dst_x as f32 / state.scale_factor),
@@ -1380,12 +1377,15 @@ impl X11WindowStatePtr {
                         log::debug!("X11 TranslateCoordinates failed on ConfigureNotify: {error}");
                     }
                 }
+            } else {
+                // Synthetic notifications carry root-relative coordinates (ICCCM 4.1.5).
+                state.bounds.origin = bounds.origin;
             }
             state.bounds.size = bounds.size;
 
             let did_move = state.bounds.origin != previous_origin;
 
-            let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
+            let gpu_size = render_extent_from_geometry(geometry)?;
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
             }
@@ -1448,10 +1448,10 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn set_hovered(&self, focus: bool) {
+    pub fn set_hovered(&self, change: gpui::PointerHoverChange) {
         let callback = self.callbacks.borrow_mut().hovered_status_change.take();
         if let Some(mut fun) = callback {
-            fun(focus);
+            fun(change);
             self.callbacks.borrow_mut().hovered_status_change = Some(fun);
         }
     }
@@ -1917,7 +1917,13 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().visibility_change = Some(callback);
     }
 
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+    fn on_hover_status_change(&self, mut callback: Box<dyn FnMut(bool)>) {
+        self.on_pointer_hover_change(Box::new(move |change| {
+            callback(matches!(change, gpui::PointerHoverChange::Entered(_)));
+        }));
+    }
+
+    fn on_pointer_hover_change(&self, callback: Box<dyn FnMut(gpui::PointerHoverChange)>) {
         self.0.callbacks.borrow_mut().hovered_status_change = Some(callback);
     }
 

@@ -1,6 +1,6 @@
 use gpui::{PlatformKeyboardLayout, SharedString};
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(feature = "x11")]
 pub(crate) enum ImeInput {
     InsertText(String),
     CommitOnPointerPress(String),
@@ -9,7 +9,7 @@ pub(crate) enum ImeInput {
     DeleteText,
 }
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(feature = "x11")]
 impl ImeInput {
     pub(crate) fn dispatch(self, handler: &mut gpui::PlatformInputHandler) {
         match self {

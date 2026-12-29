@@ -133,7 +133,7 @@ impl SeatHost for WaylandClientStatePtr {
                         pressed_button,
                         modifiers,
                     }));
-                    window.set_hovered(false);
+                    window.set_hovered(gpui::PointerHoverChange::Exited);
                 }
             }
         }

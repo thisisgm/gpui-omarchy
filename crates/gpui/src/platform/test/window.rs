@@ -46,6 +46,7 @@ pub(crate) struct TestWindowState {
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
+    activation_modifiers: (crate::Modifiers, crate::Capslock),
     subpixel_rendering_supported: bool,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
@@ -173,6 +174,7 @@ impl TestWindow {
             hit_test_window_control_callback: None,
             input_callback: None,
             active_status_change_callback: None,
+            activation_modifiers: Default::default(),
             subpixel_rendering_supported: false,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
@@ -478,6 +480,26 @@ impl TestWindow {
         self.0.lock().active_status_change_callback = Some(callback);
     }
 
+    /// Delivers the native keyboard snapshot before notifying GPUI about focus.
+    pub fn simulate_activation_with_modifiers(
+        &self,
+        active: bool,
+        modifiers: crate::Modifiers,
+        capslock: crate::Capslock,
+    ) {
+        self.0.lock().activation_modifiers = (modifiers, capslock);
+        self.simulate_active_status_change(active);
+    }
+
+    /// Delivers a native hover transition independently of the input callback.
+    pub fn simulate_hover_status_change(&self, hovered: bool) {
+        let callback = self.0.lock().hover_status_change_callback.take();
+        if let Some(mut callback) = callback {
+            callback(hovered);
+            self.0.lock().hover_status_change_callback = Some(callback);
+        }
+    }
+
     pub fn simulate_appearance_change(&self, appearance: WindowAppearance) {
         let mut lock = self.0.lock();
         lock.appearance = appearance;
@@ -738,11 +760,11 @@ impl PlatformWindow for TestWindow {
     }
 
     fn modifiers(&self) -> crate::Modifiers {
-        crate::Modifiers::default()
+        self.0.lock().activation_modifiers.0
     }
 
     fn capslock(&self) -> crate::Capslock {
-        crate::Capslock::default()
+        self.0.lock().activation_modifiers.1
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {

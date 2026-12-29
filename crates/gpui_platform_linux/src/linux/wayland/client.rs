@@ -2725,6 +2725,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     mods_locked,
                     group,
                 ) else {
+                    drop(state);
+                    if let Some(focused_window) = focused_window {
+                        focused_window.set_focused(true);
+                    }
                     return;
                 };
                 state.modifiers = modifiers;
@@ -3124,7 +3128,7 @@ impl WaylandClientStatePtr {
                     }
                     let modifiers = state.modifiers;
                     drop(state);
-                    window.set_hovered(true);
+                    window.set_hovered(gpui::PointerHoverChange::Entered(Some(position)));
                     // No Motion follows Enter unless the pointer keeps moving, so synthesize
                     // a MouseMove to establish hover at the entry position.
                     window.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
@@ -3149,7 +3153,7 @@ impl WaylandClientStatePtr {
 
                     drop(state);
                     focused_window.handle_input(input);
-                    focused_window.set_hovered(false);
+                    focused_window.set_hovered(gpui::PointerHoverChange::Exited);
                 }
             }
             wl_pointer::Event::Motion {

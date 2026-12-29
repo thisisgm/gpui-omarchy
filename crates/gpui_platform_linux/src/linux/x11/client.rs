@@ -1598,7 +1598,9 @@ impl X11Client {
             }
             Event::XinputEnter(event) if event.mode == xinput::NotifyMode::NORMAL => {
                 let window = self.get_window(event.event)?;
-                window.set_hovered(true);
+                let position =
+                    xi2_position(event.event_x, event.event_y, self.0.borrow().scale_factor);
+                window.set_hovered(gpui::PointerHoverChange::Entered(Some(position)));
                 let mut state = self.0.borrow_mut();
                 state.mouse_focused_window = Some(event.event);
                 state.restore_cursor_after_hide();
@@ -1621,7 +1623,7 @@ impl X11Client {
                     position,
                     modifiers,
                 }));
-                window.set_hovered(false);
+                window.set_hovered(gpui::PointerHoverChange::Exited);
             }
             Event::XinputHierarchy(event) => {
                 let mut state = self.0.borrow_mut();

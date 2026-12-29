@@ -3,8 +3,6 @@ mod pointer;
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-use crate::WindowDecorations;
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
@@ -20,15 +18,16 @@ use crate::{
     Keystroke, KeystrokeEvent, LayoutId, LineLayout, LineLayoutIndex, Modifiers,
     ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent,
     PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, PresentedFrames, Primitive,
-    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
-    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
-    TabStopMap, Task, TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
-    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
-    WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
+    PlatformInputHandler, PlatformWindow, Point, PointerHoverChange, PolychromeSprite,
+    PresentedFrames, Primitive, Priority, PromptButton, PromptLevel, Quad, Render,
+    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
+    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, Subscription, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility, point,
     prelude::*,
     px, rems,
     rest::{BufferMarks, Rest, TrimBuffer, TrimLevel},
@@ -2450,6 +2449,7 @@ impl Window {
             cx.background_executor().now(),
         )));
 
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         platform_window.request_decorations(window_decorations);
         platform_window.set_background_appearance(window_background);
 
@@ -3051,18 +3051,23 @@ impl Window {
                     .log_err();
             }
         }));
-        platform_window.on_hover_status_change(Box::new({
+        platform_window.on_pointer_hover_change(Box::new({
             let mut cx = cx.to_async();
-            move |active| {
+            move |change| {
                 handle
                     .update(&mut cx, |_, window, _| {
-                        window.hovered.set(active);
-                        // A mouse move doesn't always follow when the pointer
-                        // enters. Leaving is handled by `MouseExited`.
-                        if active {
-                            window
-                                .pointer
-                                .move_to(window.platform_window.mouse_position());
+                        window
+                            .hovered
+                            .set(matches!(change, PointerHoverChange::Entered(_)));
+                        match change {
+                            PointerHoverChange::Entered(position) => window.pointer.move_to(
+                                position.unwrap_or_else(|| window.platform_window.mouse_position()),
+                            ),
+                            PointerHoverChange::Exited if window.held_drag_exit.is_none() => {
+                                // A modal child can block MouseExited while hover status still changes.
+                                window.clear_pointer_hover();
+                            }
+                            PointerHoverChange::Exited | PointerHoverChange::ExitPending => {}
                         }
                         window.refresh();
                     })
@@ -4424,6 +4429,7 @@ impl Window {
     /// (such as Wayland, web, and iOS) delegate to [`Self::resize`] when not
     /// fullscreen, which may itself be a no-op (for example on iOS).
     pub fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        self.resize_requested |= bounds.size != self.bounds().size;
         self.platform_window.set_bounds(bounds, display_id);
     }
 
@@ -9138,6 +9144,14 @@ impl Window {
         result
     }
 
+    fn clear_pointer_hover(&mut self) -> bool {
+        let left = self.pointer.leave();
+        if left {
+            self.mouse_hit_test = HitTest::default();
+        }
+        left
+    }
+
     #[profiling::function]
     fn dispatch_input(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         // The pointer leave a platform drag causes in its source window is not the drag leaving (FileDropEvent::Exited is).
@@ -9353,8 +9367,7 @@ impl Window {
         }
         self.platform_drag_id = outer_platform_drag_id;
         // Exit listeners only run on hovered elements, so clear the hover after them.
-        if pointer_left && self.pointer.leave() {
-            self.mouse_hit_test = HitTest::default();
+        if pointer_left && self.clear_pointer_hover() {
             self.refresh();
         }
         if let PlatformInput::LongPress(long_press) = &event {

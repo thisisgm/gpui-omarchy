@@ -40,12 +40,12 @@ use crate::linux::{
 use gpui::{
     ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, ClipboardKind, CursorStyle,
     ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout,
-    WindowParams, WindowingModes, WindowingRequest,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
+    RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes,
+    WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{Pixels, Point, WindowVisibility, px};
+use gpui::{Pixels, PlatformKeyboardMapper, Point, WindowVisibility, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -56,7 +56,6 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
 pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
-#[cfg(feature = "credentials")]
 #[cfg(feature = "credentials")]
 const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
 
@@ -2567,7 +2566,6 @@ mod tests {
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
-    #[cfg(any(feature = "wayland", feature = "x11"))]
     fn xkb_state(layout: &str, shift: bool) -> State {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let keymap = xkb::Keymap::new_from_names(
@@ -2638,6 +2636,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
     fn test_is_within_click_distance() {
         let zero = Point::new(px(0.0), px(0.0));

@@ -1138,6 +1138,17 @@ pub struct A11yCallbacks {
 /// Receives an input event and its optional wrapping device timestamp in milliseconds.
 pub type TimestampedInputCallback = dyn FnMut(PlatformInput, Option<u32>) -> DispatchEventResult;
 
+/// A platform hover transition. Coordinates, when supplied, come from the enter event.
+#[derive(Clone, Copy, Debug)]
+pub enum PointerHoverChange {
+    /// The pointer is inside the window.
+    Entered(Option<Point<Pixels>>),
+    /// The pointer has left and the platform has finished delivering input for that exit.
+    Exited,
+    /// The platform clears its hover flag before dispatching the corresponding mouse exit.
+    ExitPending,
+}
+
 /// The source of a platform frame request's timestamp.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum FrameRequestSource {
@@ -1563,6 +1574,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// of any window update.
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
+    /// Registers hover changes with the enter position when the platform has it.
+    fn on_pointer_hover_change(&self, mut callback: Box<dyn FnMut(PointerHoverChange)>) {
+        self.on_hover_status_change(Box::new(move |hovered| {
+            callback(if hovered {
+                PointerHoverChange::Entered(None)
+            } else {
+                PointerHoverChange::Exited
+            });
+        }));
+    }
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>);
     fn on_moved(&self, callback: Box<dyn FnMut()>);
     /// Registers the callback invoked when the window moves to another

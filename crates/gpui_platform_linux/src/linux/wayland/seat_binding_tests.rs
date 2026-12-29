@@ -1047,3 +1047,292 @@ fn removing_the_bound_seat_cancels_a_pending_incoming_drop() {
     assert!(state.drag.offer.is_none());
     assert!(!state.drag.dropped);
 }
+
+fn open_mock_toplevel(
+    connection: &WaylandConnection,
+    handle: AnyWindowHandle,
+    kind: WindowKind,
+) -> (Box<dyn PlatformWindow>, WaylandWindowStatePtr) {
+    let platform_window = connection
+        .open_window(
+            handle,
+            WindowParams {
+                window_bounds: gpui::WindowBounds::Windowed(Bounds::new(
+                    Point::default(),
+                    size(px(240.), px(180.)),
+                )),
+                titlebar: Some(gpui::TitlebarOptions::default()),
+                kind,
+                is_movable: true,
+                app_owns_titlebar_drag: false,
+                is_resizable: true,
+                is_minimizable: true,
+                focus: false,
+                show: true,
+                icon: None,
+                display_id: None,
+                app_id: None,
+                window_min_size: None,
+                window_background: gpui::WindowBackgroundAppearance::Opaque,
+                window_decorations: gpui::WindowDecorations::Client,
+            },
+        )
+        .expect("open Wayland window without a renderer");
+    let native = connection
+        .0
+        .borrow()
+        .windows
+        .values()
+        .find(|window| window.handle() == handle)
+        .unwrap()
+        .clone();
+    (platform_window, native)
+}
+
+fn send_keyboard_enter(compositor: &MockCompositor, surface: u32) {
+    compositor.send_device_event(
+        1,
+        SeatDevice::Keyboard,
+        wl_keyboard::EVT_ENTER_OPCODE,
+        &[1, surface, 0],
+    );
+}
+
+fn send_modifiers(compositor: &MockCompositor, depressed: u32) {
+    compositor.send_device_event(
+        1,
+        SeatDevice::Keyboard,
+        wl_keyboard::EVT_MODIFIERS_OPCODE,
+        &[2, depressed, 0, 0, 0],
+    );
+}
+
+fn check_keyboard_enter(cx: &mut gpui::TestAppContext, with_keymap: bool) {
+    let mut globals = required_non_seat_globals();
+    globals.push(seat_global(1, 9, wl_seat::Capability::Keyboard));
+    let (compositor, mut event_loop, connection) = attach_mock(globals).expect("attach");
+    let window = cx.add_window(|_, _| gpui::Empty);
+    let native = cx.test_window(window.into());
+    let (platform_window, wayland_window) =
+        open_mock_toplevel(&connection, window.into(), WindowKind::Normal);
+    let surface = wayland_window.surface().id().protocol_id();
+
+    let shift_mask = if with_keymap {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "pc105",
+            "us",
+            "",
+            None,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        connection.0.borrow_mut().keymap_state = Some(xkb::State::new(&keymap));
+        1 << keymap.mod_get_index(xkb::MOD_NAME_SHIFT)
+    } else {
+        assert!(connection.0.borrow().keymap_state.is_none());
+        1
+    };
+
+    let transitions = Rc::new(RefCell::new(Vec::new()));
+    platform_window.on_active_status_change(Box::new({
+        let transitions = transitions.clone();
+        let connection = Rc::downgrade(&connection.0);
+        let native = native.clone();
+        move |active| {
+            let connection = connection.upgrade().unwrap();
+            let state = connection.borrow();
+            let modifiers = state.modifiers;
+            let capslock = state.capslock;
+            drop(state);
+            transitions.borrow_mut().push((active, modifiers));
+            native.simulate_activation_with_modifiers(active, modifiers, capslock);
+        }
+    }));
+    let snapshots = Rc::new(RefCell::new(Vec::new()));
+    platform_window.on_input(Box::new({
+        let snapshots = snapshots.clone();
+        let mut native = native;
+        let transitions = transitions.clone();
+        move |input| {
+            let PlatformInput::ModifiersChanged(snapshot) = &input else {
+                panic!("unexpected Wayland input during keyboard activation");
+            };
+            assert_eq!(
+                transitions.borrow().len(),
+                1,
+                "activate before delivering modifiers"
+            );
+            snapshots.borrow_mut().push(snapshot.modifiers);
+            native.simulate_input(input);
+            Default::default()
+        }
+    }));
+    let taps = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = cx.update(|cx| {
+        let taps = taps.clone();
+        cx.observe_keystrokes(move |event, _, _| taps.borrow_mut().push(event.keystroke.clone()))
+    });
+
+    send_keyboard_enter(&compositor, surface);
+    sync_and_pump(&connection, &mut event_loop);
+    assert!(
+        transitions.borrow().is_empty(),
+        "wait for the enter snapshot"
+    );
+
+    send_modifiers(&compositor, shift_mask);
+    sync_and_pump(&connection, &mut event_loop);
+    let modifiers = if with_keymap {
+        Modifiers::shift()
+    } else {
+        Modifiers::default()
+    };
+    assert_eq!(*transitions.borrow(), [(true, modifiers)]);
+    assert!(platform_window.is_active());
+    assert_eq!(
+        window
+            .update(cx, |_, window, _| window.modifiers())
+            .unwrap(),
+        modifiers
+    );
+
+    send_modifiers(&compositor, 0);
+    sync_and_pump(&connection, &mut event_loop);
+    assert!(
+        taps.borrow().is_empty(),
+        "a modifier held on enter is not a tap"
+    );
+    if with_keymap {
+        assert_eq!(
+            *snapshots.borrow(),
+            [Modifiers::shift(), Modifiers::default()]
+        );
+    } else {
+        assert!(snapshots.borrow().is_empty());
+    }
+
+    compositor.send_device_event(
+        1,
+        SeatDevice::Keyboard,
+        wl_keyboard::EVT_LEAVE_OPCODE,
+        &[3, surface],
+    );
+    sync_and_pump(&connection, &mut event_loop);
+    assert!(!platform_window.is_active());
+    assert_eq!(
+        *transitions.borrow(),
+        [(true, modifiers), (false, Modifiers::default())]
+    );
+}
+
+#[gpui::test]
+fn keyboard_enter_activates_without_an_initial_keymap(cx: &mut gpui::TestAppContext) {
+    check_keyboard_enter(cx, false);
+}
+
+#[gpui::test]
+fn keyboard_enter_activates_with_the_held_modifier_snapshot(cx: &mut gpui::TestAppContext) {
+    check_keyboard_enter(cx, true);
+}
+
+struct ParentHover {
+    hovered: Rc<Cell<bool>>,
+}
+
+impl gpui::Render for ParentHover {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::prelude::*;
+
+        let hovered = self.hovered.clone();
+        gpui::div()
+            .id("parent-hitbox")
+            .size(px(100.))
+            .on_hover(move |value, _, _| hovered.set(*value))
+    }
+}
+
+#[gpui::test]
+fn modal_parent_loses_hover_even_when_pointer_exit_is_filtered(cx: &mut gpui::TestAppContext) {
+    let caps = wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer;
+    let mut globals = required_non_seat_globals();
+    globals.push(seat_global(1, 9, caps));
+    let (compositor, mut event_loop, connection) = attach_mock(globals).expect("attach");
+    let hovered = Rc::new(Cell::new(false));
+    let parent = cx.add_window(|_, _| ParentHover {
+        hovered: hovered.clone(),
+    });
+    let child = cx.add_window(|_, _| gpui::Empty);
+    let (platform_parent, wayland_parent) =
+        open_mock_toplevel(&connection, parent.into(), WindowKind::Normal);
+    let surface = wayland_parent.surface().id().protocol_id();
+    let native = cx.test_window(parent.into());
+    platform_parent.on_hover_status_change(Box::new({
+        let native = native.clone();
+        move |hovered| native.simulate_hover_status_change(hovered)
+    }));
+    let inputs = Rc::new(Cell::new(0));
+    platform_parent.on_input(Box::new({
+        let inputs = inputs.clone();
+        let mut native = native;
+        move |input| {
+            inputs.update(|count| count + 1);
+            native.simulate_input(input);
+            Default::default()
+        }
+    }));
+
+    send_keyboard_enter(&compositor, surface);
+    sync_and_pump(&connection, &mut event_loop);
+    let (platform_child, _) = open_mock_toplevel(&connection, child.into(), WindowKind::Dialog);
+    assert!(wayland_parent.is_blocked());
+    let repaint = |cx: &mut gpui::TestAppContext| {
+        parent.update(cx, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+    };
+    compositor.send_device_event(
+        1,
+        SeatDevice::Pointer,
+        wl_pointer::EVT_ENTER_OPCODE,
+        &[4, surface, 0, 0],
+    );
+    sync_and_pump(&connection, &mut event_loop);
+    repaint(cx);
+    assert!(
+        hovered.get(),
+        "the parent hitbox is hovered before the pointer leaves"
+    );
+
+    compositor.send_device_event(
+        1,
+        SeatDevice::Pointer,
+        wl_pointer::EVT_LEAVE_OPCODE,
+        &[5, surface],
+    );
+    sync_and_pump(&connection, &mut event_loop);
+    assert_eq!(
+        inputs.get(),
+        0,
+        "the modal child blocks synthesized movement and pointer exit"
+    );
+    repaint(cx);
+    repaint(cx);
+    assert!(
+        !hovered.get(),
+        "a repaint must not hit-test the departed pointer"
+    );
+
+    drop(platform_child);
+    assert!(!wayland_parent.is_blocked());
+    repaint(cx);
+    assert!(
+        !hovered.get(),
+        "dismissing the dialog must not restore stale hover"
+    );
+}

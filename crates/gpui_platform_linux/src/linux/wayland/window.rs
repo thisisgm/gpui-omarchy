@@ -62,7 +62,7 @@ pub(crate) struct Callbacks {
     input: Option<Box<gpui::TimestampedInputCallback>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
     visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
-    hover_status_change: Option<Box<dyn FnMut(bool)>>,
+    hover_status_change: Option<Box<dyn FnMut(gpui::PointerHoverChange)>>,
     resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved: Option<Box<dyn FnMut()>>,
     display_changed: Option<Box<dyn FnMut()>>,
@@ -3401,10 +3401,10 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    pub fn set_hovered(&self, focus: bool) {
+    pub fn set_hovered(&self, change: gpui::PointerHoverChange) {
         let callback = self.callbacks.borrow_mut().hover_status_change.take();
         if let Some(mut fun) = callback {
-            fun(focus);
+            fun(change);
             self.callbacks.borrow_mut().hover_status_change = Some(fun);
         }
     }
@@ -3845,7 +3845,13 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().visibility_change = Some(callback);
     }
 
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+    fn on_hover_status_change(&self, mut callback: Box<dyn FnMut(bool)>) {
+        self.on_pointer_hover_change(Box::new(move |change| {
+            callback(matches!(change, gpui::PointerHoverChange::Entered(_)));
+        }));
+    }
+
+    fn on_pointer_hover_change(&self, callback: Box<dyn FnMut(gpui::PointerHoverChange)>) {
         self.0.callbacks.borrow_mut().hover_status_change = Some(callback);
     }
 
