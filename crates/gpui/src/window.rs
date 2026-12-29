@@ -119,7 +119,7 @@ pub use native_view::{NativeView, NativeViewId};
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
-use self::mirror::{Mirror, MirrorUnit};
+use self::mirror::{Mirror, MirrorUnit, PresentedRawMask};
 use self::mirror_coordinates::MirrorCapture;
 use self::mirror_input::MirrorInput;
 use self::mirror_quad::MirrorQuad;
@@ -1509,7 +1509,7 @@ pub(crate) struct PointerFrame {
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     present_listeners: FxHashMap<usize, PresentMap>,
     presented_hitboxes: FxHashMap<HitboxId, PresentedHitbox>,
-    presented_raw_masks: Vec<Bounds<Pixels>>,
+    presented_raw_masks: Vec<PresentedRawMask>,
     text_tooltip_hitboxes: FxHashMap<HitboxId, usize>,
     pub(crate) hitboxes: Vec<Hitbox>,
     inert_hitboxes: FxHashSet<HitboxId>,
@@ -6995,7 +6995,8 @@ impl Window {
             if let Some(scope) = &mut self.present_scope {
                 scope.clip = scope.visible_bounds(self.mirror.bounds(mask.bounds));
             }
-            self.mirror.push_mask(mask.bounds);
+            self.mirror
+                .push_mask(mask.bounds, previous_present.map(|scope| scope.map));
             let mask = mask.intersect(&self.content_mask());
             self.content_mask_stack.push(mask);
             let result = f(self);

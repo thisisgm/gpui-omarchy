@@ -365,6 +365,7 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
         node_id: DispatchNodeId,
         mirror_hitbox_start: usize,
         mirror_hitbox_end: usize,
+        mirror_mask_depth: usize,
         a11y_node_id: Option<accesskit::NodeId>,
         a11y_node_index: Option<usize>,
         global_id: Option<GlobalElementId>,
@@ -498,6 +499,7 @@ impl<E: Element> Drawable<E> {
 
                 let node_id = window.next_frame.dispatch_tree.push_node();
                 let mirror_hitbox_start = window.next_frame.pointer.hitboxes.len();
+                let mirror_mask_depth = window.mirror_mask_depth();
                 if !self.element.is_translation_safe() {
                     window.record_non_translatable_prepaint();
                 }
@@ -563,6 +565,7 @@ impl<E: Element> Drawable<E> {
                     node_id,
                     mirror_hitbox_start,
                     mirror_hitbox_end: window.next_frame.pointer.hitboxes.len(),
+                    mirror_mask_depth,
                     a11y_node_id,
                     a11y_node_index,
                     global_id,
@@ -586,6 +589,7 @@ impl<E: Element> Drawable<E> {
                 node_id,
                 mirror_hitbox_start,
                 mirror_hitbox_end,
+                mirror_mask_depth,
                 a11y_node_id,
                 a11y_node_index,
                 global_id,
@@ -610,17 +614,21 @@ impl<E: Element> Drawable<E> {
                 }
 
                 window.next_frame.dispatch_tree.set_active_node(node_id);
-                window.with_mirror_hitbox_range(mirror_hitbox_start..mirror_hitbox_end, |window| {
-                    self.element.paint(
-                        global_id.as_ref(),
-                        inspector_id.as_ref(),
-                        bounds,
-                        &mut request_layout,
-                        &mut prepaint,
-                        window,
-                        cx,
-                    );
-                });
+                window.with_mirror_hitbox_range(
+                    mirror_hitbox_start..mirror_hitbox_end,
+                    mirror_mask_depth,
+                    |window| {
+                        self.element.paint(
+                            global_id.as_ref(),
+                            inspector_id.as_ref(),
+                            bounds,
+                            &mut request_layout,
+                            &mut prepaint,
+                            window,
+                            cx,
+                        );
+                    },
+                );
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();

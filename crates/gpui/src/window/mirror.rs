@@ -1,4 +1,5 @@
 //! Qt's `LayoutMirroring` for a window: layout stays logical, paint and pointer reflect, and a unit (a text line or an unmirrored region) moves whole.
+use super::PresentMap;
 use crate::{
     Background, BackgroundTag, Bounds, ContentMask, Corners, Edges, Pixels, Point, Primitive, Quad,
     ScaledPixels, ScrollDelta, Size, TransformationMatrix, Underline, point, px,
@@ -27,8 +28,14 @@ impl MirrorUnit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct PresentedRawMask {
+    pub(super) raw: Bounds<Pixels>,
+    pub(super) map: Option<PresentMap>,
+}
+
 struct MirrorMask {
-    raw: Bounds<Pixels>,
+    raw: PresentedRawMask,
     physical: Bounds<Pixels>,
 }
 
@@ -41,6 +48,8 @@ pub(crate) struct Mirror {
     pub(crate) scope: Option<usize>,
     pub(crate) hitbox_start: usize,
     pub(crate) hitbox_end: usize,
+    /// The current element's mask stack depths at prepaint and paint entry.
+    pub(super) mask_depths: (usize, usize),
     viewport: Size<Pixels>,
     scale: f32,
 }
@@ -55,6 +64,7 @@ impl Mirror {
         self.scope = None;
         self.hitbox_start = 0;
         self.hitbox_end = 0;
+        self.mask_depths = (0, 0);
     }
 
     fn round(&self, value: Pixels) -> Pixels {
@@ -110,11 +120,11 @@ impl Mirror {
         }
     }
 
-    pub(crate) fn push_mask(&mut self, logical: Bounds<Pixels>) {
+    pub(super) fn push_mask(&mut self, logical: Bounds<Pixels>, map: Option<PresentMap>) {
         if self.enabled {
             let physical = self.bounds(logical).intersect(&self.mask());
             self.masks.push(MirrorMask {
-                raw: logical,
+                raw: PresentedRawMask { raw: logical, map },
                 physical,
             });
         }
@@ -126,7 +136,11 @@ impl Mirror {
         }
     }
 
-    pub(crate) fn raw_masks(&self) -> impl Iterator<Item = Bounds<Pixels>> + '_ {
+    pub(super) fn raw_mask_depth(&self) -> usize {
+        self.masks.len()
+    }
+
+    pub(super) fn raw_masks(&self) -> impl Iterator<Item = PresentedRawMask> + '_ {
         self.masks.iter().map(|mask| mask.raw)
     }
 

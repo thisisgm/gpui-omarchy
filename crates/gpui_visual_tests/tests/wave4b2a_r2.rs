@@ -1748,20 +1748,8 @@ fn check_direct_canvas_mask(
     });
 
     let image = harness.screenshot();
-    let (mut missed, mut outside) = (0, 0);
-    for (x, y, pixel) in image.enumerate_pixels() {
-        let green = pixel.0[..3] == [0, 255, 0];
-        assert_eq!(
-            green,
-            green_x.contains(&x) && green_y.contains(&y),
-            "unexpected paint at ({x}, {y})"
-        );
-        let before = hits.get();
-        dispatch_click(&mut harness, x as f32 + 0.5, y as f32 + 0.5);
-        let clicked = hits.get() != before;
-        missed += usize::from(green && !clicked);
-        outside += usize::from(!green && clicked);
-    }
+    assert_green_rect(&image, &green_x, &green_y);
+    let (_, missed, outside) = sweep_green_hits(&mut harness, &hits, &image, dispatch_click);
     println!(
         "Direct canvas at x={left}: {} hits, {missed} missed, {outside} outside hits",
         hits.get()
@@ -1771,6 +1759,334 @@ fn check_direct_canvas_mask(
         (0, 0),
         "direct canvas hit bounds differ from paint"
     );
+}
+
+#[test]
+fn round5_nested_mask_zoom() {
+    check_nested_mask(Some(2.), false, 80..240, 48..96);
+}
+
+#[test]
+fn round5_nested_mask_without_zoom() {
+    check_nested_mask(None, false, 80..160, 48..96);
+}
+
+#[test]
+fn round5_nested_mask_identity() {
+    check_nested_mask(Some(1.25), false, 100..200, 60..96);
+}
+
+#[test]
+fn round5_nested_mask_before_presentation() {
+    check_nested_mask(Some(1.25), true, 100..200, 60..120);
+}
+
+fn check_nested_mask(
+    zoom: Option<f32>,
+    mask_before_presentation: bool,
+    green_x: Range<u32>,
+    green_y: Range<u32>,
+) {
+    fn under_local_mask<R>(
+        window: &mut Window,
+        origin: Point<Pixels>,
+        scale: f32,
+        f: impl FnOnce(&mut Window) -> R,
+    ) -> R {
+        let mask = ContentMask {
+            bounds: Bounds::new(point(px(100.), px(60.)), size(px(100.), px(60.))),
+        };
+        window.with_present_transform(PresentTransform { scale, origin }, |window| {
+            window.with_content_mask(Some(mask), |window| {
+                window.with_present_transform(
+                    PresentTransform {
+                        scale: scale.recip(),
+                        origin,
+                    },
+                    f,
+                )
+            })
+        })
+    }
+
+    let hits = Rc::new(Cell::new(0));
+    let clicks = hits.clone();
+    let origin = if zoom == Some(2.) {
+        point(px(100.), px(60.))
+    } else {
+        Point::default()
+    };
+    let scale = zoom.unwrap_or(1.);
+    let outer = Some(ContentMask {
+        bounds: Bounds::new(point(px(0.), px(60.)), size(px(200.), px(60.))),
+    });
+    let presentation = PresentTransform {
+        scale: 0.8,
+        origin: Point::default(),
+    };
+    let mut harness = Harness::new(300., 200., move |window, _| {
+        window.set_layout_mirrored(true);
+        let clicks = clicks.clone();
+        let outer = if mask_before_presentation {
+            None
+        } else {
+            outer
+        };
+        let region = canvas(
+            move |bounds, window, _| {
+                let insert =
+                    |window: &mut Window| window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                if mask_before_presentation {
+                    // Push the same mask before any presentation scope exists.
+                    under_local_mask(window, origin, 1., |window| {
+                        window.with_present_transform(presentation, insert)
+                    })
+                } else {
+                    window.with_present_transform(presentation, |window| {
+                        window.with_content_mask(outer, |window| {
+                            under_local_mask(window, origin, scale, insert)
+                        })
+                    })
+                }
+            },
+            move |bounds, hitbox, window, _| {
+                window.with_present_transform(presentation, |window| {
+                    window.with_content_mask(outer, |window| {
+                        window.with_unmirrored(bounds, |window| {
+                            under_local_mask(window, origin, scale, |window| {
+                                window.paint_quad(fill(bounds, rgb(0x00ff00)));
+                            });
+                            window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                                if phase.bubble() && hitbox.is_hovered(window) {
+                                    clicks.set(clicks.get() + 1);
+                                }
+                            });
+                        });
+                    });
+                });
+            },
+        );
+        white_root().child(region.size_full()).into_any_element()
+    });
+    let image = harness.screenshot();
+    assert_green_rect(&image, &green_x, &green_y);
+    let painted = green_x.len() * green_y.len();
+    let (green, missed, outside) = sweep_green_hits(&mut harness, &hits, &image, dispatch_click);
+    println!(
+        "Nested mask {zoom:?}, before presentation {mask_before_presentation}: {} hits, {missed} missed, {outside} outside",
+        hits.get()
+    );
+    assert_eq!(
+        (green, hits.get(), missed, outside),
+        (painted, painted, 0, 0),
+        "nested mask hit bounds differ from paint"
+    );
+}
+
+fn unmirrored_child(mut child: AnyElement) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            child.prepaint_as_root(
+                bounds.origin,
+                bounds.size.map(AvailableSpace::Definite),
+                window,
+                cx,
+            );
+            child
+        },
+        |bounds, mut child, window, cx| {
+            window.with_unmirrored(bounds, |window| child.paint(window, cx));
+        },
+    )
+    .size_full()
+}
+
+fn green_target(hits: Rc<Cell<usize>>) -> Div {
+    div()
+        .size_full()
+        .bg(rgb(0x00ff00))
+        .on_mouse_down(MouseButton::Left, move |_, _, _| hits.set(hits.get() + 1))
+}
+
+#[test]
+fn round5_uniform_list_outside_unmirrored() {
+    check_uniform_list(false);
+}
+
+#[test]
+fn round5_uniform_list_inside_unmirrored() {
+    check_uniform_list(true);
+}
+
+fn check_uniform_list(list_inside: bool) {
+    let cases = [0.8, 1.25].map(|scale| {
+        let hits = Rc::new(Cell::new(0));
+        let clicks = hits.clone();
+        let mut harness = Harness::new(300., 200., move |window, _| {
+            window.set_layout_mirrored(true);
+            let clicks = clicks.clone();
+            let mut rows = uniform_list("rows", 5, move |range, _, _| {
+                range
+                    .map(|_| {
+                        let button = green_target(clicks.clone());
+                        let row = div().relative().w_full().h(px(30.));
+                        if list_inside {
+                            row.child(at(-30., 3., 160., 24.).child(button))
+                        } else {
+                            row.child(
+                                at(0., 0., 80., 30.).overflow_hidden().child(
+                                    at(0., 3., 160., 24.)
+                                        .child(unmirrored_child(button.into_any_element())),
+                                ),
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .size_full();
+            let list = if list_inside {
+                // The list still prepaints under its bounds when paint permits overflow.
+                rows.style().overflow.y = Some(Overflow::Visible);
+                let rows = rows.track_scroll(&UniformListScrollHandle::default());
+                unmirrored_child(rows.into_any_element()).into_any_element()
+            } else {
+                rows.into_any_element()
+            };
+            white_root()
+                .child(scaled(
+                    scale,
+                    div().size_full().child(at(40., 30., 120., 100.).child(list)),
+                ))
+                .into_any_element()
+        });
+        let image = harness.screenshot();
+        let (green, missed, outside) = sweep_green_hits(&mut harness, &hits, &image, dispatch_click);
+        println!(
+            "Uniform list inside {list_inside} at {scale}: {green} painted, {missed} missed, {outside} outside"
+        );
+        assert!(green > 1_000, "uniform list rows must paint");
+        (missed, outside)
+    });
+    assert_eq!(
+        cases,
+        [(0, 0); 2],
+        "uniform list hit bounds differ from paint"
+    );
+}
+
+#[test]
+fn round5_drag_over_outside_unmirrored() {
+    check_drag_over(false);
+}
+
+#[test]
+fn round5_drag_over_inside_unmirrored() {
+    check_drag_over(true);
+}
+
+fn check_drag_over(zone_inside: bool) {
+    let cases = [0.8, 1.25].map(|scale| {
+        let hits = Rc::new(Cell::new(0));
+        let clicks = hits.clone();
+        let mut harness = Harness::new(300., 200., move |window, _| {
+            window.set_layout_mirrored(true);
+            let target = green_target(clicks.clone());
+            let zone = if zone_inside {
+                at(10., 0., 120., 100.)
+                    .border_8()
+                    .border_color(rgb(BLUE))
+                    .child(at(-40., 8., 180., 50.).child(target))
+            } else {
+                at(40., 30., 120., 100.)
+                    .border_2()
+                    .border_color(transparent_black())
+                    .child(
+                        at(-60., 20., 160., 40.)
+                            .child(unmirrored_child(target.into_any_element())),
+                    )
+            }
+            .id("zone")
+            .overflow_hidden()
+            .drag_over::<u8>(|style, _, _, _| style.border_4().border_color(rgb(0x0000ff)))
+            .on_drop::<u8>(|_, _, _| ());
+            let body = if zone_inside {
+                at(30., 30., 180., 100.)
+                    .child(unmirrored_child(div().size_full().child(zone).into_any_element()))
+                    .into_any_element()
+            } else {
+                zone.into_any_element()
+            };
+            white_root()
+                .child(scaled(scale, div().size_full().child(body)))
+                .into_any_element()
+        });
+        let x = if zone_inside { 160. } else { 200. };
+        harness.move_pointer(x * scale, 80. * scale, false);
+        harness.window(|_, cx| {
+            let ghost = cx.new(|_| EmptyView);
+            cx.start_drag(1u8, ghost, Point::default(), None);
+        });
+        harness.draw();
+        let image = harness.screenshot();
+        assert!(
+            first_pixel(&image, 0x0000ff).is_some(),
+            "drag-over border must paint"
+        );
+        let (green, missed, outside) =
+            sweep_green_hits(&mut harness, &hits, &image, dispatch_drag_press);
+        harness.window(|window, cx| assert!(window.cancel_drag(cx)));
+        println!(
+            "Drag-over zone inside {zone_inside} at {scale}: {green} painted, {missed} missed, {outside} outside"
+        );
+        assert!(green > 1_000, "drag-over target must paint");
+        (missed, outside)
+    });
+    assert_eq!(cases, [(0, 0); 2], "drag-over hit bounds differ from paint");
+}
+
+fn dispatch_drag_press(harness: &mut Harness, x: f32, y: f32) {
+    // Keep the drag active and use the same painted frame throughout the sweep.
+    harness.window(|window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: point(px(x), px(y)),
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+    });
+}
+
+fn assert_green_rect(image: &RgbaImage, green_x: &Range<u32>, green_y: &Range<u32>) {
+    for (x, y, pixel) in image.enumerate_pixels() {
+        assert_eq!(
+            pixel.0[..3] == [0, 255, 0],
+            green_x.contains(&x) && green_y.contains(&y),
+            "unexpected paint at ({x}, {y})"
+        );
+    }
+}
+
+fn sweep_green_hits(
+    harness: &mut Harness,
+    hits: &Cell<usize>,
+    image: &RgbaImage,
+    mut press: impl FnMut(&mut Harness, f32, f32),
+) -> (usize, usize, usize) {
+    let (mut painted, mut missed, mut outside) = (0, 0, 0);
+    for (x, y, pixel) in image.enumerate_pixels() {
+        let green = pixel.0[..3] == [0, 255, 0];
+        let before = hits.get();
+        press(harness, x as f32 + 0.5, y as f32 + 0.5);
+        let clicked = hits.get() != before;
+        painted += usize::from(green);
+        missed += usize::from(green && !clicked);
+        outside += usize::from(!green && clicked);
+    }
+    (painted, missed, outside)
 }
 
 fn dispatch_click(harness: &mut Harness, x: f32, y: f32) {
