@@ -195,6 +195,7 @@ mod tests {
         let plain = |(phase, delta, _)| match delta {
             ScrollDelta::Pixels(at) => (phase, true, f32::from(at.x), f32::from(at.y)),
             ScrollDelta::Lines(at) => (phase, false, at.x, at.y),
+            ScrollDelta::Pages(_) => panic!("Wayland does not emit page deltas"),
         };
         scroll.frame().into_iter().map(plain).collect()
     }

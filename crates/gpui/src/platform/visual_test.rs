@@ -6,13 +6,13 @@
 //! - Controllable time via `advance_clock`
 
 use crate::{
-    ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, Task, TestDispatcher, WindowAppearance, WindowParams,
+    ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, ClipboardKind, CursorStyle,
+    ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, Task, TestDispatcher, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
+use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
 
 use std::{
@@ -36,11 +36,7 @@ pub struct VisualTestPlatform {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     platform: Rc<dyn Platform>,
-    clipboard: Mutex<Option<ClipboardItem>>,
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    primary: Mutex<Option<ClipboardItem>>,
-    #[cfg(target_os = "macos")]
-    find_pasteboard: Mutex<Option<ClipboardItem>>,
+    clipboards: Mutex<FxHashMap<ClipboardKind, ClipboardItem>>,
 }
 
 impl VisualTestPlatform {
@@ -62,11 +58,7 @@ impl VisualTestPlatform {
             background_executor,
             foreground_executor,
             platform,
-            clipboard: Mutex::new(None),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            primary: Mutex::new(None),
-            #[cfg(target_os = "macos")]
-            find_pasteboard: Mutex::new(None),
+            clipboards: Default::default(),
         }
     }
 
@@ -99,19 +91,29 @@ impl Platform for VisualTestPlatform {
 
     fn quit(&self) {}
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        self.platform.quits_after_last_window_by_default()
+    }
+
     fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<std::ffi::OsString>) {}
 
     fn activate(&self, _ignoring_other_apps: bool) {}
 
+    #[cfg(target_os = "macos")]
+    fn set_activation_policy(&self, _policy: crate::ActivationPolicy) {}
+
+    #[cfg(target_os = "macos")]
     fn hide(&self) {}
-
-    fn hide_other_apps(&self) {}
-
-    fn unhide_other_apps(&self) {}
 
     fn compositor_name(&self) -> &'static str {
         self.platform.compositor_name()
     }
+
+    #[cfg(target_os = "macos")]
+    fn hide_other_apps(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn unhide_other_apps(&self) {}
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         self.platform.displays()
@@ -190,24 +192,6 @@ impl Platform for VisualTestPlatform {
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {}
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        None
-    }
-
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
-
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn crate::Action)>) {}
-
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn crate::Action) -> bool>) {}
-
     fn app_path(&self) -> Result<PathBuf> {
         self.platform.app_path()
     }
@@ -232,32 +216,12 @@ impl Platform for VisualTestPlatform {
         self.platform.should_auto_hide_scrollbars()
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.clipboard.lock().clone()
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        self.clipboards.lock().get(&kind).cloned()
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        *self.clipboard.lock() = Some(item);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.primary.lock().clone()
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn write_to_primary(&self, item: ClipboardItem) {
-        *self.primary.lock() = Some(item);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
-        self.find_pasteboard.lock().clone()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        *self.find_pasteboard.lock() = Some(item);
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.clipboards.lock().insert(kind, item);
     }
 
     fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
@@ -276,17 +240,7 @@ impl Platform for VisualTestPlatform {
         self.platform.keyboard_layout()
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        self.platform.keyboard_mapper()
-    }
-
     fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn thermal_state(&self) -> super::ThermalState {
-        super::ThermalState::Nominal
-    }
-
-    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Err(anyhow::anyhow!(

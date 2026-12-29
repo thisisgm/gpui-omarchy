@@ -435,13 +435,15 @@ impl TestAppContext {
 
     /// Simulates writing to the platform clipboard
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.test_platform.write_to_clipboard(item)
+        self.test_platform
+            .write_clipboard(crate::ClipboardKind::Standard, item)
     }
 
     /// Simulates reading from the platform clipboard.
     /// This will return the most recent value from `write_to_clipboard`.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.test_platform.read_from_clipboard()
+        self.test_platform
+            .read_clipboard(crate::ClipboardKind::Standard)
     }
 
     /// Simulates choosing a File in the platform's "Open" dialog.
@@ -710,10 +712,8 @@ impl TestAppContext {
         self.background_executor.run_until_parked()
     }
 
-    /// simulate_keystrokes takes a space-separated list of keys to type.
-    /// cx.simulate_keystrokes("cmd-shift-p b k s p enter")
-    /// in Zed, this will run backspace on the current editor through the command palette.
-    /// This will also run the background executor until it's parked.
+    /// Types a space-separated sequence of keystrokes, such as `"cmd-k left"`,
+    /// and runs the background executor until it's parked.
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
         let os = self.read(|cx| cx.platform_info().os);
         for keystroke in keystrokes
@@ -1739,11 +1739,11 @@ mod tests {
 
     #[gpui::test]
     async fn test_open_with_system_and_register_url_scheme(cx: &mut TestAppContext) {
-        let path = PathBuf::from("/tmp/zed-test-platform");
+        let path = PathBuf::from("/tmp/gpui-test-platform");
         cx.update(|cx| cx.open_with_system(&path));
         assert_eq!(cx.opened_path(), Some(path));
 
-        cx.update(|cx| cx.register_url_scheme("zed-test-platform"))
+        cx.update(|cx| cx.register_url_scheme("gpui-test-platform"))
             .await
             .expect("register_url_scheme should be a no-op in tests");
     }
@@ -1965,6 +1965,7 @@ mod tests {
                 files: false,
                 directories: true,
                 multiple: true,
+                starting_directory: Some(PathBuf::from("/projects")),
                 prompt: None,
             })
         });
@@ -1975,6 +1976,7 @@ mod tests {
             let selected = selected.clone();
             move |options| {
                 assert!(options.multiple);
+                assert_eq!(options.starting_directory, Some(PathBuf::from("/projects")));
                 Some(selected)
             }
         });
@@ -1991,11 +1993,15 @@ mod tests {
                 files: true,
                 directories: false,
                 multiple: false,
+                starting_directory: None,
                 prompt: None,
             })
         });
 
-        cx.simulate_path_prompt_response(|_options| None);
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.starting_directory.is_none());
+            None
+        });
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);

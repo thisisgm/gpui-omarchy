@@ -327,7 +327,11 @@ impl Window {
             }
         }
         if changed {
-            self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+            self.mouse_hit_test = self
+                .pointer
+                .position()
+                .map(|position| self.next_frame.hit_test(position))
+                .unwrap_or_default();
         }
     }
 
@@ -465,6 +469,10 @@ impl Window {
         {
             handler.mirror_scope = remap(handler.mirror_scope);
         }
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self
+            .pointer
+            .position()
+            .map(|position| self.next_frame.hit_test(position))
+            .unwrap_or_default();
     }
 }

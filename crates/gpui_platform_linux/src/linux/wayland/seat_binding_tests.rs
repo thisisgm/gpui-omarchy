@@ -905,16 +905,28 @@ fn removing_the_bound_seat_invalidates_both_selections() {
         );
         (clipboard_generation, primary_generation)
     };
-    assert!(connection.read_from_clipboard().is_some());
-    assert!(connection.read_from_primary().is_some());
+    assert!(
+        connection
+            .read_clipboard(gpui::ClipboardKind::Standard)
+            .is_some()
+    );
+    assert!(
+        connection
+            .read_clipboard(gpui::ClipboardKind::Primary)
+            .is_some()
+    );
 
     compositor.send_global_remove(1);
     sync_and_pump(&connection, &mut event_loop);
 
     assert_eq!(
         (
-            connection.read_from_clipboard().is_some(),
-            connection.read_from_primary().is_some()
+            connection
+                .read_clipboard(gpui::ClipboardKind::Standard)
+                .is_some(),
+            connection
+                .read_clipboard(gpui::ClipboardKind::Primary)
+                .is_some()
         ),
         (false, false),
         "both public read paths must discard the removed seat's cached item"

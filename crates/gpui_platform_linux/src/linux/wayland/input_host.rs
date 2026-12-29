@@ -57,6 +57,6 @@ impl TouchHost for WaylandClientStatePtr {
     }
 
     fn insert_text(&self, window: &Self::Window, text: String) {
-        window.handle_ime(ImeInput::InsertText(text));
+        window.handle_ime(ImeInput::CommitOnPointerPress(text));
     }
 }

@@ -586,6 +586,8 @@ struct ActiveTouch {
     /// Retained across stationary samples so prediction corrections cannot
     /// reverse a pan when integer browser coordinates repeat.
     last_movement: Point<Pixels>,
+    /// Samples at [`TouchEvent::timestamp`] when the platform reports it, at
+    /// dispatch time otherwise.
     velocity_tracker: VelocityTracker,
 }
 
@@ -635,6 +637,11 @@ impl TouchGestureRecognizer {
         event: &TouchEvent,
         now: Instant,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
+        // When the contact was sampled, for velocity estimation: the
+        // platform's timestamp, clamped so a skewed clock cannot put a sample
+        // in the future. The rest of the state machine (long-press deadlines,
+        // tap timing, when momentum starts) runs on dispatch time.
+        let sampled_at = event.timestamp.map_or(now, |timestamp| timestamp.min(now));
         let mut recognized = SmallVec::new();
         match event.phase {
             TouchPhase::Started => {
@@ -650,7 +657,7 @@ impl TouchGestureRecognizer {
                 };
                 if matches!(self.state, TouchGestureState::Idle) {
                     let mut velocity_tracker = VelocityTracker::default();
-                    velocity_tracker.push(now, event.position);
+                    velocity_tracker.push(sampled_at, event.position);
                     let touch = ActiveTouch {
                         id: event.id,
                         start_position: event.position,
@@ -690,7 +697,7 @@ impl TouchGestureRecognizer {
                     long_press_offered,
                     touch_drag_offered,
                 } if touch.id == event.id => {
-                    touch.velocity_tracker.push(now, event.position);
+                    touch.velocity_tracker.push(sampled_at, event.position);
                     touch.last_position = event.position;
                     let accumulated = event.position - touch.start_position;
                     if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
@@ -742,7 +749,7 @@ impl TouchGestureRecognizer {
                     if raw_delta != Point::default() {
                         touch.last_movement = raw_delta;
                     }
-                    touch.velocity_tracker.push(now, event.position);
+                    touch.velocity_tracker.push(sampled_at, event.position);
                     touch.last_position = event.position;
                     let mut target = event.predicted_position.unwrap_or(event.position);
                     let mut delta = target - touch.emitted_position;
@@ -840,7 +847,7 @@ impl TouchGestureRecognizer {
                             .velocity_tracker
                             .latest_sample_time()
                             .is_none_or(|latest| {
-                                now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
+                                sampled_at.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
                             });
                     let mut velocity = if finger_stopped {
                         Point::default()
@@ -1088,7 +1095,12 @@ struct VelocityTracker {
 }
 
 impl VelocityTracker {
+    /// Records a sample. A time earlier than the newest sample's is taken as
+    /// the newest sample's, so sample times never run backwards.
     fn push(&mut self, time: Instant, position: Point<Pixels>) {
+        let time = self
+            .latest_sample_time()
+            .map_or(time, |latest| time.max(latest));
         self.samples.push_back((time, position));
         while self.samples.len() > VELOCITY_MAX_SAMPLES {
             self.samples.pop_front();
@@ -1185,7 +1197,7 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::point;
+    use crate::{point, size};
 
     #[test]
     fn ongoing_scroll_locks_to_dominant_axis() {
@@ -1383,7 +1395,10 @@ mod tests {
         };
         assert_eq!(scroll.touch_phase, TouchPhase::Started);
         assert_eq!(scroll.position, point(px(100.), px(100.)));
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(20.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(20.))
+        );
 
         let recognized = recognizer.handle_event_at(
             &touch_event(touch, TouchPhase::Moved, 100., 135.),
@@ -1394,7 +1409,10 @@ mod tests {
         };
         assert_eq!(scroll.touch_phase, TouchPhase::Moved);
         assert_eq!(scroll.position, point(px(100.), px(100.)));
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(15.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(15.))
+        );
 
         let recognized = recognizer.handle_event_at(
             &touch_event(touch, TouchPhase::Ended, 100., 135.),
@@ -1421,7 +1439,10 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(20.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(20.))
+        );
 
         let recognized = recognizer.handle_event_at(
             &touch_event(touch, TouchPhase::Moved, 134., 125.),
@@ -1430,7 +1451,10 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(5.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(5.))
+        );
     }
 
     #[test]
@@ -1448,7 +1472,10 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(20.), px(0.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(20.), px(0.))
+        );
     }
 
     #[test]
@@ -1466,7 +1493,10 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(28.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(28.))
+        );
 
         // The next step is measured from where the previous prediction left
         // the content, so an overshoot is paid back here.
@@ -1476,7 +1506,10 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(6.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(6.))
+        );
 
         // A release without a fling (the finger stopped long before lifting)
         // targets the raw position: the total scrolled distance equals the
@@ -1490,7 +1523,10 @@ mod tests {
         };
         assert_eq!(scroll.touch_phase, TouchPhase::Ended);
         assert!(!recognizer.has_momentum());
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(-4.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(-4.))
+        );
     }
 
     #[test]
@@ -1507,7 +1543,10 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(30.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(30.))
+        );
 
         let mut moved = touch_event(touch, TouchPhase::Moved, 100., 125.);
         moved.predicted_position = Some(point(px(100.), px(127.)));
@@ -1516,7 +1555,7 @@ mod tests {
             panic!("expected scroll, got {recognized:?}");
         };
         assert_eq!(
-            scroll.delta.pixel_delta(px(16.)),
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
             Point::<Pixels>::default()
         );
 
@@ -1527,7 +1566,7 @@ mod tests {
             panic!("expected scroll, got {recognized:?}");
         };
         assert_eq!(
-            scroll.delta.pixel_delta(px(16.)),
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
             Point::<Pixels>::default()
         );
 
@@ -1537,7 +1576,10 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(6.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(6.))
+        );
 
         let mut moved = touch_event(touch, TouchPhase::Moved, 100., 124.);
         moved.predicted_position = Some(point(px(100.), px(140.)));
@@ -1545,7 +1587,10 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(-12.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(-12.))
+        );
     }
 
     #[test]
@@ -1561,7 +1606,7 @@ mod tests {
                     let RecognizedTouchGesture::Scroll(scroll) = gesture else {
                         panic!("expected scroll, got {gesture:?}");
                     };
-                    let delta = scroll.delta.pixel_delta(px(16.)).y;
+                    let delta = scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))).y;
                     if upward_only {
                         assert!(
                             delta <= px(0.),
@@ -1642,7 +1687,7 @@ mod tests {
         };
         assert_eq!(scroll.touch_phase, TouchPhase::Moved);
         assert_eq!(scroll.position, point(px(100.), px(300.)));
-        let delta = scroll.delta.pixel_delta(px(16.));
+        let delta = scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.)));
         assert!(
             delta.y < px(0.),
             "momentum should continue upward, got {delta:?}"
@@ -1689,7 +1734,10 @@ mod tests {
             let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
                 panic!("expected scroll, got {recognized:?}");
             };
-            assert_eq!(scroll.delta.pixel_delta(px(16.)).x, px(0.));
+            assert_eq!(
+                scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))).x,
+                px(0.)
+            );
         }
         recognizer.handle_event_at(
             &touch_event(touch, TouchPhase::Ended, 115., 200.),
@@ -1702,7 +1750,7 @@ mod tests {
             time += Duration::from_millis(16);
             if let Some(RecognizedTouchGesture::Scroll(scroll)) = recognizer.tick_momentum_at(time)
             {
-                let delta = scroll.delta.pixel_delta(px(16.));
+                let delta = scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.)));
                 assert_eq!(delta.x, px(0.));
                 assert!(delta.y <= px(0.));
             }
@@ -1770,9 +1818,19 @@ mod tests {
             panic!("expected closing and opening scrolls, got {recognized:?}");
         };
         assert_eq!(closing.touch_phase, TouchPhase::Ended);
-        assert!(closing.delta.pixel_delta(px(16.)).is_zero());
+        assert!(
+            closing
+                .delta
+                .pixel_delta(px(16.), size(px(16.), px(16.)))
+                .is_zero()
+        );
         assert_eq!(opening.touch_phase, TouchPhase::Started);
-        assert!(opening.delta.pixel_delta(px(16.)).is_zero());
+        assert!(
+            opening
+                .delta
+                .pixel_delta(px(16.), size(px(16.), px(16.)))
+                .is_zero()
+        );
     }
 
     #[test]
@@ -1815,7 +1873,10 @@ mod tests {
             panic!("expected scroll, got {recognized:?}");
         };
         assert_eq!(scroll.touch_phase, TouchPhase::Moved);
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(-3.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(-3.))
+        );
 
         // Releasing the catch is not a tap.
         let recognized = recognizer.handle_event_at(
@@ -1869,7 +1930,10 @@ mod tests {
             panic!("expected scroll, got {recognized:?}");
         };
         assert_eq!(scroll.touch_phase, TouchPhase::Moved);
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(-20.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(-20.))
+        );
 
         // And stays on that axis for the rest of the pan.
         let recognized = recognizer.handle_event_at(
@@ -1879,7 +1943,10 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(-20.)));
+        assert_eq!(
+            scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))),
+            point(px(0.), px(-20.))
+        );
     }
 
     #[test]
@@ -2048,7 +2115,7 @@ mod tests {
                 if let Some(RecognizedTouchGesture::Scroll(scroll)) =
                     recognizer.tick_momentum_at(time)
                 {
-                    total += f32::from(scroll.delta.pixel_delta(px(16.)).y);
+                    total += f32::from(scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))).y);
                 }
             }
             total
@@ -2084,6 +2151,76 @@ mod tests {
             velocity.y
         );
         assert_eq!(velocity.x, 0.);
+    }
+
+    #[test]
+    fn release_velocity_follows_sample_times_not_arrival() {
+        // A finger moving steadily up at 1000 px/s, sampled every 16 ms. A
+        // slow frame held samples 2 through 5 back, and they arrived together once
+        // it ended: by arrival time the finger jumped 64 px in no time at all.
+        let start = Instant::now();
+        let sampled = |step: u64| start + Duration::from_millis(16 * step);
+        let event = |phase, step: u64| TouchEvent {
+            timestamp: Some(sampled(step)),
+            ..touch_event(TouchId(1), phase, 50., 400. - 16. * step as f32)
+        };
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(&event(TouchPhase::Started, 0), sampled(0));
+        for step in 1..=6 {
+            let arrival = match step {
+                2..=5 => sampled(5) + Duration::from_millis(2),
+                _ => sampled(step) + Duration::from_millis(1),
+            };
+            recognizer.handle_event_at(&event(TouchPhase::Moved, step), arrival);
+        }
+        recognizer.handle_event_at(
+            &event(TouchPhase::Ended, 6),
+            sampled(6) + Duration::from_millis(2),
+        );
+
+        let momentum = recognizer.momentum.as_ref().expect("the release flings");
+        assert!(
+            (momentum.speed - 1000.).abs() < 10.,
+            "expected about 1000 px/s, got {} px/s",
+            momentum.speed
+        );
+    }
+
+    #[test]
+    fn a_sample_stamped_before_the_newest_does_not_stop_a_fling() {
+        // A steady 1000 px/s pan whose last report repeats the newest
+        // position under an older timestamp. Taken at face value it would
+        // be the newest sample, and the release would look like it followed
+        // a pause.
+        let start = Instant::now();
+        let sampled = |step: u64| start + Duration::from_millis(16 * step);
+        let event = |phase, step: u64, timestamp| TouchEvent {
+            timestamp: Some(timestamp),
+            ..touch_event(TouchId(1), phase, 50., 400. - 16. * step as f32)
+        };
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(&event(TouchPhase::Started, 0, sampled(0)), sampled(0));
+        for step in 1..=6 {
+            recognizer.handle_event_at(
+                &event(TouchPhase::Moved, step, sampled(step)),
+                sampled(step) + Duration::from_millis(1),
+            );
+        }
+        recognizer.handle_event_at(
+            &event(TouchPhase::Moved, 6, sampled(6) - Duration::from_millis(50)),
+            sampled(6) + Duration::from_millis(1),
+        );
+        recognizer.handle_event_at(
+            &event(TouchPhase::Ended, 6, sampled(6) + Duration::from_millis(1)),
+            sampled(6) + Duration::from_millis(2),
+        );
+
+        let momentum = recognizer.momentum.as_ref().expect("the release flings");
+        assert!(
+            (momentum.speed - 1000.).abs() < 10.,
+            "expected about 1000 px/s, got {} px/s",
+            momentum.speed
+        );
     }
 
     #[test]
@@ -2326,6 +2463,7 @@ mod tests {
             position: point(px(x), px(y)),
             predicted_position: None,
             force: None,
+            timestamp: None,
         }
     }
 }

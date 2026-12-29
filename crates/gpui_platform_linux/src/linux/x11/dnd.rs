@@ -205,6 +205,37 @@ fn dropped_paths(data: &[u8]) -> ExternalPaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_complete_x11_uri_list_past_four_kibibytes() {
+        use std::fmt::Write as _;
+        let atoms = XcbAtoms {
+            TextUriList: 1,
+            ..Default::default()
+        };
+        let mut uris = String::new();
+        for index in 0..150 {
+            write!(
+                &mut uris,
+                "file:///tmp/clipboard-test/long-path/item-{index:03}.txt\r\n"
+            )
+            .unwrap();
+        }
+        assert!(uris.len() > 4096);
+        let reply = GetPropertyReply {
+            type_: atoms.TextUriList,
+            format: 8,
+            value_len: uris.len() as u32,
+            value: uris.into_bytes(),
+            ..Default::default()
+        };
+        let paths = answered_paths(&reply, atoms.TextUriList, &atoms);
+        assert_eq!(paths.paths().len(), 150);
+        assert_eq!(
+            paths.paths()[149].to_str().unwrap(),
+            "/tmp/clipboard-test/long-path/item-149.txt"
+        );
+    }
+
     use super::*;
 
     const SOURCE: Window = 100;

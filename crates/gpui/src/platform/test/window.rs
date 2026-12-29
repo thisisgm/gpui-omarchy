@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "windows", test, feature = "test-support"))]
+use crate::WindowControlArea;
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
     FrameOutcome, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas, KeyDownEvent,
@@ -5,7 +7,7 @@ use crate::{
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PresentedFrames, PromptButton,
     RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform, TextInputConfiguration,
     TextInputStateChange, TrimLevel, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    WindowInsets, WindowParams, WindowVisibility,
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt as _;
@@ -25,7 +27,9 @@ pub(crate) struct TestWindowState {
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
     pub(crate) title: Option<String>,
+    #[cfg(target_os = "macos")]
     pub(crate) edited: bool,
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     pub(crate) document_path: Option<std::path::PathBuf>,
     pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
@@ -33,6 +37,7 @@ pub(crate) struct TestWindowState {
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
+    #[cfg(any(target_os = "windows", test, feature = "test-support"))]
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
@@ -107,6 +112,14 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_window_control_hit_test(
+        &self,
+        callback: Box<dyn FnMut() -> Option<WindowControlArea>>,
+    ) {
+        self.0.lock().hit_test_window_control_callback = Some(callback);
+    }
+
     #[cfg(feature = "bench-support")]
     pub(crate) fn take_gpu_stats(&self) -> anyhow::Result<crate::GpuStats> {
         match self.0.lock().renderer.as_mut() {
@@ -139,7 +152,7 @@ impl TestWindow {
             a11y_callbacks: None,
             #[cfg(test)]
             a11y_tree_updates: 0,
-            bounds: params.bounds,
+            bounds: params.window_bounds.get_bounds(),
             display,
             platform,
             handle,
@@ -149,11 +162,14 @@ impl TestWindow {
                 .titlebar
                 .and_then(|bar| bar.title)
                 .map(|title| title.to_string()),
+            #[cfg(target_os = "macos")]
             edited: false,
+            #[cfg(any(target_os = "macos", test, feature = "test-support"))]
             document_path: None,
             previewed_file: None,
             should_close_handler: None,
             close_callback: None,
+            #[cfg(any(target_os = "windows", test, feature = "test-support"))]
             hit_test_window_control_callback: None,
             input_callback: None,
             active_status_change_callback: None,
@@ -511,7 +527,16 @@ impl TestWindow {
         self.0.lock().request_frame_callback = Some(callback);
     }
 
+    pub(crate) fn restore_cursor_visibility(&self) {
+        if let Some(platform) = self.0.lock().platform.upgrade() {
+            platform.restore_cursor_visibility();
+        }
+    }
+
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
+        if let PlatformInput::MouseMove(_) = &event {
+            self.restore_cursor_visibility();
+        }
         let mut lock = self.0.lock();
         let Some(mut callback) = lock.input_callback.take() else {
             return false;
@@ -621,6 +646,81 @@ impl PlatformWindow for TestWindow {
         lock.bounds.size = size;
     }
 
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        let (platform, size_changed, origin_changed, display_changed) = {
+            let mut lock = self.0.lock();
+            if lock.is_fullscreen {
+                return;
+            }
+            let platform = lock.platform.upgrade();
+            let display_changed = if let Some(display_id) = display_id {
+                let Some(display) = platform
+                    .as_ref()
+                    .and_then(|p| p.displays().into_iter().find(|d| d.id() == display_id))
+                else {
+                    return;
+                };
+                let changed = lock.display.id() != display.id();
+                lock.display = display;
+                changed
+            } else {
+                false
+            };
+            let prev = std::mem::replace(&mut lock.bounds, bounds);
+            (
+                platform,
+                prev.size != bounds.size,
+                prev.origin != bounds.origin,
+                display_changed,
+            )
+        };
+        if !(size_changed || origin_changed || display_changed) {
+            return;
+        }
+        let Some(platform) = platform else {
+            return;
+        };
+        let state = Rc::downgrade(&self.0);
+        platform
+            .foreground_executor()
+            .spawn(async move {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                if display_changed {
+                    let callback = state.lock().display_changed_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback();
+                        state
+                            .lock()
+                            .display_changed_callback
+                            .get_or_insert(callback);
+                    }
+                }
+                if size_changed {
+                    let (size, scale, callback) = {
+                        let mut lock = state.lock();
+                        (
+                            lock.bounds.size,
+                            lock.scale_factor,
+                            lock.resize_callback.take(),
+                        )
+                    };
+                    if let Some(mut callback) = callback {
+                        callback(size, scale);
+                        state.lock().resize_callback.get_or_insert(callback);
+                    }
+                } else if origin_changed {
+                    let callback = state.lock().moved_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback();
+                        state.lock().moved_callback.get_or_insert(callback);
+                    }
+                }
+            })
+            .detach();
+    }
+
     fn scale_factor(&self) -> f32 {
         self.0.lock().scale_factor
     }
@@ -719,13 +819,63 @@ impl PlatformWindow for TestWindow {
 
     fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
 
+    #[cfg(target_os = "macos")]
     fn set_edited(&mut self, edited: bool) {
         self.0.lock().edited = edited;
     }
 
+    #[cfg(target_os = "macos")]
     fn set_document_path(&self, path: Option<&std::path::Path>) {
         self.0.lock().document_path = path.map(|p| p.to_path_buf());
     }
+
+    #[cfg(target_os = "macos")]
+    fn toggle_simple_fullscreen(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn is_simple_fullscreen(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
+
+    #[cfg(target_os = "macos")]
+    fn tabbed_windows(&self) -> Option<Vec<crate::SystemWindowTab>> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn tab_bar_visible(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_select_previous_tab(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_select_next_tab(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_toggle_tab_bar(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn merge_all_windows(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn move_tab_to_new_window(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn toggle_window_tab_overview(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn set_tabbing_identifier(&self, _identifier: Option<String>) {}
 
     fn can_preview_files(&self) -> bool {
         true
@@ -739,6 +889,7 @@ impl PlatformWindow for TestWindow {
         self.0.lock().previewed_file = Some((path.to_path_buf(), dismiss_keystrokes));
     }
 
+    #[cfg(target_os = "macos")]
     fn show_character_palette(&self) {
         unimplemented!()
     }
@@ -863,8 +1014,9 @@ impl PlatformWindow for TestWindow {
         self.0.lock().close_callback = Some(callback);
     }
 
+    #[cfg(target_os = "windows")]
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.0.lock().hit_test_window_control_callback = Some(callback);
+        self.set_window_control_hit_test(callback);
     }
 
     /// Counts the view as attached without ever reading `_view`, so tests may
@@ -1064,5 +1216,22 @@ impl PlatformWindow for TestWindow {
 
     fn window_decorations(&self) -> Decorations {
         self.0.lock().decorations
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn request_decorations(&self, _decorations: crate::WindowDecorations) {}
+
+    if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    if_wayland! {
+        fn set_exclusive_zone(&self, _zone: Pixels) {}
+
+        fn set_exclusive_edge(&self, _edge: crate::layer_shell::Anchor) {}
+
+        fn set_client_corner_radii(&self, _radii: crate::Corners<Pixels>) {}
     }
 }

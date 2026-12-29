@@ -1,4 +1,8 @@
-#![cfg(any(target_os = "linux", target_os = "freebsd"))]
+#![cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
+
+#[cfg(all(target_os = "illumos", any(feature = "wayland", feature = "x11")))]
+compile_error!("GPUI supports only headless apps on illumos: disable wayland and x11");
+
 mod linux;
 
 #[cfg(feature = "test-support")]

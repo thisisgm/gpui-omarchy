@@ -20,7 +20,7 @@ impl Render for Surface {
 
 fn draw_and_present(cx: &mut TestAppContext, handle: AnyWindowHandle, at: Point<Pixels>) {
     cx.update_window(handle, |_, window, cx| {
-        window.mouse_position = at;
+        window.pointer.move_to(at);
         window.draw(cx);
         window.present(cx);
     })

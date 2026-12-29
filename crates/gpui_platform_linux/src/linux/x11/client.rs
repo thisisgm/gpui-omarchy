@@ -1,3 +1,4 @@
+use crate::linux::ImeInput;
 use anyhow::{Context as _, anyhow};
 #[cfg(feature = "xdg-portal")]
 use ashpd::WindowIdentifier;
@@ -6,7 +7,7 @@ use calloop::{
     generic::{FdWrapper, Generic},
 };
 use core::str;
-use gpui::{Capslock, GraphicalEnvironment};
+use gpui::{Capslock, ClipboardKind, GraphicalEnvironment};
 use gpui_util::{
     ResultExt as _,
     collections::{FxHashMap, FxHashSet},
@@ -278,8 +279,11 @@ pub struct X11ClientState {
 
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Arc<XCBConnection>,
-    xkb_device_id: i32,
+    pub(crate) xkb_device_id: i32,
     client_side_decorations_supported: bool,
+    /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
+    /// indexed by screen. Each screen can have its own window manager.
+    net_moveresize_supported_by_screen: Rc<[bool]>,
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
@@ -435,7 +439,6 @@ impl Drop for X11Connection {
     fn drop(&mut self) {
         let mut state = self.0.0.borrow_mut();
         state.common.borrow_mut().after_runnable = None;
-        state.common.borrow_mut().keyboard_mapper = None;
         if let Some(token) = state.clipboard_timer.take() {
             state.loop_handle.remove(token);
         }
@@ -521,8 +524,23 @@ impl X11Connection {
 
         let root = xcb_connection.setup().roots[0].root;
         let compositor_present = check_compositor_present(&xcb_connection, root);
-        let gtk_frame_extents_supported =
-            check_gtk_frame_extents_supported(&xcb_connection, &atoms, root);
+        let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
+        let gtk_frame_extents_supported = supported_atoms.contains(&atoms._GTK_FRAME_EXTENTS);
+        let net_moveresize_supported_by_screen: Rc<[bool]> = xcb_connection
+            .setup()
+            .roots
+            .iter()
+            .enumerate()
+            .map(|(index, screen)| {
+                // Screen 0's list was already read above; avoid a second round trip.
+                if index == 0 {
+                    supported_atoms.contains(&atoms._NET_MOVERESIZE_WINDOW)
+                } else {
+                    read_net_supported(&xcb_connection, &atoms, screen.root)
+                        .contains(&atoms._NET_MOVERESIZE_WINDOW)
+                }
+            })
+            .collect();
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
         log::info!(
             "x11: compositor present: {}, gtk_frame_extents_supported: {}",
@@ -582,20 +600,11 @@ impl X11Connection {
 
         let xkb_context = new_xkb_context()?;
         let xkb_device_id = xkbc::x11::get_core_keyboard_device_id(&xcb_connection);
-        let xkb_state = {
-            let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                &xkb_context,
-                &xcb_connection,
-                xkb_device_id,
-                xkbc::KEYMAP_COMPILE_NO_FLAGS,
-            );
-            xkbc::x11::state_new_from_device(&xkb_keymap, &xcb_connection, xkb_device_id)
-        };
+        let xkb_state = read_xkb_state(&xkb_context, &xcb_connection, xkb_device_id)?;
         let compose_state = get_xkb_compose_state(&xkb_context);
         let keyboard_layout = XkbKeyboardLayout::unknown()
             .follow(Some(&xkb_state))
             .unwrap_or_else(XkbKeyboardLayout::unknown);
-        common.borrow_mut().keyboard_mapper = Some(keyboard_layout.mapper());
 
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
             .context("Failed to create resource database")?;
@@ -652,6 +661,7 @@ impl X11Connection {
                 xcb_connection,
                 xkb_device_id,
                 client_side_decorations_supported,
+                net_moveresize_supported_by_screen,
                 x_root_index,
                 resource_database,
                 atoms,
@@ -1224,8 +1234,9 @@ impl X11Client {
                     },
                 };
                 let window = self.get_window(event.window)?;
+                let is_synthetic = (event.response_type & 0x80) != 0;
                 window
-                    .set_bounds(bounds)
+                    .set_bounds(bounds, is_synthetic)
                     .context("X11: Failed to set window bounds")
                     .log_err();
             }
@@ -1265,24 +1276,18 @@ impl X11Client {
                 state.restore_cursor_after_hide();
                 drop(state);
                 self.reset_ime();
-                window.handle_ime_delete();
+                window.handle_ime(ImeInput::DeleteText);
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
-                let xkb_state = {
-                    let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                        &state.xkb_context,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                        xkbc::KEYMAP_COMPILE_NO_FLAGS,
-                    );
-                    xkbc::x11::state_new_from_device(
-                        &xkb_keymap,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                    )
-                };
-                state.xkb = xkb_state;
+                // Reading fails if another program changes the keymap at the same time. Keep the old
+                // one until the event for that change arrives.
+                state.xkb = read_xkb_state(
+                    &state.xkb_context,
+                    &state.xcb_connection,
+                    state.xkb_device_id,
+                )
+                .log_err()?;
                 drop(state);
                 self.handle_keyboard_layout_change();
             }
@@ -1366,7 +1371,7 @@ impl X11Client {
                                 let pre_edit =
                                     state.pre_edit_text.clone().unwrap_or(String::default());
                                 drop(state);
-                                window.handle_ime_preedit(pre_edit);
+                                window.handle_ime(ImeInput::SetMarkedText(pre_edit, None));
                                 state = self.0.borrow_mut();
                             }
                             xkbc::Status::Cancelled => {
@@ -1375,17 +1380,18 @@ impl X11Client {
                                     CancelledCompose::Discarded => {
                                         state.compose_state = Some(compose_state);
                                         drop(state);
-                                        window.handle_ime_delete();
+                                        window.handle_ime(ImeInput::DeleteText);
                                         return Some(());
                                     }
                                     CancelledCompose::Committed { commit, preedit } => {
                                         state.pre_edit_text = preedit.clone();
                                         drop(state);
                                         if let Some(commit) = commit {
-                                            window.handle_ime_commit(commit);
+                                            window.handle_ime(ImeInput::InsertText(commit));
                                         }
                                         if let Some(preedit) = preedit {
-                                            window.handle_ime_preedit(preedit);
+                                            window
+                                                .handle_ime(ImeInput::SetMarkedText(preedit, None));
                                         }
                                         state = self.0.borrow_mut();
                                     }
@@ -1400,7 +1406,7 @@ impl X11Client {
                             compose_state.reset();
                         }
                         drop(state);
-                        window.handle_ime_commit(pre_edit);
+                        window.handle_ime(ImeInput::InsertText(pre_edit));
                         state = self.0.borrow_mut();
                     }
                     keystroke
@@ -1446,14 +1452,14 @@ impl X11Client {
                 if state.composing && state.ximc.is_some() {
                     drop(state);
                     self.reset_ime();
-                    window.handle_ime_unmark();
+                    window.handle_ime(ImeInput::UnmarkText);
                     state = self.0.borrow_mut();
                 } else if let Some(text) = state.pre_edit_text.take() {
                     if let Some(compose_state) = state.compose_state.as_mut() {
                         compose_state.reset();
                     }
                     drop(state);
-                    window.handle_ime_commit(text);
+                    window.handle_ime(ImeInput::CommitOnPointerPress(text));
                     state = self.0.borrow_mut();
                 }
                 match button_or_scroll_from_event_detail(event.detail) {
@@ -1751,7 +1757,7 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         state.composing = false;
         drop(state);
-        window.handle_ime_commit(text);
+        window.handle_ime(ImeInput::InsertText(text));
         Some(())
     }
 
@@ -1798,7 +1804,6 @@ impl X11Client {
     fn handle_keyboard_layout_change(&self) {
         let mut state = self.0.borrow_mut();
         if let Some(layout) = state.keyboard_layout.follow(Some(&state.xkb)) {
-            state.common.borrow_mut().keyboard_mapper = Some(layout.mapper());
             state.keyboard_layout = layout;
             let callback = state
                 .common
@@ -1874,6 +1879,7 @@ impl X11Client {
 
         let xcb_connection = state.xcb_connection.clone();
         let client_side_decorations_supported = state.client_side_decorations_supported;
+        let net_moveresize_supported_by_screen = state.net_moveresize_supported_by_screen.clone();
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
@@ -1893,6 +1899,7 @@ impl X11Client {
             params,
             &xcb_connection,
             client_side_decorations_supported,
+            &net_moveresize_supported_by_screen,
             x_root_index,
             x_window,
             &atoms,
@@ -2032,43 +2039,33 @@ impl X11Client {
         cleared
     }
 
-    pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
-        self.set_clipboard(true, item);
-    }
-    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
-        self.set_clipboard(false, item);
-    }
-    fn set_clipboard(&self, primary: bool, item: gpui::ClipboardItem) {
-        let result = self.0.borrow_mut().clipboard.set(primary, item);
+    pub(crate) fn write_clipboard(&self, kind: ClipboardKind, item: gpui::ClipboardItem) {
+        let result = self
+            .0
+            .borrow_mut()
+            .clipboard
+            .set(kind == ClipboardKind::Primary, item);
         if let Err(error) = result {
             log::debug!("native clipboard write: {error}");
         }
         self.clipboard_progress();
     }
-    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
-        let item = self.0.borrow_mut().clipboard.cached_or_request(true);
+
+    pub(crate) fn read_clipboard(&self, kind: ClipboardKind) -> Option<gpui::ClipboardItem> {
+        let item = self
+            .0
+            .borrow_mut()
+            .clipboard
+            .cached_or_request(kind == ClipboardKind::Primary);
         self.clipboard_progress();
         item
     }
-    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
-        let item = self.0.borrow_mut().clipboard.cached_or_request(false);
-        self.clipboard_progress();
-        item
-    }
-    pub(crate) fn read_from_clipboard_async(
+
+    pub(crate) fn read_clipboard_async(
         &self,
+        kind: ClipboardKind,
     ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
-        self.read_selection_async(false)
-    }
-    pub(crate) fn read_from_primary_async(
-        &self,
-    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
-        self.read_selection_async(true)
-    }
-    fn read_selection_async(
-        &self,
-        primary: bool,
-    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        let primary = kind == ClipboardKind::Primary;
         let receiver = self.0.borrow_mut().clipboard.read(primary);
         self.clipboard_progress();
         self.0
@@ -2684,9 +2681,11 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
     let Some(window_ref) = state.windows.get(&x_window) else {
         return;
     };
+    let is_mapped = window_ref.is_mapped;
     let visibility = window_ref.visibility();
     let window = window_ref.window.clone();
     drop(state);
+    window.set_mapped(is_mapped);
     window.set_visibility(visibility);
 }
 
@@ -2793,11 +2792,11 @@ fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window
     method1 || method2 || method3
 }
 
-fn check_gtk_frame_extents_supported(
+fn read_net_supported(
     xcb_connection: &XCBConnection,
     atoms: &XcbAtoms,
     root: xproto::Window,
-) -> bool {
+) -> Vec<u32> {
     let Some(supported_atoms) = get_reply(
         || "Failed to get _NET_SUPPORTED",
         xcb_connection.get_property(
@@ -2810,16 +2809,14 @@ fn check_gtk_frame_extents_supported(
         ),
     )
     .log_with_level(Level::Debug) else {
-        return false;
+        return Vec::new();
     };
 
-    let supported_atom_ids: Vec<u32> = supported_atoms
+    supported_atoms
         .value
         .chunks_exact(4)
         .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
-        .collect();
-
-    supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
+        .collect()
 }
 
 fn xdnd_enter_atom(
@@ -3286,6 +3283,31 @@ fn get_dpi_factor((width_px, height_px): (u32, u32), (width_mm, height_mm): (u64
 #[inline]
 fn valid_scale_factor(scale_factor: f32) -> bool {
     scale_factor.is_sign_positive() && scale_factor.is_normal()
+}
+
+/// Reads the keymap and the pressed modifiers from the X server. xkbcommon returns null for a
+/// keymap that it cannot read, which its wrappers pass on.
+fn read_xkb_state(
+    context: &xkbc::Context,
+    connection: &XCBConnection,
+    device_id: i32,
+) -> anyhow::Result<xkbc::State> {
+    let keymap = xkbc::x11::keymap_new_from_device(
+        context,
+        connection,
+        device_id,
+        xkbc::KEYMAP_COMPILE_NO_FLAGS,
+    );
+    anyhow::ensure!(
+        !keymap.get_raw_ptr().is_null(),
+        "X11: Failed to read the keymap"
+    );
+    let state = xkbc::x11::state_new_from_device(&keymap, connection, device_id);
+    anyhow::ensure!(
+        !state.get_raw_ptr().is_null(),
+        "X11: Failed to read the keyboard state"
+    );
+    Ok(state)
 }
 
 #[inline]

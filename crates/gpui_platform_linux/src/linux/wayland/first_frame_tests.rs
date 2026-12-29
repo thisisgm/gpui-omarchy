@@ -37,7 +37,6 @@ fn params(kind: WindowKind, decorations: WindowDecorations) -> WindowParams {
         size: size(px(REQUESTED.0), px(REQUESTED.1)),
     };
     WindowParams {
-        bounds,
         titlebar: Some(TitlebarOptions {
             title: Some("first frame".into()),
             ..Default::default()

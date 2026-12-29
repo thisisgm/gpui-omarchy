@@ -34,8 +34,10 @@ fn captured_text_extrapolates_over_its_earlier_background(cx: &mut TestAppContex
                 scope: Some(owner),
             },
         ];
-        window.mouse_position = point(width - px(35.), px(10.));
-        window.mouse_hit_test = window.rendered_frame.hit_test(window.mouse_position);
+        window.pointer.move_to(point(width - px(35.), px(10.)));
+        window.mouse_hit_test = window
+            .rendered_frame
+            .hit_test(window.pointer.last_position());
         window.capture_pointer(HitboxId(70));
         assert_eq!(
             window.mirror_point_for_scope(point(width - px(20.), px(10.)), Some(owner)),

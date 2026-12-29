@@ -2,7 +2,7 @@
 name = "gpui"
 version = "0.3.0"
 edition.workspace = true
-description = "Zed's GPU-accelerated UI framework"
+description = "A GPU-accelerated UI framework for Rust"
 repository.workspace = true
 publish = true
 license = "Apache-2.0"

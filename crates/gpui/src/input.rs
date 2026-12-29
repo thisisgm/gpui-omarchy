@@ -117,10 +117,20 @@ pub trait EntityInputHandler: 'static + Sized {
     /// See [`InputHandler::set_selected_text_range`] for details
     fn set_selected_text_range(
         &mut self,
-        _range_utf16: UTF16Selection,
+        _range_utf16: Range<usize>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+    }
+
+    /// Sets a selection while retaining its active end when supported.
+    fn set_selected_text_range_with_direction(
+        &mut self,
+        selection: UTF16Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_selected_text_range(selection.range, window, cx);
     }
 
     /// See [`InputHandler::text_length_utf16`] for details
@@ -286,13 +296,24 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
 
     fn set_selected_text_range(
         &mut self,
-        range_utf16: UTF16Selection,
+        range_utf16: Range<usize>,
         window: &mut Window,
         cx: &mut App,
     ) {
         self.view.update(cx, |view, cx| {
             view.set_selected_text_range(range_utf16, window, cx)
         })
+    }
+
+    fn set_selected_text_range_with_direction(
+        &mut self,
+        selection: UTF16Selection,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.view.update(cx, |view, cx| {
+            view.set_selected_text_range_with_direction(selection, window, cx)
+        });
     }
 
     fn element_bounds(&mut self, _window: &mut Window, _cx: &mut App) -> Option<Bounds<Pixels>> {

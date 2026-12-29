@@ -1,6 +1,7 @@
+use crate::Size;
 use crate::{
-    BackGestureEvent, Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent,
-    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
+    BackGestureEvent, Bounds, Capslock, Context, Empty, Instant, IntoElement, Keystroke,
+    LongPressEvent, Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
@@ -134,6 +135,22 @@ pub struct TouchEvent {
     pub predicted_position: Option<Point<Pixels>>,
     /// Normalized touch force in `0.0..=1.0`, if the hardware reports it.
     pub force: Option<f32>,
+    /// When the hardware sampled this contact, if the platform reports it;
+    /// `None` means the moment the event is dispatched.
+    ///
+    /// Release velocity is estimated from these times. A platform that
+    /// drains its input queue between frames hands over the samples that
+    /// queued during a slow frame all at once: stamped on arrival, samples
+    /// taken a frame apart look simultaneous, and a release flings much
+    /// faster than the finger moved.
+    ///
+    /// A platform whose clock is not [`Instant::now`] converts by age: the
+    /// sample's age on the platform clock, taken off [`Instant::now`]. A
+    /// timestamp later than dispatch time is treated as dispatch time, and
+    /// one earlier than the touch's previous sample as that sample's time.
+    /// Set it on every event of a touch or on none: dispatch times and
+    /// sample times do not mix.
+    pub timestamp: Option<Instant>,
 }
 
 impl Sealed for TouchEvent {}
@@ -538,7 +555,7 @@ pub struct ScrollEvent {
 }
 
 /// The former name of [`ScrollEvent`].
-#[deprecated(note = "renamed to `ScrollEvent`")]
+#[deprecated(since = "0.3.0", note = "renamed to `ScrollEvent`")]
 pub type ScrollWheelEvent = ScrollEvent;
 
 /// The kind of input that produced a [`ScrollEvent`].
@@ -577,6 +594,8 @@ pub enum ScrollDelta {
     Pixels(Point<Pixels>),
     /// An inexact scroll delta in lines.
     Lines(Point<f32>),
+    /// An inexact scroll delta in viewport pages.
+    Pages(Point<f32>),
 }
 
 impl Default for ScrollDelta {
@@ -628,14 +647,20 @@ impl ScrollDelta {
         match self {
             ScrollDelta::Pixels(_) => true,
             ScrollDelta::Lines(_) => false,
+            ScrollDelta::Pages(_) => false,
         }
     }
 
     /// Converts this scroll event into exact pixels.
-    pub fn pixel_delta(&self, line_height: Pixels) -> Point<Pixels> {
+    /// Page deltas use `viewport_size` for the page width and height.
+    pub fn pixel_delta(&self, line_height: Pixels, viewport_size: Size<Pixels>) -> Point<Pixels> {
         match self {
             ScrollDelta::Pixels(delta) => *delta,
             ScrollDelta::Lines(delta) => point(line_height * delta.x, line_height * delta.y),
+            ScrollDelta::Pages(delta) => point(
+                viewport_size.width * delta.x,
+                viewport_size.height * delta.y,
+            ),
         }
     }
 
@@ -679,7 +704,25 @@ impl ScrollDelta {
                 ScrollDelta::Lines(point(x, y))
             }
 
-            _ => other,
+            (ScrollDelta::Pages(a), ScrollDelta::Pages(b)) => {
+                let x = if a.x.signum() == b.x.signum() {
+                    a.x + b.x
+                } else {
+                    b.x
+                };
+
+                let y = if a.y.signum() == b.y.signum() {
+                    a.y + b.y
+                } else {
+                    b.y
+                };
+
+                ScrollDelta::Pages(point(x, y))
+            }
+
+            (ScrollDelta::Pixels(_), ScrollDelta::Lines(_) | ScrollDelta::Pages(_))
+            | (ScrollDelta::Lines(_), ScrollDelta::Pixels(_) | ScrollDelta::Pages(_))
+            | (ScrollDelta::Pages(_), ScrollDelta::Pixels(_) | ScrollDelta::Lines(_)) => other,
         }
     }
 }
@@ -1091,7 +1134,9 @@ mod test {
         });
         test_view.update_in(cx, |test_view, window, cx| {
             window.focus(&test_view.focus_handle, cx);
+            window.activate_window();
         });
+        cx.run_until_parked();
 
         cx.simulate_modifiers_change(Modifiers::alt());
         cx.simulate_modifiers_change(Modifiers::alt() | Modifiers::shift());

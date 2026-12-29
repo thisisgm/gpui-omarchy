@@ -48,8 +48,8 @@ use gpui::{
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PresentedFrames, PromptButton, PromptLevel,
     RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, TrimLevel, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
+    WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -298,7 +298,7 @@ impl WaylandSurfaceState {
                 surface.id(),
             );
 
-            let requested_size = layer_shell_protocol_size(params.bounds.size);
+            let requested_size = layer_shell_protocol_size(params.window_bounds.get_bounds().size);
             layer_surface.set_size(requested_size.width, requested_size.height);
 
             layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
@@ -337,7 +337,7 @@ impl WaylandSurfaceState {
             let positioner = build_popup_positioner(
                 globals,
                 options,
-                params.bounds.size,
+                params.window_bounds.get_bounds().size,
                 parent.window_geometry(),
             );
 
@@ -383,6 +383,20 @@ impl WaylandSurfaceState {
             .get_xdg_surface(&surface, &globals.qh, surface.id());
 
         let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+
+        // Compositors match the window to its application as soon as the toplevel
+        // exists, so the app ID must be set before the slow renderer creation.
+        if let Some(title) = params
+            .titlebar
+            .as_ref()
+            .and_then(|titlebar| titlebar.title.as_ref())
+        {
+            toplevel.set_title(title.to_string());
+        }
+        if let Some(app_id) = params.app_id.as_ref() {
+            toplevel.set_app_id(app_id.clone());
+        }
+
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
 
         if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
@@ -707,10 +721,8 @@ impl WaylandWindowState {
         parent: Option<WaylandWindowStatePtr>,
         output_scale: Option<i32>,
     ) -> Self {
-        let mut bounds = options.bounds;
-        if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
-            bounds.size = layer_shell_drawable_size(bounds.size);
-        }
+        let mut bounds = options.window_bounds.get_bounds();
+        bounds.size = layer_shell_drawable_size(bounds.size);
         let initial_scale = initial_scale(
             output_scale,
             globals.fractional_scale_manager.is_some(),
@@ -735,14 +747,6 @@ impl WaylandWindowState {
         // xdg_surface.configure in parallel with both, with all pre-map window metadata committed
         // atomically in one shot.
         let initial_decorations = if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = &title {
-                xdg_state.toplevel.set_title(title.to_string());
-            }
-
-            if let Some(app_id) = options.app_id.as_ref() {
-                xdg_state.toplevel.set_app_id(app_id.clone());
-            }
-
             if let Some(decoration) = xdg_state.decoration.as_ref() {
                 decoration.set_mode(options.window_decorations.to_xdg());
             }
@@ -2301,6 +2305,7 @@ pub(crate) struct WaylandWindow(pub WaylandWindowStatePtr);
 pub(crate) enum ImeInput {
     Apply(super::ime::ImeBatch),
     InsertText(String),
+    CommitOnPointerPress(String),
     SetMarkedText(String, Option<Range<usize>>),
     UnmarkText,
     DeleteText,
@@ -3246,6 +3251,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
+        let size = size.map(layer_shell_drawable_size);
         let (size, scale) = {
             let mut state = self.state.borrow_mut();
             let state = &mut *state;
@@ -3380,6 +3386,9 @@ impl WaylandWindowStatePtr {
                 client.cancel_touch_for_surface(&surface);
             }
         }
+        if self.state.borrow().active == focus {
+            return;
+        }
         self.state.borrow_mut().active = focus;
         self.retry_failed_present_now();
         let callback = self.callbacks.borrow_mut().active_status_change.take();
@@ -3495,6 +3504,12 @@ impl rwh::HasDisplayHandle for WaylandWindow {
 }
 
 impl PlatformWindow for WaylandWindow {
+    gpui::if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.borrow().bounds
     }
@@ -3852,9 +3867,6 @@ impl PlatformWindow for WaylandWindow {
 
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
         self.0.callbacks.borrow_mut().close = Some(callback);
-    }
-
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {

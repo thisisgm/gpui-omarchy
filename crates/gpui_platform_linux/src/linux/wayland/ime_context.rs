@@ -152,7 +152,10 @@ pub(crate) trait ImeTarget {
         text: &str,
         selection: Option<Range<usize>>,
     );
-    fn set_selected_text_range(&mut self, selection: UTF16Selection);
+    fn set_selected_text_range_with_direction(&mut self, selection: UTF16Selection);
+    fn commit_text_on_pointer_press(&mut self, text: &str) {
+        self.replace_text_in_range(None, text);
+    }
     fn unmark_text(&mut self);
     fn set_ime_cursor_visible(&mut self, visible: bool);
 }
@@ -187,8 +190,12 @@ impl ImeTarget for PlatformInputHandler {
         PlatformInputHandler::replace_and_mark_text_in_range(self, range, text, selection)
     }
 
-    fn set_selected_text_range(&mut self, selection: UTF16Selection) {
-        PlatformInputHandler::set_selected_text_range(self, selection)
+    fn set_selected_text_range_with_direction(&mut self, selection: UTF16Selection) {
+        PlatformInputHandler::set_selected_text_range_with_direction(self, selection)
+    }
+
+    fn commit_text_on_pointer_press(&mut self, text: &str) {
+        PlatformInputHandler::commit_text_on_pointer_press(self, text);
     }
 
     fn unmark_text(&mut self) {
@@ -207,6 +214,10 @@ pub(crate) fn handle(target: &mut impl ImeTarget, input: ImeInput) {
         ImeInput::InsertText(text) => {
             target.set_ime_cursor_visible(true);
             target.replace_text_in_range(None, &text);
+        }
+        ImeInput::CommitOnPointerPress(text) => {
+            target.set_ime_cursor_visible(true);
+            target.commit_text_on_pointer_press(&text);
         }
         ImeInput::SetMarkedText(text, selected_range) => {
             target.replace_and_mark_text_in_range(None, &text, selected_range);
@@ -239,7 +250,7 @@ pub(crate) fn apply(target: &mut impl ImeTarget, batch: ImeBatch) {
         if let Some(deletion) = deletion {
             target.replace_text_in_range(Some(deletion.range), &deletion.retained);
             selection = Some(deletion.selection.range.clone());
-            target.set_selected_text_range(deletion.selection);
+            target.set_selected_text_range_with_direction(deletion.selection);
         } else {
             log::warn!(
                 "wayland: refused IME deletion outside valid UTF-8 context: before={} after={} context_bytes={} context_available={}",
@@ -360,7 +371,7 @@ impl ImeTarget for FakeField {
         self.marked = Some(inserted);
     }
 
-    fn set_selected_text_range(&mut self, selection: UTF16Selection) {
+    fn set_selected_text_range_with_direction(&mut self, selection: UTF16Selection) {
         self.selection = selection.range;
         self.reversed = selection.reversed;
     }
@@ -377,6 +388,143 @@ impl ImeTarget for FakeField {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct EntityField<const DIRECTIONAL: bool>(FakeField);
+
+    macro_rules! impl_entity_field {
+        ($directional:literal, $($direction_method:item)*) => {
+            impl gpui::EntityInputHandler for EntityField<$directional> {
+                fn selected_text_range(
+                    &mut self, _: bool, _: &mut gpui::Window, _: &mut gpui::Context<Self>
+                ) -> Option<UTF16Selection> {
+                    self.0.selected_text_range()
+                }
+
+                fn text_for_range(
+                    &mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>,
+                    _: &mut gpui::Window, _: &mut gpui::Context<Self>
+                ) -> Option<String> {
+                    self.0.text_for_range(range, adjusted)
+                }
+
+                fn replace_text_in_range(
+                    &mut self, range: Option<Range<usize>>, text: &str,
+                    _: &mut gpui::Window, _: &mut gpui::Context<Self>
+                ) {
+                    self.0.replace_text_in_range(range, text);
+                }
+
+                fn marked_text_range(
+                    &self, _: &mut gpui::Window, _: &mut gpui::Context<Self>
+                ) -> Option<Range<usize>> {
+                    self.0.marked.clone()
+                }
+
+                fn unmark_text(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) {
+                    self.0.unmark_text();
+                }
+
+                fn replace_and_mark_text_in_range(
+                    &mut self, range: Option<Range<usize>>, text: &str, selection: Option<Range<usize>>,
+                    _: &mut gpui::Window, _: &mut gpui::Context<Self>
+                ) {
+                    self.0.replace_and_mark_text_in_range(range, text, selection);
+                }
+
+                fn bounds_for_range(
+                    &mut self, _: Range<usize>, _: gpui::Bounds<gpui::Pixels>,
+                    _: &mut gpui::Window, _: &mut gpui::Context<Self>
+                ) -> Option<gpui::Bounds<gpui::Pixels>> {
+                    None
+                }
+
+                fn character_index_for_point(
+                    &mut self, _: gpui::Point<gpui::Pixels>,
+                    _: &mut gpui::Window, _: &mut gpui::Context<Self>
+                ) -> Option<usize> {
+                    None
+                }
+
+                fn set_selected_text_range(
+                    &mut self, range: Range<usize>, _: &mut gpui::Window, _: &mut gpui::Context<Self>
+                ) {
+                    self.0.selection = range;
+                    self.0.reversed = false;
+                }
+
+                $($direction_method)*
+            }
+        };
+    }
+
+    impl_entity_field!(false,);
+    impl_entity_field!(
+        true,
+        fn set_selected_text_range_with_direction(
+            &mut self,
+            selection: UTF16Selection,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) {
+            self.0.set_selected_text_range_with_direction(selection);
+        }
+    );
+
+    fn assert_ime_entity_selection<const DIRECTIONAL: bool>(cx: &mut gpui::TestAppContext)
+    where
+        EntityField<DIRECTIONAL>: gpui::EntityInputHandler,
+    {
+        use gpui::AppContext as _;
+
+        let window = cx.add_empty_window();
+        let (field, mut handler) = window.update(|window, cx| {
+            let mut fixture = FakeField::new("abcd", 1..3);
+            fixture.reversed = true;
+            let field = cx.new(|_| EntityField::<DIRECTIONAL>(fixture));
+            let handler = PlatformInputHandler::new(
+                window.to_async(cx),
+                Box::new(gpui::ElementInputHandler::new(
+                    gpui::Bounds::default(),
+                    field.clone(),
+                )),
+            );
+            (field, handler)
+        });
+        apply(
+            &mut handler,
+            ImeBatch {
+                delete: (1, 1),
+                ..ImeBatch::default()
+            },
+        );
+        window.update(|_, cx| {
+            let field = &field.read(cx).0;
+            assert_eq!(field.text, "bc");
+            assert_eq!(field.selection, 0..2);
+            assert_eq!(field.reversed, DIRECTIONAL);
+        });
+    }
+
+    #[gpui::test]
+    fn kit_range_only_handler_receives_wayland_ime_selection(cx: &mut gpui::TestAppContext) {
+        assert_ime_entity_selection::<false>(cx);
+    }
+
+    #[gpui::test]
+    fn directional_handler_receives_reversed_wayland_ime_selection(cx: &mut gpui::TestAppContext) {
+        assert_ime_entity_selection::<true>(cx);
+    }
+
+    #[test]
+    fn pointer_press_commits_preedit_and_restores_ime_caret() {
+        let mut field = FakeField::new("abcd", 1..1);
+        field.cursor_visible = false;
+        field.marked = Some(1..3);
+        handle(&mut field, ImeInput::CommitOnPointerPress("x".into()));
+        assert_eq!(field.text, "axd");
+        assert_eq!(field.marked, None);
+        assert!(field.cursor_visible);
+    }
 
     #[test]
     fn ime_preedit_cursor_converts_bytes_to_utf16() {

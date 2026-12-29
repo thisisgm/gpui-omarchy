@@ -70,7 +70,7 @@ impl PresentMap {
     fn scroll(self, delta: ScrollDelta) -> ScrollDelta {
         match delta {
             ScrollDelta::Pixels(delta) => ScrollDelta::Pixels(delta / self.scale),
-            ScrollDelta::Lines(_) => delta,
+            ScrollDelta::Lines(_) | ScrollDelta::Pages(_) => delta,
         }
     }
 

@@ -445,7 +445,7 @@ impl Interactivity {
     }
 
     /// The former name of [`Interactivity::on_scroll`].
-    #[deprecated(note = "renamed to `on_scroll`")]
+    #[deprecated(since = "0.3.0", note = "renamed to `on_scroll`")]
     pub fn on_scroll_wheel(
         &mut self,
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
@@ -1177,7 +1177,7 @@ pub trait InteractiveElement: Sized {
     }
 
     /// The former name of [`InteractiveElement::on_scroll`].
-    #[deprecated(note = "renamed to `on_scroll`")]
+    #[deprecated(since = "0.3.0", note = "renamed to `on_scroll`")]
     fn on_scroll_wheel(
         self,
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
@@ -3438,7 +3438,23 @@ impl Interactivity {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+                    let viewport = hitbox.bounds.size;
+                    let mut delta = event.delta.pixel_delta(line_height, viewport);
+                    if let crate::ScrollDelta::Pages(pages) = event.delta
+                        && !restrict_scroll_to_axis
+                    {
+                        if overflow.x == Overflow::Scroll
+                            && overflow.y != Overflow::Scroll
+                            && pages.x == 0.
+                        {
+                            delta.y = viewport.width * pages.y;
+                        } else if overflow.y == Overflow::Scroll
+                            && overflow.x != Overflow::Scroll
+                            && pages.y == 0.
+                        {
+                            delta.x = viewport.height * pages.x;
+                        }
+                    }
 
                     if restrict_scroll_to_axis
                         && event.delta.precise()
@@ -5608,6 +5624,7 @@ mod tests {
                         position: touch_position,
                         predicted_position: None,
                         force: None,
+                        timestamp: None,
                     }
                     .to_platform_input(),
                     cx,
@@ -5634,6 +5651,7 @@ mod tests {
                         position: moved_position,
                         predicted_position: None,
                         force: None,
+                        timestamp: None,
                     }
                     .to_platform_input(),
                     cx,
@@ -5655,6 +5673,7 @@ mod tests {
                         position: moved_position,
                         predicted_position: None,
                         force: None,
+                        timestamp: None,
                     }
                     .to_platform_input(),
                     cx,
@@ -6048,6 +6067,7 @@ mod tests {
                     position: point(px(75.), px(75.)),
                     force: None,
                     predicted_position: None,
+                    timestamp: None,
                 };
                 window.dispatch_event(started.clone().to_platform_input(), cx);
                 assert_eq!(*mouse_down_out_count.borrow(), 0);
@@ -6106,6 +6126,7 @@ mod tests {
                             position: point(px(75.), px(vertical_position)),
                             predicted_position: None,
                             force: None,
+                            timestamp: None,
                         }
                         .to_platform_input(),
                         cx,
@@ -6712,6 +6733,41 @@ mod tests {
 
         // Five 40px items in a 100px strip: the last one ends at 200px.
         assert_eq!(scroll_handle.offset().x, px(-100.));
+    }
+
+    #[gpui::test]
+    fn redirected_page_scroll_moves_by_the_scrolled_axis_extent(cx: &mut TestAppContext) {
+        struct Strip(ScrollHandle);
+
+        impl Render for Strip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("strip")
+                    .w(px(300.))
+                    .h(px(30.))
+                    .overflow_x_scroll()
+                    .track_scroll(&self.0)
+                    .child(div().flex_none().w(px(900.)).h_full())
+            }
+        }
+
+        let handle = ScrollHandle::new();
+        let window = cx.open_window(size(px(400.), px(100.)), |_, _| Strip(handle.clone()));
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    ScrollEvent {
+                        position: point(px(20.), px(10.)),
+                        delta: ScrollDelta::Pages(point(0., -1.)),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+        assert_eq!(handle.offset().x, px(-300.));
     }
 
     #[gpui::test]

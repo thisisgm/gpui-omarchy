@@ -1,9 +1,9 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, ClipboardItem, CursorStyle, GraphicalEnvironment, HeadlessWindows,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformWindow, WindowAppearance, WindowParams,
-    WindowingModes,
+    AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, GraphicalEnvironment,
+    HeadlessWindows, PlatformDisplay, PlatformKeyboardLayout, PlatformWindow, WindowAppearance,
+    WindowParams, WindowingModes,
 };
 
 use super::LinuxKeyboardLayout;
@@ -186,8 +186,8 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.reveal_path(path), headless => ())
     }
 
-    pub(crate) fn write_to_primary(&self, item: ClipboardItem) {
-        dispatch!(self, connection => connection.write_to_primary(item), headless => ())
+    pub(crate) fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        dispatch!(self, connection => connection.write_clipboard(kind, item), headless => ())
     }
 
     pub(crate) fn begin_clipboard_handover(
@@ -211,28 +211,15 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.clear_clipboard_if_owned(), headless => false)
     }
 
-    pub(crate) fn write_to_clipboard(&self, item: ClipboardItem) {
-        dispatch!(self, connection => connection.write_to_clipboard(item), headless => ())
+    pub(crate) fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        dispatch!(self, connection => connection.read_clipboard(kind), headless => None)
     }
 
-    pub(crate) fn read_from_primary(&self) -> Option<ClipboardItem> {
-        dispatch!(self, connection => connection.read_from_primary(), headless => None)
-    }
-
-    pub(crate) fn read_from_primary_async(
+    pub(crate) fn read_clipboard_async(
         &self,
+        kind: ClipboardKind,
     ) -> gpui::Task<Result<Option<ClipboardItem>, gpui::ClipboardReadError>> {
-        dispatch!(self, connection => connection.read_from_primary_async(), headless => gpui::Task::ready(Ok(None)))
-    }
-
-    pub(crate) fn read_from_clipboard_async(
-        &self,
-    ) -> gpui::Task<Result<Option<ClipboardItem>, gpui::ClipboardReadError>> {
-        dispatch!(self, connection => connection.read_from_clipboard_async(), headless => gpui::Task::ready(Ok(None)))
-    }
-
-    pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        dispatch!(self, connection => connection.read_from_clipboard(), headless => None)
+        dispatch!(self, connection => connection.read_clipboard_async(kind), headless => gpui::Task::ready(Ok(None)))
     }
 
     #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]

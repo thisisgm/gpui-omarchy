@@ -1,3 +1,5 @@
+use gpui::ClipboardKind;
+use std::{fs::File, os::fd::OwnedFd};
 #[path = "drag_icon.rs"]
 mod drag_icon;
 #[path = "input_host.rs"]
@@ -1047,7 +1049,6 @@ impl WaylandClientStatePtr {
         let layout = state.keyboard_layout.follow(state.keymap_state.as_ref());
         let changed = layout.is_some();
         if let Some(layout) = layout {
-            state.common.borrow_mut().keyboard_mapper = Some(layout.mapper());
             state.keyboard_layout = layout;
         }
 
@@ -1214,7 +1215,6 @@ impl Drop for WaylandConnection {
         }
         state.retired_drag_icons.clear();
         state.windows.clear();
-        state.common.borrow_mut().keyboard_mapper = None;
 
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
@@ -1828,7 +1828,14 @@ impl WaylandConnection {
         true
     }
 
-    pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
+    pub(crate) fn write_clipboard(&self, kind: ClipboardKind, item: gpui::ClipboardItem) {
+        match kind {
+            ClipboardKind::Standard => self.write_to_clipboard(item),
+            ClipboardKind::Primary => self.write_to_primary(item),
+        }
+    }
+
+    fn write_to_primary(&self, item: gpui::ClipboardItem) {
         use crate::linux::transfer;
         let mut state = self.0.borrow_mut();
         let (Some(manager), Some(device), Some(serial)) = (
@@ -1879,7 +1886,7 @@ impl WaylandConnection {
         );
     }
 
-    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+    fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
         use crate::linux::transfer;
         let mut state = self.0.borrow_mut();
         let (Some(manager), Some(device), Some(serial)) = (
@@ -1930,34 +1937,27 @@ impl WaylandConnection {
         );
     }
 
-    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
-        let item = self.0.borrow().clipboard.read_primary();
+    pub(crate) fn read_clipboard(&self, kind: ClipboardKind) -> Option<gpui::ClipboardItem> {
+        let primary = kind == ClipboardKind::Primary;
+        let item = {
+            let state = self.0.borrow();
+            if primary {
+                state.clipboard.read_primary()
+            } else {
+                state.clipboard.read()
+            }
+        };
         if item.is_none() {
-            WaylandClientStatePtr(Rc::downgrade(&self.0)).prefetch(true);
+            WaylandClientStatePtr(Rc::downgrade(&self.0)).prefetch(primary);
         }
         item
     }
-    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
-        let item = self.0.borrow().clipboard.read();
-        if item.is_none() {
-            WaylandClientStatePtr(Rc::downgrade(&self.0)).prefetch(false);
-        }
-        item
-    }
-    pub(crate) fn read_from_primary_async(
+
+    pub(crate) fn read_clipboard_async(
         &self,
+        kind: ClipboardKind,
     ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
-        self.read_selection_async(true)
-    }
-    pub(crate) fn read_from_clipboard_async(
-        &self,
-    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
-        self.read_selection_async(false)
-    }
-    fn read_selection_async(
-        &self,
-        primary: bool,
-    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        let primary = kind == ClipboardKind::Primary;
         let mut state = self.0.borrow_mut();
         let receiver = if primary {
             state.clipboard.primary.subscribe()
@@ -2680,17 +2680,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         return;
                     }
                 };
-                let keymap = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        &xkb_context,
-                        fd,
-                        size as usize,
-                        XKB_KEYMAP_FORMAT_TEXT_V1,
-                        KEYMAP_COMPILE_NO_FLAGS,
-                    )
-                    .log_err()
-                    .flatten()
-                    .expect("Failed to create keymap")
+                let Some(keymap) = keymap_from_fd(&xkb_context, fd, size as usize).log_err() else {
+                    return;
                 };
                 state.keymap_state = Some(xkb::State::new(&keymap));
                 state.compose_state = None;
@@ -2702,11 +2693,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.enter_token = Some(());
-
-                if let Some(window) = state.keyboard_focused_window.clone() {
-                    drop(state);
-                    window.set_focused(true);
-                }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
                 let keyboard_focused_window = get_window(&mut state, &surface.id());
@@ -2751,6 +2737,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 drop(state);
 
                 if let Some(focused_window) = focused_window {
+                    // wl_keyboard.enter is followed by a modifiers snapshot. Activate with
+                    // that state so already-held modifiers aren't mistaken for new presses.
+                    focused_window.set_focused(true);
                     focused_window.handle_input(input);
                 }
 
@@ -2932,6 +2921,39 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             _ => {}
         }
     }
+}
+
+fn keymap_from_fd(context: &xkb::Context, fd: OwnedFd, size: usize) -> anyhow::Result<xkb::Keymap> {
+    // SAFETY: The compositor doesn't modify the keymap after sending it, and the mapping is
+    // private and read-only.
+    let mapped_keymap = unsafe {
+        memmap2::MmapOptions::new()
+            .len(size)
+            .map_copy_read_only(&File::from(fd))
+    }
+    .context("mapping the keymap")?;
+    let keymap_text = mapped_keymap
+        .split(|byte| *byte == 0)
+        .next()
+        .unwrap_or_default();
+    // SAFETY: The context is valid, and libxkbcommon reads only `keymap_text.len()` bytes of
+    // `keymap_text`, which outlives the call.
+    let keymap = unsafe {
+        xkb::ffi::xkb_keymap_new_from_buffer(
+            context.get_raw_ptr(),
+            keymap_text.as_ptr().cast(),
+            keymap_text.len(),
+            XKB_KEYMAP_FORMAT_TEXT_V1,
+            KEYMAP_COMPILE_NO_FLAGS,
+        )
+    };
+    anyhow::ensure!(
+        !keymap.is_null(),
+        "libxkbcommon could not compile the keymap"
+    );
+    // SAFETY: The keymap is non-null, and `Keymap` takes over the one reference that
+    // `xkb_keymap_new_from_buffer` returned.
+    Ok(unsafe { xkb::Keymap::from_raw_ptr(keymap) })
 }
 
 impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
@@ -4076,11 +4098,36 @@ mod tests {
         let context = new_xkb_context().expect("xkb context");
         xkb::Keymap::new_from_string(
             &context,
-            compiled.get_as_string(XKB_KEYMAP_FORMAT_TEXT_V1),
-            XKB_KEYMAP_FORMAT_TEXT_V1,
+            compiled.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
             KEYMAP_COMPILE_NO_FLAGS,
         )
         .expect("compositor keymap text should load")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_keymap_up_to_its_nul_terminator() {
+        use std::io::Write as _;
+        let context = new_xkb_context().unwrap();
+        let expected = us_keymap().get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        for trailing_nul_bytes in [0, 1, 3] {
+            // SAFETY: memfd_create returns a new owned descriptor on success.
+            let fd = unsafe { libc::memfd_create(c"gpui-keymap".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            let mut keymap_file = unsafe { File::from_raw_fd(fd) };
+            keymap_file.write_all(expected.as_bytes()).unwrap();
+            keymap_file
+                .write_all(&[0; 3][..trailing_nul_bytes])
+                .unwrap();
+            let parsed = keymap_from_fd(
+                &context,
+                keymap_file.into(),
+                expected.len() + trailing_nul_bytes,
+            )
+            .unwrap();
+            assert_eq!(parsed.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1), expected);
+        }
     }
 
     #[test]

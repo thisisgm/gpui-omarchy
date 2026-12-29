@@ -348,12 +348,13 @@ impl VisualTestAppContext {
 
     /// Writes to the clipboard.
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.platform.write_to_clipboard(item);
+        self.platform
+            .write_clipboard(crate::ClipboardKind::Standard, item);
     }
 
     /// Reads from the clipboard.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_clipboard()
+        self.platform.read_clipboard(crate::ClipboardKind::Standard)
     }
 
     /// Waits for a condition to become true, with a timeout.

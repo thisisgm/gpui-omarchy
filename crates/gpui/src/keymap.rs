@@ -1122,7 +1122,7 @@ mod tests {
     fn test_possible_next_bindings_exclude_disabled_bindings_with_typed_input() {
         // Option-S reports both its physical key and the character it produced, so typed input
         // matches bindings written with either.
-        let typed_input = [Keystroke::parse("alt-s->ß").unwrap()];
+        let typed_input = [Keystroke::parse("alt-s->\u{df}").unwrap()];
         let keymap = Keymap::new(vec![
             KeyBinding::new("ß a", ActionAlpha {}, None),
             KeyBinding::new("alt-s a", NoAction {}, None),
@@ -1135,11 +1135,33 @@ mod tests {
 
         // Cross-check against dispatch of the same typed input.
         let typed_then_a = [
-            Keystroke::parse("alt-s->ß").unwrap(),
+            Keystroke::parse("alt-s->\u{df}").unwrap(),
             Keystroke::parse("a").unwrap(),
         ];
         let (dispatched, _) = keymap.bindings_for_input(&typed_then_a, &[]);
         assert!(dispatched.is_empty());
+    }
+
+    #[test]
+    fn typed_characters_match_bindings_without_the_modifiers_that_produced_them() {
+        for (typed, binding, matches) in [
+            // Option or Alt types a character.
+            ("alt-s->\u{df}", "\u{df}", true),
+            // AltGr is reported as ctrl-alt.
+            ("ctrl-alt-q->@", "@", true),
+            ("ctrl-alt-q->@", "ctrl-@", false),
+            ("ctrl-alt-q->@", "ctrl-alt-q", true),
+            // Without Alt, Control is part of the shortcut.
+            ("ctrl-;->\u{f6}", "ctrl-\u{f6}", true),
+            ("ctrl-;->\u{f6}", "\u{f6}", false),
+            ("ctrl-;->\u{f6}", "ctrl-;", true),
+            ("cmd-;->\u{f6}", "cmd-\u{f6}", true),
+            ("cmd-;->\u{f6}", "\u{f6}", false),
+        ] {
+            let typed = [Keystroke::parse(typed).unwrap()];
+            let matched = KeyBinding::new(binding, ActionAlpha {}, None).match_keystrokes(&typed);
+            assert_eq!(matched, matches.then_some(false), "{typed:?} {binding}");
+        }
     }
 
     fn describe_bindings(bindings: &[KeyBinding]) -> Vec<(String, &'static str)> {

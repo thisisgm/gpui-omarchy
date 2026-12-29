@@ -186,7 +186,7 @@ impl Ui {
         if let Some(wavy) = self.underlined {
             scene.insert_primitive(Underline {
                 order: 0,
-                pad: 0,
+                wave_thickness: ScaledPixels(scale),
                 bounds: at(10., 55.5, 80., if wavy { 6. } else { 1. }),
                 content_mask: ContentMask { bounds: window },
                 color: hsla(0., 0.9, 0.6, 1.),

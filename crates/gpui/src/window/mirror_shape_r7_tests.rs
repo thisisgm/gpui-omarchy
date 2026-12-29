@@ -28,7 +28,7 @@ fn captured_text_keeps_its_acquired_frame_outside_all_line_rows(cx: &mut TestApp
             quad: None,
             scope: Some(owner),
         }];
-        window.mouse_position = at;
+        window.pointer.move_to(at);
         window.mouse_hit_test = window.rendered_frame.hit_test(at);
         assert_eq!(
             window.mirror_point_for_scope(at, Some(owner)),
@@ -84,7 +84,7 @@ fn capture_keeps_a_disjoint_foregrounds_acquired_frame(cx: &mut TestAppContext) 
         ];
         assert!(frame.mirror_units[0].physical().contains(&at));
         assert!(!frame.mirror_units[1].physical().contains(&at));
-        window.mouse_position = at;
+        window.pointer.move_to(at);
         window.mouse_hit_test = window.rendered_frame.hit_test(at);
         let before = window.mirror_point_for_scope(at, Some(owner));
         assert_eq!(before, point(px(40.), px(10.)));

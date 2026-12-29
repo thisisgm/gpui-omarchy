@@ -308,6 +308,7 @@ impl Mirror {
         match delta {
             ScrollDelta::Pixels(delta) => ScrollDelta::Pixels(point(-delta.x, delta.y)),
             ScrollDelta::Lines(delta) => ScrollDelta::Lines(point(-delta.x, delta.y)),
+            ScrollDelta::Pages(delta) => ScrollDelta::Pages(point(-delta.x, delta.y)),
         }
     }
 }

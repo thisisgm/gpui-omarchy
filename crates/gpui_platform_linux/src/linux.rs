@@ -105,7 +105,7 @@ pub fn prewarm_gpu() {
 
 /// Resolves a fontconfig family query through the prewarmed process fontconfig, or returns `None`
 /// without the `text-system` feature.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 pub fn match_fontconfig_family(query: &str) -> Option<String> {
     cfg_select! {
         feature = "text-system" => gpui_renderer_wgpu::match_fontconfig_family(query),

@@ -2391,7 +2391,7 @@ impl WgpuRendererCore {
                 "BUG: dual_source_blending flag is true but device does not \
                  have DUAL_SOURCE_BLENDING enabled (device features: {:?}). \
                  Falling back to mono text rendering. Please report this at \
-                 https://github.com/zed-industries/zed/issues",
+                 https://github.com/zed-industries/gpui/issues",
                 device.features(),
             );
             // Logged once: later frames take the mono pipeline without asking again.
@@ -5269,6 +5269,38 @@ mod tests {
             renderer.core.resources.instance_bind_group == instances,
             "frames reuse the instance bind group"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wavy_underline_draws_crests_and_troughs_for_both_instance_transports() -> anyhow::Result<()>
+    {
+        let backend = HeadlessBackend::from_env()?.unwrap_or(HeadlessBackend::Auto);
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 24., 12., gpui::black()));
+        let bounds = solid_quad(0., 2., 24., 6., gpui::black()).bounds;
+        scene.insert_primitive(Underline {
+            order: 0,
+            wave_thickness: 2.0.into(),
+            bounds,
+            content_mask: ContentMask { bounds },
+            color: gpui::rgb(0xff0000).into(),
+            thickness: 2.0.into(),
+            wavy: true.into(),
+        });
+        scene.finish();
+
+        for texture_instances in [false, true] {
+            let (context, target_format) = WgpuContext::new_headless(backend)?;
+            let mut renderer = WgpuHeadlessRenderer::from_context(
+                context.with_instance_transport(texture_instances),
+                target_format,
+            )?;
+            let painted = renderer.render_rgba(&scene, device_size(24, 12))?;
+            assert_pixel(&painted, 4, 6, RED);
+            assert_pixel(&painted, 13, 6, BLACK);
+        }
         Ok(())
     }
 

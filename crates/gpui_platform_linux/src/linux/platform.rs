@@ -38,11 +38,11 @@ use crate::linux::{
     Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
 };
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, Keymap, Menu, MenuItem, OwnedMenu,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState,
-    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, ClipboardKind, CursorStyle,
+    ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    PlatformWindow, PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout,
+    WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, WindowVisibility, px};
@@ -57,7 +57,8 @@ pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 #[cfg(feature = "credentials")]
-pub(crate) const KEYRING_LABEL: &str = "zed-github-account";
+#[cfg(feature = "credentials")]
+const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
 
 #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 const FILE_PICKER_PORTAL_MISSING: &str =
@@ -73,9 +74,6 @@ pub(crate) struct PlatformHandlers {
     pub(crate) open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     pub(crate) quit: Option<Box<dyn FnMut() -> bool>>,
     pub(crate) reopen: Option<Box<dyn FnMut()>>,
-    pub(crate) app_menu_action: Option<Box<dyn FnMut(&dyn Action)>>,
-    pub(crate) will_open_app_menu: Option<Box<dyn FnMut()>>,
-    pub(crate) validate_app_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     pub(crate) keyboard_layout_change: Option<Box<dyn FnMut()>>,
     pub(crate) text_scale_factor_change: Option<Box<dyn FnMut()>>,
     pub(crate) system_sleep: Option<Box<dyn FnMut()>>,
@@ -118,7 +116,6 @@ pub(crate) struct LinuxCommon {
     pub(crate) text_scale_factor: f32,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
-    pub(crate) menus: Vec<OwnedMenu>,
     pub(crate) clipboard_images: Rc<RefCell<gpui::ClipboardImagePreferences>>,
     app_name: Option<String>,
     app_id: Option<String>,
@@ -144,8 +141,6 @@ pub(crate) struct LinuxCommon {
     /// X11 uses this to handle events that a runnable's requests read into xcb's queue, where
     /// they would not wake the event loop.
     pub(crate) after_runnable: Option<Rc<dyn Fn()>>,
-    /// The mapper of the active keyboard layout generation; the dummy mapper while no keymap is known.
-    pub(crate) keyboard_mapper: Option<Rc<dyn PlatformKeyboardMapper>>,
 }
 
 impl LinuxCommon {
@@ -183,7 +178,6 @@ impl LinuxCommon {
             text_scale_factor: 1.0,
             callbacks,
             signal,
-            menus: Vec::new(),
             clipboard_images: Rc::new(RefCell::new(gpui::ClipboardImagePreferences::default())),
             app_name: None,
             app_id: None,
@@ -198,7 +192,6 @@ impl LinuxCommon {
             power_mode_listener: None,
             quitting: false,
             after_runnable: None,
-            keyboard_mapper: None,
         };
 
         (common, main_receiver, power_receiver)
@@ -715,10 +708,10 @@ impl Drop for LinuxPlatform {
 impl Platform for LinuxPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
-            os: if cfg!(target_os = "freebsd") {
-                gpui::OperatingSystem::FreeBsd
-            } else {
-                gpui::OperatingSystem::Linux
+            os: std::cfg_select! {
+                target_os = "freebsd" => gpui::OperatingSystem::FreeBsd,
+                target_os = "illumos" => gpui::OperatingSystem::Illumos,
+                target_os = "linux" => gpui::OperatingSystem::Linux,
             },
             target: gpui::PlatformTarget::Native,
         }
@@ -740,19 +733,8 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().keyboard_layout()
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        self.with_common(|common| common.keyboard_mapper.clone())
-            .unwrap_or_else(|| Rc::new(gpui::DummyKeyboardMapper))
-    }
-
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| common.callbacks.keyboard_layout_change = Some(callback));
-    }
-
-    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn thermal_state(&self) -> ThermalState {
-        ThermalState::Nominal
     }
 
     fn power_mode(&self) -> PowerMode {
@@ -827,6 +809,10 @@ impl Platform for LinuxPlatform {
         if let Some(mut fun) = quit {
             fun();
         }
+    }
+
+    fn quits_after_last_window_by_default(&self) -> bool {
+        true
     }
 
     fn quit(&self) {
@@ -928,18 +914,6 @@ impl Platform for LinuxPlatform {
         log::info!("activate is not implemented on Linux, ignoring the call")
     }
 
-    fn hide(&self) {
-        log::info!("hide is not implemented on Linux, ignoring the call")
-    }
-
-    fn hide_other_apps(&self) {
-        log::info!("hide_other_apps is not implemented on Linux, ignoring the call")
-    }
-
-    fn unhide_other_apps(&self) {
-        log::info!("unhide_other_apps is not implemented on Linux, ignoring the call")
-    }
-
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         self.connection.borrow().primary_display()
     }
@@ -995,6 +969,9 @@ impl Platform for LinuxPlatform {
 
         #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
         let identifier = self.connection.borrow().window_identifier();
+        #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
+        let directory =
+            portal_starting_directory(options.starting_directory, &self.background_executor());
 
         #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
         self.foreground_executor()
@@ -1006,6 +983,8 @@ impl Platform for LinuxPlatform {
                 };
 
                 let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
+                    .current_folder::<PathBuf>(directory.await)
+                    .unwrap_or_default()
                     .identifier(identifier.await)
                     .modal(true)
                     .title(title)
@@ -1113,11 +1092,6 @@ impl Platform for LinuxPlatform {
         done_rx
     }
 
-    fn can_select_mixed_files_and_dirs(&self) -> bool {
-        // org.freedesktop.portal.FileChooser only supports "pick files" and "pick directories".
-        false
-    }
-
     fn reveal_path(&self, path: &Path) {
         self.connection.borrow().reveal_path(path.to_owned());
     }
@@ -1209,48 +1183,14 @@ impl Platform for LinuxPlatform {
         });
     }
 
-    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
-        self.with_common(|common| {
-            common.callbacks.app_menu_action = Some(callback);
-        });
-    }
-
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
-        self.with_common(|common| {
-            common.callbacks.will_open_app_menu = Some(callback);
-        });
-    }
-
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        self.with_common(|common| {
-            common.callbacks.validate_app_menu_command = Some(callback);
-        });
-    }
-
     fn app_path(&self) -> Result<PathBuf> {
         // get the path of the executable of the current process
         let app_path = env::current_exe()?;
         Ok(app_path)
     }
 
-    fn set_menus(&self, menus: Vec<Menu>, _keymap: &Keymap) {
-        self.with_common(|common| {
-            common.menus = menus.into_iter().map(|menu| menu.owned()).collect();
-        })
-    }
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        self.with_common(|common| Some(common.menus.clone()))
-    }
-
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {
-        // todo(linux)
-    }
-
-    fn path_for_auxiliary_executable(&self, _name: &str) -> Result<PathBuf> {
-        Err(anyhow::Error::msg(
-            "Platform<LinuxPlatform>::path_for_auxiliary_executable is not implemented yet",
-        ))
+    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
+        gpui_util::sibling_executable(name)
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
@@ -1285,8 +1225,8 @@ impl Platform for LinuxPlatform {
     }
 
     #[cfg(feature = "credentials")]
-    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
-        let url = url.to_string();
+    fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+        let key = key.to_string();
         let username = username.to_string();
         let password = password.to_vec();
         self.background_executor().spawn(async move {
@@ -1294,8 +1234,8 @@ impl Platform for LinuxPlatform {
             keyring.unlock().await?;
             keyring
                 .create_item(
-                    KEYRING_LABEL,
-                    &vec![("url", &url), ("username", &username)],
+                    &key,
+                    &[(CREDENTIAL_KEY_ATTRIBUTE, &key), ("username", &username)],
                     password,
                     true,
                 )
@@ -1305,48 +1245,40 @@ impl Platform for LinuxPlatform {
     }
 
     #[cfg(feature = "credentials")]
-    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        let url = url.to_string();
+    fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        let key = key.to_string();
         self.background_executor().spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 
-            let items = keyring.search_items(&vec![("url", &url)]).await?;
-
-            for item in items.into_iter() {
-                if item.label().await.is_ok_and(|label| label == KEYRING_LABEL) {
-                    let attributes = item.attributes().await?;
-                    let username = attributes
-                        .get("username")
-                        .context("Cannot find username in stored credentials")?;
-                    item.unlock().await?;
-                    let secret = item.secret().await?;
-
-                    // we lose the zeroizing capabilities at this boundary,
-                    // a current limitation GPUI's credentials api
-                    return Ok(Some((username.to_string(), secret.to_vec())));
-                } else {
-                    continue;
-                }
-            }
-            Ok(None)
+            let items = keyring
+                .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
+                .await?;
+            let Some(item) = items.first() else {
+                return Ok(None);
+            };
+            let attributes = item.attributes().await?;
+            let username = attributes
+                .get("username")
+                .context("Cannot find username in stored credentials")?;
+            item.unlock().await?;
+            let secret = item.secret().await?;
+            Ok(Some((username.to_string(), secret.to_vec())))
         })
     }
 
     #[cfg(feature = "credentials")]
-    fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        let url = url.to_string();
+    fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
+        let key = key.to_string();
         self.background_executor().spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 
-            let items = keyring.search_items(&vec![("url", &url)]).await?;
-
-            for item in items.into_iter() {
-                if item.label().await.is_ok_and(|label| label == KEYRING_LABEL) {
-                    item.delete().await?;
-                    return Ok(());
-                }
+            let items = keyring
+                .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
+                .await?;
+            if let Some(item) = items.first() {
+                item.delete().await?;
             }
 
             Ok(())
@@ -1373,8 +1305,8 @@ impl Platform for LinuxPlatform {
         Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
     }
 
-    fn write_to_primary(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_primary(item)
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.connection.borrow().write_clipboard(kind, item)
     }
 
     fn clear_clipboard_if_owned(&self) -> bool {
@@ -1404,31 +1336,16 @@ impl Platform for LinuxPlatform {
         self.common.borrow().clipboard_images.replace(preferences);
     }
 
-    fn read_from_clipboard_async(
+    fn read_clipboard_async(
         &self,
+        kind: ClipboardKind,
     ) -> Task<Result<Option<ClipboardItem>, gpui::ClipboardReadError>> {
-        self.connection.borrow().read_from_clipboard_async()
+        self.connection.borrow().read_clipboard_async(kind)
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_clipboard(item)
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        self.connection.borrow().read_clipboard(kind)
     }
-
-    fn read_from_primary_async(
-        &self,
-    ) -> gpui::Task<Result<Option<ClipboardItem>, gpui::ClipboardReadError>> {
-        self.connection.borrow().read_from_primary_async()
-    }
-
-    fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.connection.borrow().read_from_primary()
-    }
-
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.connection.borrow().read_from_clipboard()
-    }
-
-    fn add_recent_document(&self, _path: &Path) {}
 }
 
 /// Sets the visibility of a window and returns whether it changed. Runs `shown_again` if the window
@@ -1444,6 +1361,26 @@ pub(crate) fn update_visibility(
         shown_again();
     }
     changed
+}
+
+#[cfg(all(
+    any(feature = "wayland", feature = "x11"),
+    any(test, feature = "xdg-portal")
+))]
+fn portal_starting_directory(
+    directory: Option<PathBuf>,
+    executor: &BackgroundExecutor,
+) -> Task<Option<PathBuf>> {
+    let Some(directory) = directory else {
+        return Task::ready(None);
+    };
+    executor.spawn(async move {
+        // The portal runs in a different process. Resolve relative paths here
+        // and omit the hint if the directory can't be opened.
+        let directory = std::path::absolute(directory).ok()?;
+        directory.read_dir().ok()?;
+        Some(directory)
+    })
 }
 
 /// Opens `target` with the first of the desktop's launchers that succeeds. Returns whether one
@@ -1887,9 +1824,11 @@ pub(super) fn keystroke_from_xkb(
         }
     }
 
-    // Ignore control characters (and DEL) for the purposes of key_char
-    let key_char =
-        (key_utf32 >= 32 && key_utf32 != 127 && !key_utf8.is_empty()).then_some(key_utf8);
+    // Ignore control characters (and DEL) for the purposes of key_char. AltGr is a separate
+    // modifier here, so ctrl-alt is always a shortcut and types nothing.
+    let types_text = !(modifiers.control && modifiers.alt);
+    let key_char = (types_text && key_utf32 >= 32 && key_utf32 != 127 && !key_utf8.is_empty())
+        .then_some(key_utf8);
 
     gpui::Keystroke {
         modifiers,
@@ -2199,7 +2138,7 @@ impl XkbKeyboardLayout {
     }
 
     /// The keyboard mapper of this generation.
-    pub(crate) fn mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+    fn make_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
         match &self.keymap {
             Some(keymap) => Rc::new(LinuxKeyboardMapper::new(
                 keymap.clone(),
@@ -2218,6 +2157,10 @@ impl PlatformKeyboardLayout for XkbKeyboardLayout {
 
     fn name(&self) -> &str {
         &self.identity.name
+    }
+
+    fn mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+        self.make_mapper()
     }
 }
 
@@ -2497,6 +2440,49 @@ mod tests {
     use gpui::{Point, px};
 
     #[test]
+    fn auxiliary_executable_is_beside_the_application() {
+        let platform = LinuxPlatform::new(gpui::WindowingModes::HEADLESS);
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            platform
+                .path_for_auxiliary_executable(exe.file_name().unwrap().to_str().unwrap())
+                .unwrap(),
+            exe
+        );
+        for invalid in [
+            "",
+            "..",
+            "../helper",
+            "subdir/helper",
+            "/helper",
+            "bad\0name",
+        ] {
+            assert!(platform.path_for_auxiliary_executable(invalid).is_err());
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[gpui::test]
+    async fn portal_starting_directory_uses_absolute_readable_folders(
+        executor: BackgroundExecutor,
+    ) {
+        assert_eq!(
+            portal_starting_directory(Some(PathBuf::from(".")), &executor).await,
+            Some(env::current_dir().unwrap())
+        );
+
+        let file = env::current_exe().unwrap();
+        for directory in [
+            None,
+            Some(file.join("missing")),
+            Some(file),
+            Some(PathBuf::from("bad\0path")),
+        ] {
+            assert_eq!(portal_starting_directory(directory, &executor).await, None);
+        }
+    }
+
+    #[test]
     fn power_mode_callbacks_can_reenter_and_replace_themselves() -> anyhow::Result<()> {
         let event_loop = EventLoop::<()>::try_new()?;
         let (common, _, _) = LinuxCommon::new(event_loop.get_signal());
@@ -2581,6 +2567,77 @@ mod tests {
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn xkb_state(layout: &str, shift: bool) -> State {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "pc105",
+            layout,
+            "",
+            None,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("test keymap should compile");
+        let mut state = State::new(&keymap);
+        if shift {
+            let shift = keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
+            state.update_mask(1 << shift, 0, 0, 0, 0, 0);
+        }
+        state
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn non_latin_layout_maps_shifted_comma_and_period_to_angle_brackets() {
+        let state = xkb_state("ru", true);
+        for (key_name, key, key_char) in [("AB08", "<", "\u{411}"), ("AB09", ">", "\u{42e}")] {
+            let keycode = state.get_keymap().key_by_name(key_name).unwrap();
+            let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
+            assert_eq!(keystroke.key, key);
+            assert_eq!(keystroke.key_char.as_deref(), Some(key_char));
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn control_shortcuts_report_non_ascii_characters_unless_alt_is_held() {
+        let state = xkb_state("de", false);
+        let keycode = state.get_keymap().key_by_name("AC10").unwrap();
+        for (modifiers, key_char) in [
+            (gpui::Modifiers::control(), Some("\u{f6}")),
+            (gpui::Modifiers::alt(), Some("\u{f6}")),
+            (
+                gpui::Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                None,
+            ),
+        ] {
+            let keystroke = keystroke_from_xkb(&state, modifiers, keycode);
+            assert_eq!(keystroke.key, "odiaeresis");
+            assert_eq!(keystroke.modifiers, modifiers);
+            assert_eq!(keystroke.key_char.as_deref(), key_char, "{modifiers:?}");
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn guess_ascii_matches_the_us_layout() {
+        for shift in [false, true] {
+            let state = xkb_state("us", shift);
+            for keycode in (0..=255).map(Keycode::new) {
+                if let Some(guess) = guess_ascii(keycode, shift) {
+                    let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
+                    assert_eq!(keystroke.key, guess.to_string(), "{keycode:?} {shift}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_is_within_click_distance() {
         let zero = Point::new(px(0.0), px(0.0));

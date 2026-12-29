@@ -49,7 +49,7 @@ impl Element for Probe {
         cx: &mut App,
     ) {
         let physical = point(window.viewport_size().width - px(40.), px(10.));
-        if window.mouse_position == physical {
+        if window.pointer.last_position() == physical {
             assert!(window.mirror.scope.is_some());
             assert_eq!(
                 window.mouse_hit_test.ids.first(),

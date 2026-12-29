@@ -1055,3 +1055,39 @@ much changed and however many blurs there are. A blur that is not drawn takes no
 Apple, Windows, and web backend changes are outside the Linux scope. The port
 uses the existing font cache, layout keys, bidi reshape and UAX #14 wrapping,
 and keeps the optional dependency graph.
+
+## Wave 5C-4 platform, clipboard and input
+
+Linux and shared changes were selected from upstream
+`20a819b73dec78cdbbe7cdf08584f929d6a16b77`.
+
+| Upstream | Port and fork adaptations |
+| --- | --- |
+| #350 | Pass `WindowBounds` as the sole initial geometry. Keep the fork's pre-commit Wayland and initial headless state, with the existing fallback for other windows. Skip Windows window management. |
+| #366 | Use optional sample time for touch velocity and dispatch time for other gesture timers. Keep Wayland's touch-to-pointer and phased scroll path. Skip iOS and browser clock conversion. |
+| #435 | Keep the device-pixel stroke width and use unrounded scaled thickness for the wave geometry. Keep the instance stride and pass the wave thickness from vertex to fragment in both wgpu instance transports. Skip Apple and Windows shaders. |
+| #449 | Read keymap bytes before the first NUL. Keep the previous keyboard state when a keymap fails to load and keep the existing missing-keymap guards. The Wayland feature uses the existing memmap2 dependency version. |
+| #541 | Cancel modifier taps on other inputs, caps-lock transitions, and activation changes. Keep keypad and physical-key metadata on real events and use keyboard modality on a synthesized tap. |
+| #551 | Port shared bounds and display updates and X11 placement. Keep the existing renderer sizing and ConfigureNotify synchronization. Skip macOS display wake and native Apple and Windows setters. |
+| #553 | Move menu ownership to App and put the keyboard mapper on the active layout. Keep the XKB mapper, layout generation, and existing fork optional capabilities. Skip upstream release workflow instructions. |
+| #645 | Set Wayland title and app ID at toplevel creation while keeping the first empty commit ahead of renderer creation. |
+| #715 | The existing X11 selection and Wayland source already send typed image bytes through the MIME snapshot. Keep those transports and test a mixed image and text offer. Skip the upstream single-image clipboard helpers. |
+| #770 | Gate protocol-specific methods using GPUI's resolved features and retain deprecated application fallbacks. Keep shared fork frame, rest, drag, input area, and rendering hooks. Skip foreign backend implementations and their release tooling. |
+| #763 | Apply cursor-hide policy to text committed or composed through PlatformInputHandler. Keep the full Wayland v3 batch and XIM empty-preedit guard, and use the pointer-press path for compose completion. |
+| #780 | Resolve a single executable name beside the current program through the shared helper. Skip Windows extension handling at the backend call site. |
+| #796 | Remove Zed service routing, action namespaces, and secondary-window size policy. Linux stores and looks up caller-supplied credential keys. Keep the fork's credential feature gate and headless environment aliases. Skip foreign backend names and private pasteboard metadata. |
+| #822 | Resolve page deltas against each scrolled viewport, including scroll axis redirection and the inspector. Keep mirror and presentation transforms. Skip Windows wheel configuration, browser event conversion, and their native tests. |
+| #885 | Forward the optional starting folder through the test platform and the Linux portal path. Resolve relative or unreadable directories on the background executor. Skip Apple and Windows picker implementations. |
+| #940 | Preserve the fork's US-position table and verify the angle bracket mappings with a non-Latin XKB group. |
+| #945 | Add the illumos OS identity and headless facade path. Wayland and X11 remain Linux and FreeBSD features. Skip upstream documentation site changes. |
+| #965 | Route standard and primary selections through ClipboardKind and retain deprecated App aliases. Keep native ownership, async acquisition, error reporting, and MIME negotiation. Skip foreign backend implementations and the fork's unused legacy X11 adapter. |
+| #994 | Let the backend report hover and default quit behavior. Share typed-character matching and keep Linux layout-specific binding display, round-tripping, and AltGr handling. Skip foreign backend implementations. |
+| #1160 | Guard both XKB reads, retaining the old state on a failed refresh. Keep X11 keyboard repeat and event processing. |
+| #1195 | The fork already reads the entire drop property up to its bounded transfer size and rejects truncated replies. Keep that bound and the XDND replies, and test a URI list over 4 KiB. |
+| #1216 | Clamp Wayland drawable size while preserving compositor-assigned layer-shell protocol sizes, deferred configure handling, and presentation feedback. |
+| #1238 | Track whether the pointer is inside while retaining its last position. Keep the fork's successfully presented hitbox selection, mirrored captures, and native drag exit ordering. Skip web and Windows pointer-enter changes. |
+
+Range-only input handlers receive selection offsets through the default
+`set_selected_text_range_with_direction` method. Direction-aware handlers
+receive both offsets and the active end from Wayland text-input-v3.
+`Keystroke` retains its defaulted `is_keypad` and `us_key` fields.

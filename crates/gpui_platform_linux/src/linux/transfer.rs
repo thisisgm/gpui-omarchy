@@ -689,6 +689,22 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_images_are_offered_in_their_own_format_alongside_text() {
+        let mut item = ClipboardItem::new_image(&Image {
+            id: 1,
+            format: ImageFormat::PNG,
+            bytes: b"encoded".to_vec(),
+        });
+        item.entries
+            .extend(ClipboardItem::new_string("caption".into()).entries);
+        let payload = snapshot(&item).unwrap();
+        assert_eq!(&*payload.get("image/png").unwrap(), b"encoded");
+        for mime in TEXT_TYPES {
+            assert_eq!(&*payload.get(mime).unwrap(), b"caption");
+        }
+    }
+
+    #[test]
     fn clipboard_decodes_preferred_and_unlisted_image_types() {
         let custom = ImageFormat::from_mime_type("image/vnd.example+raster").unwrap();
         let preferences = gpui::ClipboardImagePreferences::new(std::slice::from_ref(&custom));

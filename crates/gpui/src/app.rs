@@ -50,18 +50,18 @@ use crate::InspectorElementRegistry;
 use crate::asset_cache::CachedLoad;
 use crate::subscription::SingleSubscriberSet;
 use crate::{
-    Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
-    AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
-    BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DispatchPhase,
-    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FileDropEvent,
-    FocusHandle, FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
-    LayoutId, Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
-    RenderablePromptHandle, Reservation, SharedString, SubscriberSet, Subscription, SvgRenderer,
-    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
-    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
-    WindowInvalidator, WindowingRequest,
+    Action, ActionBuildError, ActionRegistry, ActivityGuard, Any, AnyView, AnyWindowHandle,
+    AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource, BackgroundExecutor, Bounds,
+    ClipboardItem, ClipboardKind, ClipboardReadError, CursorStyle, DispatchPhase, DisplayChanges,
+    DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FileDropEvent, FocusHandle,
+    FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId,
+    Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder,
+    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
+    Reservation, SharedString, SubscriberSet, Subscription, SvgRenderer, SystemNotification,
+    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, Window,
+    WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowInvalidator,
+    WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
     rest::{self, HeapTrim},
@@ -320,7 +320,7 @@ impl Application {
     ///
     /// Defaults to windowed. On Linux, the default environment is the process's own, and the app
     /// starts headless if that names no allowed display server. On macOS, headless means the app
-    /// starts without a Dock icon or menu bar ([`ActivationPolicy::Accessory`]). Has no effect on
+    /// starts without a Dock icon or menu bar ([`crate::ActivationPolicy::Accessory`]). Has no effect on
     /// other platforms.
     pub fn with_windowing(self, request: WindowingRequest) -> Self {
         self.0.borrow().platform.set_initial_windowing(request);
@@ -417,7 +417,7 @@ impl Application {
         self.0.borrow().text_system.clone()
     }
 
-    /// Returns the file URL of the executable with the specified name in the application bundle
+    /// Resolves a bundled helper by name. See [`App::path_for_auxiliary_executable`].
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
         self.0.borrow().path_for_auxiliary_executable(name)
     }
@@ -547,7 +547,8 @@ impl MissingGlyphCallbackSlot {
 /// Defines when the application should automatically quit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuitMode {
-    /// Use [`QuitMode::Explicit`] on macOS and [`QuitMode::LastWindowClosed`] on other platforms.
+    /// Follow the platform's convention: [`QuitMode::LastWindowClosed`] on Windows, Linux,
+    /// FreeBSD and illumos, and [`QuitMode::Explicit`] on macOS, iOS and the web.
     #[default]
     Default,
     /// Quit automatically when the last window is closed.
@@ -564,16 +565,29 @@ pub enum QuitMode {
 pub enum CursorHideMode {
     /// Never hide the cursor automatically.
     Never,
-    /// Hide on character-producing key presses (typing).
+    /// Hide on character-producing key presses and text input, including IME composition.
     OnTyping,
-    /// Hide on character-producing key presses, *and* when a key binding
+    /// Hide as for [`Self::OnTyping`], *and* when a key binding
     /// resolves to an action that consumes the keystroke.
     #[default]
     OnTypingAndAction,
 }
 
+impl CursorHideMode {
+    pub(crate) fn hides_on_typing(self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::OnTyping | Self::OnTypingAndAction => true,
+        }
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    deprecated(since = "0.4.0", note = "use native window tabs only on macOS instead")
+)]
 pub struct SystemWindowTab {
     pub id: WindowId,
     pub title: SharedString,
@@ -581,6 +595,7 @@ pub struct SystemWindowTab {
     pub last_active_at: Instant,
 }
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl SystemWindowTab {
     /// Create a new instance of the window tab.
     pub fn new(title: SharedString, handle: AnyWindowHandle) -> Self {
@@ -594,14 +609,21 @@ impl SystemWindowTab {
 }
 
 /// A controller for managing window tabs.
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 #[derive(Default)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    deprecated(since = "0.4.0", note = "use native window tabs only on macOS instead")
+)]
 pub struct SystemWindowTabController {
     visible: Option<bool>,
     tab_groups: FxHashMap<usize, Vec<SystemWindowTab>>,
 }
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl Global for SystemWindowTabController {}
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl SystemWindowTabController {
     /// Create a new instance of the window tab controller.
     pub fn new() -> Self {
@@ -1016,6 +1038,7 @@ pub struct App {
     pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
     pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
+    menus: RefCell<Option<Vec<Menu>>>,
     pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
     pub(crate) keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
     pub(crate) global_action_listeners:
@@ -1141,7 +1164,7 @@ impl App {
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
         let entities = EntityMap::new();
         let keyboard_layout = platform.keyboard_layout();
-        let keyboard_mapper = platform.keyboard_mapper();
+        let keyboard_mapper = keyboard_layout.mapper();
         let power_mode = platform.power_mode();
 
         #[cfg(any(test, gpui_leak_detection))]
@@ -1185,6 +1208,7 @@ impl App {
                 window_handles: FxHashMap::default(),
                 focus_handles: Arc::new(RwLock::new(FocusMap::default())),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
+                menus: RefCell::new(None),
                 keyboard_layout,
                 keyboard_mapper,
                 global_action_listeners: Default::default(),
@@ -1248,6 +1272,7 @@ impl App {
         });
 
         init_app_menus(platform.as_ref(), &app.borrow());
+        #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
         SystemWindowTabController::init(&mut app.borrow_mut());
         #[cfg(feature = "profiler")]
         crate::profiler::journal::observe_power(&app.borrow());
@@ -1258,7 +1283,7 @@ impl App {
                 if let Some(app) = app.upgrade() {
                     let cx = &mut app.borrow_mut();
                     cx.keyboard_layout = cx.platform.keyboard_layout();
-                    cx.keyboard_mapper = cx.platform.keyboard_mapper();
+                    cx.keyboard_mapper = cx.keyboard_layout.mapper();
                     cx.keyboard_layout_observers
                         .clone()
                         .retain(move |callback| (callback)(cx));
@@ -1922,16 +1947,19 @@ impl App {
     }
 
     /// Hide the application at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn hide(&self) {
         self.platform.hide();
     }
 
     /// Hide other applications at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn hide_other_apps(&self) {
         self.platform.hide_other_apps();
     }
 
     /// Unhide other applications at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn unhide_other_apps(&self) {
         self.platform.unhide_other_apps();
     }
@@ -2106,7 +2134,7 @@ impl App {
         }))
     }
 
-    /// Observes mobile application lifecycle changes. Desktop platforms do not
+    /// Observes OS-managed application lifecycle changes. Desktop platforms do not
     /// emit these events. On iOS these currently describe the single connected
     /// scene, not individual windows.
     ///
@@ -2164,22 +2192,49 @@ impl App {
         self.platform.text_scale_factor()
     }
 
+    /// Reads data from the given clipboard.
+    pub fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        self.platform.read_clipboard(kind)
+    }
+
+    /// Reads data from the given clipboard, resolving once the contents
+    /// are available.
+    ///
+    /// Prefer this over [`App::read_clipboard`] in code that can await:
+    /// on platforms where clipboard access is asynchronous and
+    /// permission-gated (e.g. web), the synchronous read always returns
+    /// `None` while this method performs a real read.
+    pub fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        self.platform.read_clipboard_async(kind)
+    }
+
+    /// Writes data to the given clipboard.
+    pub fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.platform.write_clipboard(kind, item)
+    }
+
     /// Reads data from the platform clipboard.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard(ClipboardKind::Standard) instead"
+    )]
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_clipboard()
+        self.read_clipboard(ClipboardKind::Standard)
     }
 
     /// Reads data from the platform clipboard, resolving once the contents
     /// are available.
-    ///
-    /// Prefer this over [`App::read_from_clipboard`] in code that can await:
-    /// on platforms where clipboard access is asynchronous and
-    /// permission-gated (e.g. web), the synchronous read always returns
-    /// `None` while this method performs a real read.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard_async(ClipboardKind::Standard) instead"
+    )]
     pub fn read_from_clipboard_async(
         &self,
     ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-        self.platform.read_from_clipboard_async()
+        self.read_clipboard_async(ClipboardKind::Standard)
     }
 
     /// Sets the text rendering mode for the application.
@@ -2227,88 +2282,109 @@ impl App {
     }
 
     /// Replaces the platform clipboard with the supplied item.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use write_clipboard(ClipboardKind::Standard, item) instead"
+    )]
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.platform.write_to_clipboard(item)
+        self.write_clipboard(ClipboardKind::Standard, item)
     }
 
     /// Reads data from the primary selection buffer.
     /// Only available on Linux.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard(ClipboardKind::Primary) instead"
+    )]
     pub fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_primary()
+        self.read_clipboard(ClipboardKind::Primary)
     }
 
     /// Reads PRIMARY after acquisition completes, including a pending native prefetch.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard_async(ClipboardKind::Primary) instead"
+    )]
     pub fn read_from_primary_async(
         &self,
     ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-        self.platform.read_from_primary_async()
+        self.read_clipboard_async(ClipboardKind::Primary)
     }
 
     /// Writes data to the primary selection buffer.
     /// Only available on Linux.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use write_clipboard(ClipboardKind::Primary, item) instead"
+    )]
     pub fn write_to_primary(&self, item: ClipboardItem) {
-        self.platform.write_to_primary(item)
+        self.write_clipboard(ClipboardKind::Primary, item)
     }
 
     /// Reads data from macOS's "Find" pasteboard.
-    ///
-    /// Used to share the current search string between apps.
-    ///
-    /// https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
     #[cfg(target_os = "macos")]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard(ClipboardKind::Find) instead"
+    )]
     pub fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_find_pasteboard()
+        self.read_clipboard(ClipboardKind::Find)
     }
 
     /// Writes data to macOS's "Find" pasteboard.
-    ///
-    /// Used to share the current search string between apps.
-    ///
-    /// https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
     #[cfg(target_os = "macos")]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use write_clipboard(ClipboardKind::Find, item) instead"
+    )]
     pub fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        self.platform.write_to_find_pasteboard(item)
+        self.write_clipboard(ClipboardKind::Find, item)
     }
 
     /// Writes credentials to the platform keychain.
+    ///
+    /// Choose a stable, application-specific key such as `com.example.myapp:github.com`.
+    /// GPUI does not add an application namespace. The key can be visible in the
+    /// system credential manager, so do not include secrets in it.
     pub fn write_credentials(
         &self,
-        url: &str,
+        key: &str,
         username: &str,
         password: &[u8],
     ) -> Task<Result<()>> {
-        self.platform.write_credentials(url, username, password)
+        self.platform.write_credentials(key, username, password)
     }
 
-    /// Atomically writes credentials unless an item with this URL and username exists.
+    /// Atomically writes credentials unless an item with this key and username exists.
+    /// Choose the key as for [`Self::write_credentials`].
     ///
     /// Returns `true` if written, or `false` if the existing item was left unchanged.
     ///
     /// # Errors
     ///
-    /// Returns an error if Keychain access fails or the platform lacks support.
-    #[cfg(target_os = "macos")]
+    /// Returns an error if the credential store fails or the platform does not
+    /// support atomic creation. Currently supported on macOS and iOS.
     pub fn write_credentials_if_not_exists(
         &self,
-        url: &str,
+        key: &str,
         username: &str,
         password: &[u8],
     ) -> Task<Result<bool>> {
         self.platform
-            .write_credentials_if_not_exists(url, username, password)
+            .write_credentials_if_not_exists(key, username, password)
     }
 
-    /// Reads credentials from the platform keychain.
-    pub fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        self.platform.read_credentials(url)
+    /// Reads credentials using the key supplied to [`Self::write_credentials`].
+    pub fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        self.platform.read_credentials(key)
     }
 
-    /// Deletes credentials from the platform keychain.
-    pub fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        self.platform.delete_credentials(url)
+    /// Deletes credentials using the key supplied to [`Self::write_credentials`].
+    pub fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
+        self.platform.delete_credentials(key)
     }
 
     /// Directs the platform's default browser to open the given URL.
@@ -2316,7 +2392,7 @@ impl App {
         self.platform.open_url(url);
     }
 
-    /// Registers the given URL scheme (e.g. `zed` for `zed://` urls) to be
+    /// Registers the given URL scheme (e.g. `myapp` for `myapp://` URLs) to be
     /// opened by the current app.
     ///
     /// On some platforms (e.g. macOS) you may be able to register URL schemes
@@ -2392,7 +2468,10 @@ impl App {
         self.platform.platform_info()
     }
 
-    /// Returns the file URL of the executable with the specified name in the application bundle
+    /// Resolves a helper executable by filename in the application bundle.
+    ///
+    /// On Windows, Linux and FreeBSD this returns a path beside the running
+    /// executable without checking for existence. Windows adds `.exe` if omitted.
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
         self.platform.path_for_auxiliary_executable(name)
     }
@@ -2491,10 +2570,11 @@ impl App {
     /// Only has an effect on macOS, where [`Self::request_windowing`] normally sets it. Use this
     /// for an accessory app that shows windows, such as a menu bar utility. It overrides the
     /// policy until the next [`Self::request_windowing`], and the app counts as headless while
-    /// `Accessory`. After switching to [`ActivationPolicy::Regular`], activate the app yourself
+    /// `Accessory`. After switching to [`crate::ActivationPolicy::Regular`], activate the app yourself
     /// with [`Self::activate`]; otherwise its menu bar may not appear until the app is
     /// reactivated.
-    pub fn set_activation_policy(&mut self, policy: ActivationPolicy) {
+    #[cfg(target_os = "macos")]
+    pub fn set_activation_policy(&mut self, policy: crate::ActivationPolicy) {
         self.platform.set_activation_policy(policy);
     }
 
@@ -3304,12 +3384,13 @@ impl App {
     /// Sets the menu bar for this application. This will replace any existing menu bar.
     pub fn set_menus(&self, menus: impl IntoIterator<Item = Menu>) {
         let menus: Vec<Menu> = menus.into_iter().collect();
-        self.platform.set_menus(menus, &self.keymap.borrow());
+        self.platform.install_menus(&menus, &self.keymap.borrow());
+        self.menus.replace(Some(menus));
     }
 
-    /// Gets the menu bar for this application.
-    pub fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        self.platform.get_menus()
+    /// Returns the last menu bar passed to [`Self::set_menus`], or `None` if never set.
+    pub fn get_menus(&self) -> Option<Vec<Menu>> {
+        self.menus.borrow().clone()
     }
 
     /// Sets the right click menu for the app icon in the dock
@@ -3318,20 +3399,20 @@ impl App {
     }
 
     /// Performs the action associated with the given dock menu item, only used on Windows for now.
+    #[cfg(target_os = "windows")]
     pub fn perform_dock_menu_action(&self, action: usize) {
         self.platform.perform_dock_menu_action(action);
     }
 
-    /// Adds given path to the bottom of the list of recent paths for the application.
-    /// The list is usually shown on the application icon's context menu in the dock,
-    /// and allows to open the recent files via that context menu.
-    /// If the path is already in the list, it will be moved to the bottom of the list.
+    /// Adds a path to the application's recent documents where supported.
+    /// The operating system controls how the list is ordered and displayed.
     pub fn add_recent_document(&self, path: &Path) {
         self.platform.add_recent_document(path);
     }
 
     /// Updates the jump list with the updated list of recent paths for the application, only used on Windows for now.
     /// Note that this also sets the dock menu on Windows.
+    #[cfg(target_os = "windows")]
     pub fn update_jump_list(
         &self,
         menus: Vec<MenuItem>,
@@ -3895,7 +3976,7 @@ impl App {
                     let quit_on_empty = match cx.quit_mode {
                         QuitMode::Explicit => false,
                         QuitMode::LastWindowClosed => true,
-                        QuitMode::Default => cfg!(not(target_os = "macos")),
+                        QuitMode::Default => cx.platform.quits_after_last_window_by_default(),
                     };
 
                     if quit_on_empty && cx.windows.is_empty() {
@@ -4278,6 +4359,7 @@ impl<'a, T: 'static> std::ops::DerefMut for GpuiBorrow<'a, T> {
 
 #[cfg(test)]
 mod test {
+    use crate::{ClipboardItem, ClipboardKind};
     use std::{
         cell::{Cell, RefCell},
         ffi::OsString,
@@ -4290,10 +4372,12 @@ mod test {
 
     use crate::{
         AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        SystemWindowTab, SystemWindowTabController, TestAppContext, Window, WindowId,
-        WindowOptions,
+        TestAppContext, Window, WindowOptions,
     };
+    #[cfg(target_os = "macos")]
+    use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_sync_tab_group_follows_platform_grouping(cx: &mut TestAppContext) {
         let first_window = cx.add_window(|_, _| Empty);
@@ -4342,6 +4426,7 @@ mod test {
         });
     }
 
+    #[cfg(target_os = "macos")]
     fn tab_ids(controller: &SystemWindowTabController, id: WindowId) -> Vec<WindowId> {
         controller
             .tabs(id)
@@ -4351,6 +4436,7 @@ mod test {
             .collect()
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_sync_tab_group_keeps_dragged_order(cx: &mut TestAppContext) {
         let first_window = cx.add_window(|_, _| Empty);
@@ -4400,6 +4486,7 @@ mod test {
         });
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_add_tab_after_sync_keeps_existing_groups(cx: &mut TestAppContext) {
         let windows: Vec<_> = (0..4).map(|_| cx.add_window(|_, _| Empty)).collect();
@@ -4645,11 +4732,11 @@ mod test {
     #[gpui::test]
     async fn test_restart_preserves_path_and_arguments(cx: &mut TestAppContext) {
         #[cfg(unix)]
-        let user_data_dir = OsString::from_vec(b"/tmp/zed data/\xff".to_vec());
+        let user_data_dir = OsString::from_vec(b"/tmp/app data/\xff".to_vec());
         #[cfg(not(unix))]
-        let user_data_dir = OsString::from("C:\\zed data");
+        let user_data_dir = OsString::from("C:\\app data");
         let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
-        let restart_path = PathBuf::from("updated-zed");
+        let restart_path = PathBuf::from("updated-app");
         let _application =
             super::Application(cx.app.clone()).with_restart_arguments(arguments.clone());
         let restart = cx.expect_restart();
@@ -4668,7 +4755,7 @@ mod test {
     async fn test_restart_arguments_can_be_set_after_launch(cx: &mut TestAppContext) {
         let _application = super::Application(cx.app.clone())
             .with_restart_arguments(vec![OsString::from("--launch-argument")]);
-        let arguments = vec![OsString::from("zed://open-after-restart")];
+        let arguments = vec![OsString::from("myapp://open-after-restart")];
         let restart = cx.expect_restart();
 
         cx.update(|cx| {
@@ -4682,6 +4769,60 @@ mod test {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+
+    #[gpui::test]
+    async fn clipboard_kinds_are_independent(cx: &mut TestAppContext) {
+        let kinds = [
+            ClipboardKind::Standard,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            ClipboardKind::Primary,
+            #[cfg(target_os = "macos")]
+            ClipboardKind::Find,
+        ];
+        let item = |kind: ClipboardKind| ClipboardItem::new_string(format!("{kind:?}"));
+
+        for kind in kinds {
+            assert_eq!(cx.update(|cx| cx.read_clipboard(kind)), None);
+            cx.update(|cx| cx.write_clipboard(kind, item(kind)));
+        }
+        for kind in kinds {
+            assert_eq!(cx.update(|cx| cx.read_clipboard(kind)), Some(item(kind)));
+            let read = cx.update(|cx| cx.read_clipboard_async(kind));
+            assert_eq!(read.await, Ok(Some(item(kind))));
+        }
+    }
+
+    #[gpui::test]
+    #[expect(deprecated, reason = "checks the deprecated clipboard aliases")]
+    async fn deprecated_clipboard_methods_select_their_kind(cx: &mut TestAppContext) {
+        let item = |text: &str| ClipboardItem::new_string(text.into());
+
+        cx.update(|cx| {
+            cx.write_to_clipboard(item("standard"));
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                cx.write_to_primary(item("primary"));
+                assert_eq!(
+                    cx.read_clipboard(ClipboardKind::Primary),
+                    Some(item("primary"))
+                );
+                assert_eq!(cx.read_from_primary(), Some(item("primary")));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                cx.write_to_find_pasteboard(item("find"));
+                assert_eq!(cx.read_clipboard(ClipboardKind::Find), Some(item("find")));
+                assert_eq!(cx.read_from_find_pasteboard(), Some(item("find")));
+            }
+            assert_eq!(
+                cx.read_clipboard(ClipboardKind::Standard),
+                Some(item("standard"))
+            );
+            assert_eq!(cx.read_from_clipboard(), Some(item("standard")));
+        });
+        let read = cx.update(|cx| cx.read_from_clipboard_async());
+        assert_eq!(read.await, Ok(Some(item("standard"))));
     }
 
     #[gpui::test]

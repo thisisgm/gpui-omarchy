@@ -10,7 +10,7 @@ use crate::{
     FrameRequestSource, GpuSpecs, HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
     RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowParams, WindowVisibility,
+    WindowParams, WindowVisibility,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use crate::{DevicePixels, HeadlessRendererFactory, PlatformHeadlessRenderer, TrimLevel};
@@ -254,6 +254,21 @@ impl HasDisplayHandle for HeadlessWindow {
 }
 
 impl PlatformWindow for HeadlessWindow {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn request_decorations(&self, _decorations: crate::WindowDecorations) {}
+
+    crate::if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    crate::if_wayland! {
+        fn set_exclusive_zone(&self, _zone: Pixels) {}
+        fn set_exclusive_edge(&self, _edge: crate::layer_shell::Anchor) {}
+        fn set_client_corner_radii(&self, _radii: crate::Corners<Pixels>) {}
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.window_bounds().get_bounds()
     }
@@ -421,7 +436,11 @@ impl PlatformWindow for HeadlessWindow {
 
     fn on_close(&self, _callback: Box<dyn FnOnce()>) {}
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    #[cfg(target_os = "windows")]
+    fn on_hit_test_window_control(
+        &self,
+        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+    ) {
     }
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
@@ -475,7 +494,6 @@ mod tests {
         windows
             .open(
                 WindowParams {
-                    bounds: window_bounds.get_bounds(),
                     window_bounds,
                     window_background: WindowBackgroundAppearance::Opaque,
                     window_decorations: WindowDecorations::Server,

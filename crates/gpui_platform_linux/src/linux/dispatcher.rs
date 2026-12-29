@@ -6,7 +6,6 @@ use calloop::{
 use gpui_util::ResultExt;
 
 use std::{
-    mem::MaybeUninit,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -305,24 +304,31 @@ impl PlatformDispatcher for LinuxDispatcher {
 
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
         std::thread::spawn(move || {
-            // SAFETY: always safe to call
-            let thread_id = unsafe { libc::pthread_self() };
-
-            let policy = libc::SCHED_FIFO;
-            let sched_priority = 65;
-
-            // SAFETY: all sched_param members are valid when initialized to zero.
-            let mut sched_param =
-                unsafe { MaybeUninit::<libc::sched_param>::zeroed().assume_init() };
-            sched_param.sched_priority = sched_priority;
-            // SAFETY: sched_param is a valid initialized structure
-            let result = unsafe { libc::pthread_setschedparam(thread_id, policy, &sched_param) };
-            if result != 0 {
-                log::warn!("failed to set realtime thread priority");
-            }
-
+            set_realtime_priority();
             f();
         });
+    }
+}
+
+#[cfg(target_os = "illumos")]
+fn set_realtime_priority() {}
+
+#[cfg(not(target_os = "illumos"))]
+fn set_realtime_priority() {
+    use std::mem::MaybeUninit;
+    // SAFETY: always safe to call
+    let thread_id = unsafe { libc::pthread_self() };
+
+    let policy = libc::SCHED_FIFO;
+    let sched_priority = 65;
+
+    // SAFETY: all sched_param members are valid when initialized to zero.
+    let mut sched_param = unsafe { MaybeUninit::<libc::sched_param>::zeroed().assume_init() };
+    sched_param.sched_priority = sched_priority;
+    // SAFETY: sched_param is a valid initialized structure
+    let result = unsafe { libc::pthread_setschedparam(thread_id, policy, &sched_param) };
+    if result != 0 {
+        log::warn!("failed to set realtime thread priority");
     }
 }
 
