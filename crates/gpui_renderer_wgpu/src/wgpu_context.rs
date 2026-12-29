@@ -444,7 +444,11 @@ impl WgpuContext {
     /// The same device, with none of the pipelines that were built for it.
     #[cfg(test)]
     pub(crate) fn with_own_pipelines(&self) -> Self {
-        let uses_texture = Self::requires_texture_instance_data(&self.adapter);
+        self.with_instance_transport(self.uses_texture_instance_data())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_instance_transport(&self, uses_texture: bool) -> Self {
         let pipelines = SharedPipelines::new(Arc::clone(&self.device), uses_texture, None);
         Self {
             pipelines: Arc::new(pipelines),
@@ -1144,7 +1148,7 @@ impl WgpuContext {
     }
 
     pub fn uses_texture_instance_data(&self) -> bool {
-        Self::requires_texture_instance_data(&self.adapter)
+        self.pipelines.uses_texture_instance_data
     }
 
     fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {

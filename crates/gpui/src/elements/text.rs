@@ -1145,6 +1145,7 @@ pub struct InteractiveText {
     hover_listener: Option<Box<dyn Fn(Option<usize>, MouseMoveEvent, &mut Window, &mut App)>>,
     tooltip_builder: Option<Rc<dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>>>,
     tooltip_id: Option<TooltipId>,
+    tooltip_hitbox_index: usize,
     clickable_ranges: Vec<Range<usize>>,
 }
 
@@ -1159,7 +1160,50 @@ pub struct InteractiveTextState {
     mouse_down_index: Rc<Cell<Option<usize>>>,
     hovered_index: Rc<Cell<Option<usize>>>,
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
+    tooltip_source: Option<Rc<RefCell<InteractiveTextTooltipSource>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
+}
+
+#[derive(Default)]
+struct InteractiveTextTooltipSource {
+    latest: Option<InteractiveTextTooltipLayout>,
+    presented: Option<InteractiveTextTooltipLayout>,
+}
+
+struct InteractiveTextTooltipLayout {
+    hitbox_id: crate::HitboxId,
+    hitbox_index: usize,
+    layout: TextLayout,
+}
+
+impl InteractiveTextTooltipSource {
+    fn update(&mut self, latest: InteractiveTextTooltipLayout, window: &Window) {
+        // A draw can replace the rendered frame before the pointer frame is presented.
+        if self.latest.as_ref().is_some_and(|source| {
+            window
+                .tooltip_hitbox_bounds(source.hitbox_id, source.hitbox_index)
+                .is_some()
+        }) {
+            self.presented = self.latest.take();
+        }
+        self.latest = Some(latest);
+    }
+
+    fn index_for_pointer(&self, window: &Window) -> Option<usize> {
+        let (source, bounds) = [&self.latest, &self.presented]
+            .into_iter()
+            .flatten()
+            .find_map(|source| {
+                let bounds = window.tooltip_hitbox_bounds(source.hitbox_id, source.hitbox_index)?;
+                Some((source, bounds))
+            })?;
+        let position = window.mouse_position_for_hitbox(source.hitbox_id);
+        if bounds.contains(&position) {
+            source.layout.index_for_position(position).ok()
+        } else {
+            None
+        }
+    }
 }
 
 /// InteractiveTest is a wrapper around StyledText that adds mouse interactions.
@@ -1173,6 +1217,7 @@ impl InteractiveText {
             hover_listener: None,
             tooltip_builder: None,
             tooltip_id: None,
+            tooltip_hitbox_index: 0,
             clickable_ranges: Vec::new(),
         }
     }
@@ -1269,11 +1314,13 @@ impl Element for InteractiveText {
                         // If there is no longer a tooltip builder, remove the active tooltip.
                         interactive_state.long_press_tooltip_active.set(false);
                         interactive_state.active_tooltip.take();
+                        interactive_state.tooltip_source = None;
                     }
                 }
 
                 self.text
                     .prepaint(None, inspector_id, bounds, state, window, cx);
+                self.tooltip_hitbox_index = window.next_hitbox_index();
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                 (hitbox, interactive_state)
             },
@@ -1297,7 +1344,7 @@ impl Element for InteractiveText {
         window.with_element_state::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
-                let interactive_state = interactive_state.unwrap_or_default();
+                let mut interactive_state = interactive_state.unwrap_or_default();
                 if let Some(click_listener) = self.click_listener.take() {
                     let mouse_position = window.mouse_position();
                     if let Ok(ix) = text_layout.index_for_position(mouse_position)
@@ -1373,29 +1420,31 @@ impl Element for InteractiveText {
 
                 if let Some(tooltip_builder) = self.tooltip_builder.clone() {
                     let active_tooltip = interactive_state.active_tooltip.clone();
-                    let source = hitbox.id;
+                    let source = interactive_state
+                        .tooltip_source
+                        .get_or_insert_with(Default::default);
+                    source.borrow_mut().update(
+                        InteractiveTextTooltipLayout {
+                            hitbox_id: hitbox.id,
+                            hitbox_index: self.tooltip_hitbox_index,
+                            layout: text_layout.clone(),
+                        },
+                        window,
+                    );
                     let build_tooltip = Rc::new({
-                        let tooltip_is_hoverable = false;
-                        let text_layout = text_layout.clone();
+                        let source = source.clone();
                         move |window: &mut Window, cx: &mut App| {
-                            text_layout
-                                .index_for_position(window.mouse_position_for_hitbox(source))
-                                .ok()
-                                .and_then(|position| tooltip_builder(position, window, cx))
-                                .map(|view| (view, tooltip_is_hoverable))
+                            let index = source.borrow().index_for_pointer(window)?;
+                            tooltip_builder(index, window, cx).map(|view| (view, false))
                         }
                     });
 
-                    // Use bounds instead of testing hitbox since this is called during prepaint.
                     let check_is_hovered_during_prepaint = Rc::new({
-                        let source_bounds = hitbox.bounds;
-                        let text_layout = text_layout.clone();
+                        let source = source.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
-                            let position = window.mouse_position_for_hitbox(source);
-                            text_layout.index_for_position(position).is_ok()
-                                && source_bounds.contains(&position)
-                                && pending_mouse_down.get().is_none()
+                            pending_mouse_down.get().is_none()
+                                && source.borrow().index_for_pointer(window).is_some()
                         }
                     });
 

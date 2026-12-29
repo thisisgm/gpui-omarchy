@@ -223,6 +223,11 @@ struct ItemLayout {
     size: Size<Pixels>,
 }
 
+enum ListPrepaintRetry {
+    Reveal(ListOffset),
+    Autoscroll(ListOffset),
+}
+
 struct PinnedHeader {
     item: ItemLayout,
     bounds: Bounds<Pixels>,
@@ -1575,7 +1580,7 @@ impl StateInner {
         render_item: &mut RenderItemFn,
         window: &mut Window,
         cx: &mut App,
-    ) -> Result<LayoutItemsResponse, ListOffset> {
+    ) -> Result<LayoutItemsResponse, ListPrepaintRetry> {
         let item_width = bounds.size.width - padding.along(Axis::Horizontal);
         window.transact(|window| {
             match self.measuring_behavior {
@@ -1632,14 +1637,15 @@ impl StateInner {
                                 // header moves back down as earlier rows scroll into view.
                                 let reserve =
                                     header.item.size.height.min(header.viewport.size.height);
-                                return Err(self.offset_before_item(
+                                let offset = self.offset_before_item(
                                     item.index,
                                     -reserve,
                                     item_width,
                                     render_item,
                                     window,
                                     cx,
-                                ));
+                                );
+                                return Err(ListPrepaintRetry::Reveal(offset));
                             }
                             break;
                         }
@@ -1661,14 +1667,15 @@ impl StateInner {
                             });
                             let offset_in_item =
                                 autoscroll_bounds.top() - item_origin.y - occlusion;
-                            return Err(self.offset_before_item(
+                            let offset = self.offset_before_item(
                                 item.index,
                                 offset_in_item,
                                 item_width,
                                 render_item,
                                 window,
                                 cx,
-                            ));
+                            );
+                            return Err(ListPrepaintRetry::Autoscroll(offset));
                         } else if autoscroll_bounds.bottom() > bounds.bottom() {
                             let mut cursor = self.items.cursor::<Count>(());
                             cursor.seek(&Count(item.index), Bias::Right);
@@ -1691,14 +1698,14 @@ impl StateInner {
                                 height -= size.height;
                             }
 
-                            return Err(ListOffset {
+                            return Err(ListPrepaintRetry::Autoscroll(ListOffset {
                                 item_ix: cursor.start().0,
                                 offset_in_item: if height < Pixels::ZERO {
                                     -height
                                 } else {
                                     Pixels::ZERO
                                 },
-                            });
+                            }));
                         }
                     }
 
@@ -1949,8 +1956,11 @@ impl Element for List {
                     }
                     break layout;
                 }
-                Err(autoscroll_request) => {
-                    state.set_scroll_anchor(Some(autoscroll_request));
+                Err(ListPrepaintRetry::Reveal(offset)) => {
+                    state.set_scroll_anchor(Some(offset));
+                }
+                Err(ListPrepaintRetry::Autoscroll(offset)) => {
+                    state.set_scroll_anchor(Some(offset));
                     autoscroll = false;
                 }
             }

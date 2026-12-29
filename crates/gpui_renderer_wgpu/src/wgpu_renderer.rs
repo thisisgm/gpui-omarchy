@@ -334,7 +334,7 @@ struct WgpuPipelines {
 /// compiles any. A device that replaces a lost one starts with none.
 pub(crate) struct SharedPipelines {
     device: Arc<wgpu::Device>,
-    uses_texture_instance_data: bool,
+    pub(crate) uses_texture_instance_data: bool,
     layouts: WgpuBindGroupLayouts,
     shader: OnceLock<wgpu::ShaderModule>,
     #[cfg(not(target_family = "wasm"))]
@@ -5252,6 +5252,76 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn texture_transport_draws_adjacent_clipped_polychrome_sprites() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, ImageId, PlatformAtlas, PrimitiveBatch, RenderImageParams};
+
+        let backend = HeadlessBackend::from_env()?.unwrap_or(HeadlessBackend::Auto);
+        let (context, target_format) = WgpuContext::new_headless(backend)?;
+        let mut renderer = WgpuHeadlessRenderer::from_context(
+            context.with_instance_transport(true),
+            target_format,
+        )?;
+        assert!(renderer.core.uses_texture_instance_data);
+        println!(
+            "Texture instance transport on {:?}",
+            renderer.adapter_info().backend
+        );
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 40., 12., gpui::black()));
+        let colors = [RED, [0, 255, 0, 255], [0, 0, 255, 255]];
+        for (index, [r, g, b, a]) in colors.into_iter().enumerate() {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(index),
+                frame_index: 0,
+            });
+            let tile = renderer
+                .core
+                .atlas
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((
+                        device_size(8, 8),
+                        std::borrow::Cow::Owned([b, g, r, a].repeat(64)),
+                    )))
+                })?
+                .expect("image data is present");
+            let x = 4. + index as f32 * 10.;
+            let bounds = solid_quad(x, 2., 8., 8., gpui::black()).bounds;
+            let clip = solid_quad(x + 2., 3., 4., 6., gpui::black()).bounds;
+            scene.insert_primitive(PolychromeSprite {
+                order: 0,
+                pad: 0,
+                tile,
+                grayscale: false.into(),
+                opacity: 1.,
+                bounds,
+                content_mask: ContentMask { bounds: clip },
+                corner_radii: Corners::default(),
+            });
+        }
+        scene.finish();
+        assert!(scene.batches().any(|batch| matches!(
+            batch,
+            PrimitiveBatch::PolychromeSprites { range, .. } if range == (0..3)
+        )));
+        let mut offset = 0;
+        let bindings = renderer.core.write_instances(&scene, &mut offset)?;
+        assert!(bindings.polychrome_sprites.first_instance > 0);
+
+        let image = renderer.render_scene_to_image(&scene, device_size(40, 12))?;
+        for (index, color) in colors.into_iter().enumerate() {
+            let x = 4 + index as u32 * 10;
+            assert_pixel(&image, x + 3, 5, color);
+            assert_pixel(&image, x + 1, 5, BLACK);
+            assert_pixel(&image, x + 6, 5, BLACK);
+            assert_pixel(&image, x + 3, 2, BLACK);
+            assert_pixel(&image, x + 3, 9, BLACK);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     const GLYPH_SIZE: i32 = 32;
 
     #[cfg(target_os = "linux")]
@@ -5678,15 +5748,47 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
-        assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
-        assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
-        assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
-        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 32 * 4);
-        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 32 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        let mut record_sizes = std::collections::BTreeMap::from([
+            ("load_quad", size_of::<Quad>()),
+            ("load_shadow", size_of::<Shadow>()),
+            ("load_path_tile", size_of::<PathTile>()),
+            ("load_path_curve", size_of::<PathCurve>()),
+            ("load_path_paint", size_of::<PathPaint>()),
+            ("load_underline", size_of::<Underline>()),
+            ("load_mono_sprite", size_of::<MonochromeSprite>()),
+            ("load_poly_sprite", size_of::<PolychromeSprite>()),
+        ]);
+        // The subpixel pipeline shares the monochrome vertex shader.
+        assert_eq!(size_of::<MonochromeSprite>(), size_of::<SubpixelSprite>());
+
+        let mut loader = "";
+        for line in include_str!("shaders_webgl.wgsl").lines().map(str::trim) {
+            if let Some((name, _)) = line
+                .strip_prefix("fn ")
+                .and_then(|line| line.split_once('('))
+            {
+                loader = name;
+            }
+            let (offset, unit_bytes) =
+                if let Some(offset) = line.strip_prefix("var cursor = instance_cursor(") {
+                    (offset.strip_suffix("u);").unwrap(), size_of::<u32>())
+                } else if let Some(offset) = line.strip_prefix("let first_texel_index = ") {
+                    (offset.strip_suffix("u;").unwrap(), 4 * size_of::<u32>())
+                } else {
+                    assert!(!line.contains("instance_cursor(") || loader == "instance_cursor");
+                    continue;
+                };
+            let (_, stride) = offset.rsplit_once('*').unwrap();
+            let shader_bytes = stride.trim().parse::<usize>().unwrap() * unit_bytes;
+            let rust_bytes = record_sizes
+                .remove(loader)
+                .expect("unknown or repeated loader");
+            assert_eq!(shader_bytes, rust_bytes, "{loader} byte stride");
+        }
+        assert!(
+            record_sizes.is_empty(),
+            "missing shader loaders: {record_sizes:?}"
+        );
     }
 
     #[test]

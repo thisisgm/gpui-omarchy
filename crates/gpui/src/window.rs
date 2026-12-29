@@ -4043,9 +4043,11 @@ impl Window {
 
     pub(crate) fn set_text_fade_row(&mut self, row: Bounds<Pixels>) {
         if let Some((clip, width)) = self.text_fade_clip {
-            // Mirroring a text unit rounds its translation to the device grid.
+            // Mirroring snaps translations, while presentation round-trips the clip in f32.
             let tolerance = if self.mirror.enabled && self.mirror.region_delta().is_none() {
                 px(0.5 / self.scale_factor() + 0.001)
+            } else if self.present_scope.is_some() {
+                px(0.01)
             } else {
                 Pixels::ZERO
             };
@@ -5467,6 +5469,24 @@ impl Window {
             .or(event_scope)
             .or_else(|| self.mirror_owner(position));
         self.mirror_point_for_scope(position, scope)
+    }
+
+    pub(crate) fn next_hitbox_index(&self) -> usize {
+        self.next_frame.pointer.hitboxes.len()
+    }
+
+    pub(crate) fn tooltip_hitbox_bounds(
+        &self,
+        id: HitboxId,
+        index: usize,
+    ) -> Option<Bounds<Pixels>> {
+        let hitboxes = &self.pointer_frame().hitboxes;
+        hitboxes
+            .get(index)
+            .filter(|hitbox| hitbox.id == id)
+            // Cache replay can shift a hitbox's slot while preserving its ID.
+            .or_else(|| hitboxes.iter().find(|hitbox| hitbox.id == id))
+            .map(|hitbox| hitbox.bounds)
     }
 
     pub(crate) fn tooltip_source_bounds(&self, hitbox: &Hitbox) -> TooltipSourceBounds {

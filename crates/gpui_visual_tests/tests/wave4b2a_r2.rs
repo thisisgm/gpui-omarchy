@@ -456,6 +456,45 @@ fn sticky_autoscroll_uses_header_bottom() {
 }
 
 #[test]
+fn sticky_reveal_and_autoscroll_show_caret_on_first_draw() {
+    for sticky in [false, true] {
+        let state = ListState::new(0, ListAlignment::Top, px(0.));
+        state.splice_with_headers(0..0, (0..40).map(|row| (None, sticky && row == 0)));
+        let scroll_state = state.clone();
+        let mut harness = Harness::new(60., 100., move |_, _| {
+            white_root()
+                .child(
+                    list(scroll_state.clone(), |row, _, _| {
+                        if row == 10 {
+                            div().relative().w_full().h(px(300.)).child(
+                                at(5., 250., 10., 6.).bg(rgb(RED)).child(
+                                    canvas(
+                                        |bounds, window, _| window.request_autoscroll(bounds),
+                                        |_, _, _, _| {},
+                                    )
+                                    .size_full(),
+                                ),
+                            )
+                        } else {
+                            div().w_full().h(px(20.))
+                        }
+                        .into_any_element()
+                    })
+                    .size_full(),
+                )
+                .into_any_element()
+        });
+        state.scroll_to_reveal_item(10);
+        harness.draw();
+        assert_eq!(
+            color_rows(&harness.screenshot(), RED).len(),
+            6,
+            "caret must be fully visible after one draw, sticky={sticky}"
+        );
+    }
+}
+
+#[test]
 fn sticky_geometry_pin_push_swap_splice_reset() {
     let state = ListState::new(0, ListAlignment::Top, px(0.));
     state.splice_with_headers(0..0, (0..10).map(|row| (None, row == 1 || row == 4)));
@@ -611,6 +650,96 @@ fn present_tooltip_follows_pointer() {
             "tooltip anchor"
         );
     }
+}
+
+fn check_scaled_text_tooltip(redraw_before_timer: bool) {
+    let received_index = Rc::new(Cell::new(None));
+    let index = received_index.clone();
+    let enabled = Rc::new(Cell::new(redraw_before_timer));
+    let tooltip_enabled = enabled.clone();
+    let mut harness = Harness::new(200., 200., move |_, _| {
+        let mut text = InteractiveText::new("text", StyledText::new("WWW"));
+        if tooltip_enabled.get() {
+            let index = index.clone();
+            text = text.tooltip(move |character, _, cx| {
+                index.set(Some(character));
+                Some(cx.new(|_| Solid(10.)).into())
+            });
+        }
+        white_root()
+            .child(scaled(
+                0.5,
+                at(100., 100., 80., 30.)
+                    .font(font_with_fallback())
+                    .text_size(px(20.))
+                    .line_height(px(25.))
+                    .child(text),
+            ))
+            .into_any_element()
+    });
+    let present = |harness: &mut Harness| {
+        harness
+            .app
+            .test_window(harness.handle.into())
+            .simulate_frame_request(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+    };
+    present(&mut harness);
+    if !redraw_before_timer {
+        // Prime hover before attaching a tooltip so the show path sees no hover-driven redraw.
+        harness.move_pointer(52., 55., false);
+        enabled.set(true);
+        harness.redraw_root();
+        present(&mut harness);
+    }
+    harness.window(|window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(52.), px(55.)),
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+    });
+    if redraw_before_timer {
+        harness.redraw_root();
+        present(&mut harness);
+    }
+    harness.app.run_until_parked();
+    harness.app.advance_clock(Duration::from_millis(700));
+    harness.app.run_until_parked();
+    assert_eq!(received_index.get(), Some(0), "delayed tooltip glyph index");
+    assert_eq!(
+        first_pixel(&harness.screenshot(), RED),
+        Some((53, 56)),
+        "initial tooltip is visible"
+    );
+    present(&mut harness);
+    for redraw in 1..=2 {
+        harness.redraw_root();
+        present(&mut harness);
+        assert_eq!(
+            first_pixel(&harness.screenshot(), RED),
+            Some((53, 56)),
+            "visible tooltip after redraw {redraw}"
+        );
+    }
+
+    harness.move_pointer(10., 10., false);
+    assert_eq!(first_pixel(&harness.screenshot(), RED), None);
+}
+
+#[test]
+fn scaled_text_tooltip_resolves_index_after_presented_redraw() {
+    check_scaled_text_tooltip(true);
+}
+
+#[test]
+fn scaled_text_tooltip_stays_visible_after_presented_redraws() {
+    check_scaled_text_tooltip(false);
 }
 
 #[test]
@@ -853,6 +982,119 @@ fn fade_fitting_mirrored_fractional_labels() {
             );
         }
     }
+}
+
+#[test]
+fn fade_fitting_unmirrored_scaled_menu_labels() {
+    let settings = Rc::new(Cell::new((1., 0.)));
+    let render_settings = settings.clone();
+    let mut harness = Harness::new(240., 240., move |_, _| {
+        let (scale, fade) = render_settings.get();
+        let rows = [
+            ("Open", "^O"),
+            ("Open with", "F2"),
+            ("Rename", "^C"),
+            ("Copy", "Del"),
+            ("Move to Trash", "^I"),
+            ("Info", "Esc"),
+        ];
+        let label = |text| {
+            div()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_overflow_fade(px(fade))
+                .child(text)
+        };
+        let menu = at(30., 40., 180., 150.)
+            .bg(rgb(0xf0f0f0))
+            .font(font_with_fallback())
+            .text_size(px(14.))
+            .line_height(px(24.))
+            .text_color(rgb(0))
+            .children(rows.map(|(name, key)| {
+                div()
+                    .flex()
+                    .justify_between()
+                    .h(px(24.))
+                    .px(px(10.))
+                    .child(label(name))
+                    .child(label(key).w(px(40.)).text_right())
+            }));
+        white_root()
+            .child(present_transform(
+                PresentTransform {
+                    scale,
+                    origin: point(px(120.), px(115.)),
+                },
+                menu,
+            ))
+            .into_any_element()
+    });
+
+    let mut failures = Vec::new();
+    for dpi in [1., 1.5, 2.] {
+        harness
+            .app
+            .simulate_window_scale_factor_change(harness.handle.into(), dpi);
+        for step in 0..=20 {
+            let scale = (900 + step * 5) as f32 / 1000.;
+            let mut capture = |fade| {
+                settings.set((scale, fade));
+                harness.draw();
+                harness.screenshot()
+            };
+            let plain = capture(0.);
+            let faded = capture(24.);
+            let different = plain
+                .pixels()
+                .zip(faded.pixels())
+                .filter(|(a, b)| a != b)
+                .count();
+            if different != 0 {
+                failures.push((dpi, scale, different));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "fitting unmirrored menu labels faded: {failures:?}"
+    );
+}
+
+#[test]
+fn fade_overflowing_unmirrored_scaled_label() {
+    let width = Rc::new(Cell::new(0.));
+    let fade = width.clone();
+    let mut harness = Harness::new(240., 240., move |_, _| {
+        white_root()
+            .child(present_transform(
+                PresentTransform {
+                    scale: 0.925,
+                    origin: point(px(120.), px(115.)),
+                },
+                at(30., 40., 80., 24.)
+                    .overflow_hidden()
+                    .font(font_with_fallback())
+                    .text_size(px(14.))
+                    .line_height(px(24.))
+                    .whitespace_nowrap()
+                    .text_color(rgb(0))
+                    .text_overflow_fade(px(fade.get()))
+                    .child("This label is too long for the text box"),
+            ))
+            .into_any_element()
+    });
+    let plain = harness.screenshot();
+    width.set(24.);
+    harness.draw();
+    let faded = harness.screenshot();
+    assert!(
+        plain
+            .pixels()
+            .zip(faded.pixels())
+            .any(|(a, b)| a.0[0] < b.0[0]),
+        "overflowing label must lose coverage in the fade band"
+    );
 }
 
 #[test]
