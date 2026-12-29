@@ -476,6 +476,52 @@ fn a_glyph_run_pushes_the_sprites_its_glyphs_push_one_by_one_and_resolves_only_w
 }
 
 #[test]
+fn negative_glyph_origins_keep_their_subpixel_variant() {
+    let mut app =
+        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));
+    let cx = app.add_empty_window();
+    cx.simulate_scale_factor_change(1.);
+    let glyph = ShapedGlyph {
+        id: GlyphId(3),
+        position: Point::default(),
+        index: 0,
+        is_emoji: false,
+    };
+    let line = Arc::new(LineLayout {
+        font_size: px(14.),
+        width: px(8.),
+        len: 1,
+        runs: vec![ShapedRun {
+            font_id: FontId(2),
+            glyphs: [glyph].into_iter().collect(),
+        }],
+        ..Default::default()
+    });
+    let origin = point(px(-0.25), px(20.));
+    let single = {
+        let line = line.clone();
+        sprites(cx, move |window| {
+            let from = window.next_frame.scene.monochrome_sprites.len();
+            by_glyph(window, &line, origin, gray(0.2));
+            // The raster fixture puts variant 3 three pixels to the right of the integer anchor.
+            assert_eq!(
+                window.next_frame.scene.monochrome_sprites[from]
+                    .bounds
+                    .left()
+                    .0,
+                2.
+            );
+        })
+    };
+    let batched = sprites(cx, move |window| {
+        window
+            .paint_glyph_run(origin, &GlyphRun::new(line), gray(0.2))
+            .unwrap();
+    });
+    assert_eq!(single, batched);
+}
+
+#[test]
 fn a_glyph_run_moved_to_another_atlas_looks_its_tiles_up_there() {
     let mut app =
         TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs));

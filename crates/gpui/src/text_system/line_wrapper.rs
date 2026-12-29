@@ -394,7 +394,7 @@ impl LineWrapper {
     /// truncation point simultaneously. When text overflows on the last
     /// allowed line, it truncates there and appends the affix.
     ///
-    /// For `max_lines == 1`, this delegates to `truncate_line`.
+    /// A single end-truncated row also considers a hard line break.
     pub fn truncate_wrapped_line<'a>(
         &mut self,
         text: SharedString,
@@ -404,6 +404,19 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> (SharedString, Cow<'a, [TextRun]>) {
+        if max_lines == 1
+            && truncate_from == TruncateFrom::End
+            && let Some(hard_break) = text.find('\n')
+        {
+            let (text, runs) = self.truncate_at_hard_break(
+                &text,
+                hard_break,
+                Some(wrap_width),
+                truncation_affix,
+                runs,
+            );
+            return (text, Cow::Owned(runs));
+        }
         if max_lines <= 1 || truncate_from == TruncateFrom::Start {
             return self.truncate_line(
                 text,
@@ -567,6 +580,36 @@ impl LineWrapper {
             .chars()
             .map(|character| self.width_for_char(character))
             .sum()
+    }
+
+    /// Replace the hidden suffix at a hard break with an affix. Only the last
+    /// visible row may need to be shortened to make room for the affix.
+    pub(crate) fn truncate_at_hard_break(
+        &mut self,
+        text: &str,
+        hard_break: usize,
+        width: Option<Pixels>,
+        affix: &str,
+        runs: &[TextRun],
+    ) -> (SharedString, Vec<TextRun>) {
+        let visible = &text[..hard_break];
+        let visible = visible.strip_suffix('\r').unwrap_or(visible);
+        let mut cut = visible.len();
+        if let Some(width) = width {
+            let row_start = visible.rfind('\n').map_or(0, |ix| ix + 1);
+            let mut row_width: Pixels = affix.chars().map(|c| self.width_for_char(c)).sum();
+            for (ix, grapheme) in visible[row_start..].grapheme_indices(true) {
+                row_width += self.width_for_grapheme(grapheme);
+                if row_width > width {
+                    cut = row_start + ix;
+                    break;
+                }
+            }
+        }
+
+        let truncated = SharedString::from(format!("{}{affix}", &text[..cut]));
+        let runs = truncate_runs(runs, cut..text.len(), affix, TruncateFrom::End);
+        (truncated, runs)
     }
 }
 
@@ -765,7 +808,7 @@ mod tests {
     fn build_wrapper() -> LineWrapper {
         let dispatcher = TestDispatcher::new(0);
         let cx = TestAppContext::build(dispatcher, None);
-        let id = cx.text_system().resolve_font(&font(".ZedMono"));
+        let id = cx.text_system().resolve_font(&font("Lilex"));
         LineWrapper::new(
             id,
             px(16.),
@@ -1633,7 +1676,7 @@ mod tests {
     fn test_multiline_truncation_fits_within_wrapped_lines() {
         let mut wrapper = build_wrapper();
 
-        // With .ZedMono at 16px, each char is 9.6px wide.
+        // With Lilex at 16px, each char is 9.6px wide.
         // wrap_width = 72px fits ~7 chars per line.
         //
         // "aa bbbbbb cccccc dddddd eeee ffff" with wrap_width=72px wraps as:

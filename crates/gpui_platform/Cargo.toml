@@ -42,6 +42,10 @@ x11 = ["gpui_platform_linux/x11"]
 name = "headless"
 required-features = ["test-support"]
 
+[[test]]
+name = "text_system"
+required-features = ["test-support"]
+
 [[bench]]
 name = "atlas_upload"
 harness = false
@@ -69,6 +73,11 @@ required-features = ["bench-support"]
 
 [[bench]]
 name = "dashboard_table"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "line_layout"
 harness = false
 required-features = ["bench-support"]
 

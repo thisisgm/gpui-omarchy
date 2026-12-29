@@ -1,10 +1,7 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
     Point, ScaledPixels, Size, Style, Window, size,
-    util::{
-        ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
-        round_to_device_pixel,
-    },
+    util::{round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel},
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
@@ -556,15 +553,16 @@ impl TaffyLayoutEngine {
                                 return taffy::geometry::Size::default();
                             };
 
+                            let to_logical = |d| logical_measurement_limit(d, scale_factor);
                             let known_dimensions = Size {
-                                width: known_dimensions.width.map(|e| Pixels(e / scale_factor)),
-                                height: known_dimensions.height.map(|e| Pixels(e / scale_factor)),
+                                width: known_dimensions.width.map(to_logical),
+                                height: known_dimensions.height.map(to_logical),
                             };
 
                             let available_space: Size<AvailableSpace> = available_space.into();
                             let untransform = |ev: AvailableSpace| match ev {
                                 AvailableSpace::Definite(pixels) => {
-                                    AvailableSpace::Definite(Pixels(pixels.0 / scale_factor))
+                                    AvailableSpace::Definite(to_logical(pixels.0))
                                 }
                                 AvailableSpace::MinContent => AvailableSpace::MinContent,
                                 AvailableSpace::MaxContent => AvailableSpace::MaxContent,
@@ -788,8 +786,28 @@ impl From<LayoutId> for NodeId {
     }
 }
 
+// Division can round down (36 / 1.2 = 29.999998), although 30 * 1.2 is 36.
+fn logical_measurement_limit(device: f32, scale_factor: f32) -> Pixels {
+    let logical = device / scale_factor;
+    let next = logical.next_up();
+    Pixels(if next * scale_factor == device {
+        next
+    } else {
+        logical
+    })
+}
+
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
-    size.map(|d| ceil_to_device_pixel(d.0.max(0.0), scale_factor))
+    size.map(|d| {
+        let logical = d.0.max(0.);
+        let device = logical * scale_factor;
+        let floor = device.floor();
+        if floor / scale_factor == logical {
+            floor
+        } else {
+            device.ceil()
+        }
+    })
 }
 
 fn border_widths_to_taffy(
@@ -1185,6 +1203,19 @@ impl From<Size<Pixels>> for Size<AvailableSpace> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fractional_measurements_round_trip_at_device_pixel_boundaries() {
+        for side in [27., 36.] {
+            let logical = super::logical_measurement_limit(side, 1.2);
+            assert_eq!(
+                super::snap_measured_size_to_device_pixels(crate::size(logical, logical), 1.2),
+                crate::size(side, side)
+            );
+        }
+        assert_eq!(super::logical_measurement_limit(36., 1.2), crate::px(30.));
+    }
+
     use super::*;
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,

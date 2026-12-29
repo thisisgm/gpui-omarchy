@@ -1023,3 +1023,35 @@ much changed and however many blurs there are. A blur that is not drawn takes no
 - Only the wgpu renderer draws it. Others leave the content sharp.
 - An element's own shadow is painted after its blur, so it is not blurred.
 - Whether a notification server uses the hints is up to the server.
+
+## Wave 5C-3 text layout and fonts
+
+- Port upstream #519 with one visual row model for painting, alignment, and
+  coordinate queries. A row borrows its glyphs. Wrapped bidi rows keep their
+  fork-specific reshaping and caret stops, and placement keeps the UAX #14
+  hanging-space rules. Soft-wrap carets expose both affinities. Hard and soft
+  rows share the line-clamp budget, including when truncating at a hard break.
+- Port #313, #359, #380, #469, and #471 for named and intermediate weights,
+  ordered fallback faces, Unicode cmap selection, and fallback-only faces
+  without an m. Font IDs continue to carry their locale epoch. Linux installed
+  faces still load on demand, and custom font bytes survive epoch replacement.
+- Port #319, #385, #386, #417, and #430. Requested fonts define line metrics,
+  and the missing-glyph sink receives the whole grapheme and its spacing class.
+  Swash routes COLR layers and embedded color glyphs to the color atlas. COLRv1
+  outlines use the text color. The shared face metadata uses the existing
+  Skrifa dependency. Feature tags are validated and the legacy Zed family
+  aliases are removed.
+- Port #484 and #363, retaining glyph order inside an RTL cluster and fixing the
+  order of adjacent RTL clusters shaped in different fonts. Keep the fork's
+  no-wrap workaround for a leading span that opposes the paragraph direction.
+- Port #527, #639, #930, and #942 for fractional measurement limits, raster
+  clipping, OpenType bounds, negative subpixel origins, and correct baseline
+  descent. Keep the BGR LCD defaults, four horizontal glyph variants, and
+  cross-frame tile reuse. Raster clipping keeps cached views' replay bounds.
+- Port #1134 and #1203 for partial family overrides and coalescing decorations
+  by their resolved colors. Text fading, cap trimming, and fractional test
+  layout stay on the existing platform and rendering paths.
+
+Apple, Windows, and web backend changes are outside the Linux scope. The port
+uses the existing font cache, layout keys, bidi reshape and UAX #14 wrapping,
+and keeps the optional dependency graph.

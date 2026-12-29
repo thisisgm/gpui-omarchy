@@ -1792,11 +1792,27 @@ impl WindowGlyphCache {
         text_system: &WindowTextSystem,
         sprite_atlas: &Rc<dyn PlatformAtlas>,
     ) -> Result<(Bounds<DevicePixels>, Option<AtlasTile>)> {
+        self.resolve_glyph_where(params, text_system, sprite_atlas, |_| true)
+    }
+
+    fn resolve_glyph_where(
+        &mut self,
+        params: RenderGlyphParams,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &Rc<dyn PlatformAtlas>,
+        visible: impl FnOnce(Bounds<DevicePixels>) -> bool,
+    ) -> Result<(Bounds<DevicePixels>, Option<AtlasTile>)> {
         if let Some(&entry) = self.entries.get(&params) {
-            return Ok((entry.raster_bounds, entry.tile));
+            return Ok((
+                entry.raster_bounds,
+                entry.tile.filter(|_| visible(entry.raster_bounds)),
+            ));
         }
 
         let raster_bounds = text_system.raster_bounds(&params)?;
+        if !raster_bounds.is_zero() && !visible(raster_bounds) {
+            return Ok((raster_bounds, None));
+        }
         let tile = if raster_bounds.is_zero() {
             None
         } else {
@@ -5035,7 +5051,7 @@ impl Window {
     }
 
     #[inline]
-    fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
+    pub(crate) fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
         ContentMask {
             bounds: self.cover_bounds(self.content_mask().bounds),
         }
@@ -6917,18 +6933,6 @@ impl Window {
         self.element_opacity
     }
 
-    pub(crate) fn glyph_is_visible(&self, logical: Bounds<Pixels>) -> bool {
-        if let Some(scope) = self.present_scope {
-            !scope.visible_bounds(self.mirror.bounds(logical)).is_empty()
-        } else if self.mirror.enabled && self.text_fade_clip.is_some() {
-            self.mirror
-                .bounds(logical)
-                .intersects(&self.mirror.physical_mask())
-        } else {
-            logical.intersects(&self.content_mask().bounds)
-        }
-    }
-
     /// Obtain the current content mask. This method should only be called during element drawing.
     pub fn content_mask(&self) -> ContentMask<Pixels> {
         self.invalidator.debug_assert_paint_or_prepaint();
@@ -7592,6 +7596,25 @@ impl Window {
         font_size: Pixels,
         color: Hsla,
     ) -> Result<()> {
+        self.paint_glyph_in_mask(
+            origin,
+            font_id,
+            glyph_id,
+            font_size,
+            color,
+            self.snapped_content_mask(),
+        )
+    }
+
+    pub(crate) fn paint_glyph_in_mask(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+        content_mask: ContentMask<ScaledPixels>,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
@@ -7605,10 +7628,10 @@ impl Window {
                 / SUBPIXEL_VARIANTS_Y as f32,
         );
         let subpixel_variant = Point::new(
-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
+            ((quantized_origin.x - quantized_origin.x.floor()) * SUBPIXEL_VARIANTS_X as f32) as u8,
+            ((quantized_origin.y - quantized_origin.y.floor()) * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
-        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
+        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.floor()));
         let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
@@ -7622,16 +7645,9 @@ impl Window {
             dilation,
         };
 
-        let (raster_bounds, tile) =
-            self.glyph_cache
-                .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
-        if let Some(tile) = tile {
-            let bounds = Bounds {
-                origin: integer_origin + raster_bounds.origin.map(Into::into),
-                size: tile.bounds.size.map(Into::into),
-            };
-            let content_mask = self.snapped_content_mask();
-
+        if let Some((bounds, tile)) =
+            self.resolve_painted_glyph(params, integer_origin, content_mask)?
+        {
             if subpixel_rendering {
                 self.insert_primitive(SubpixelSprite {
                     edge_fade: self.text_edge_fade,
@@ -7695,6 +7711,23 @@ impl Window {
         glyph_id: GlyphId,
         font_size: Pixels,
     ) -> Result<()> {
+        self.paint_emoji_in_mask(
+            origin,
+            font_id,
+            glyph_id,
+            font_size,
+            self.snapped_content_mask(),
+        )
+    }
+
+    pub(crate) fn paint_emoji_in_mask(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        content_mask: ContentMask<ScaledPixels>,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
@@ -7711,15 +7744,9 @@ impl Window {
             dilation: 0,
         };
 
-        let (raster_bounds, tile) =
-            self.glyph_cache
-                .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
-        if let Some(tile) = tile {
-            let bounds = Bounds {
-                origin: integer_origin + raster_bounds.origin.map(Into::into),
-                size: tile.bounds.size.map(Into::into),
-            };
-            let content_mask = self.snapped_content_mask();
+        if let Some((bounds, tile)) =
+            self.resolve_painted_glyph(params, integer_origin, content_mask)?
+        {
             let opacity = self.element_opacity();
 
             self.insert_primitive(PolychromeSprite {
@@ -7734,6 +7761,54 @@ impl Window {
             });
         }
         Ok(())
+    }
+
+    fn resolve_painted_glyph(
+        &mut self,
+        params: RenderGlyphParams,
+        integer_origin: Point<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+    ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        let scale = params.scale_factor;
+        let mirror = &self.mirror;
+        let present = self.present_scope;
+        let mask = if mirror.enabled && self.text_fade_clip.is_some() {
+            self.mirror_mask().bounds
+        } else {
+            content_mask.bounds
+        };
+        let raster_at = |raster: Bounds<DevicePixels>| {
+            Bounds::new(
+                integer_origin + raster.origin.map(Into::into),
+                raster.size.map(Into::into),
+            )
+        };
+        let (raster, tile) = self.glyph_cache.resolve_glyph_where(
+            params,
+            &self.text_system,
+            &self.sprite_atlas,
+            |raster| {
+                let bounds = raster_at(raster);
+                if let Some(scope) = present {
+                    let logical = bounds.map(|value: ScaledPixels| px(value.0 / scale));
+                    !scope.visible_bounds(mirror.bounds(logical)).is_empty()
+                } else if mirror.enabled && self.text_fade_clip.is_some() {
+                    let logical = bounds.map(|value: ScaledPixels| px(value.0 / scale));
+                    mirror.bounds(logical).scale(scale).intersects(&mask)
+                } else {
+                    bounds.intersects(&mask)
+                }
+            },
+        )?;
+        let bounds = raster_at(raster);
+        if let Some(tile) = tile {
+            Ok(Some((bounds, tile)))
+        } else {
+            if !raster.is_zero() {
+                self.record_clipped_paint_bounds(bounds.map(|value| px(value.0 / scale)));
+            }
+            Ok(None)
+        }
     }
 
     /// Paints a glyph run with its baseline at `origin.y`: monochrome glyphs in `color` and emoji
@@ -7875,7 +7950,8 @@ impl Window {
                         glyph_id: glyph.id,
                         font_size: line.font_size,
                         subpixel_variant: Point::new(
-                            (quantized_x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
+                            ((quantized_x - quantized_x.floor()) * SUBPIXEL_VARIANTS_X as f32)
+                                as u8,
                             0,
                         ),
                         scale_factor,
@@ -7888,7 +7964,7 @@ impl Window {
                     } else {
                         ResolvedKind::Monochrome
                     };
-                    (params, ScaledPixels(quantized_x.trunc()), kind)
+                    (params, ScaledPixels(quantized_x.floor()), kind)
                 };
                 let (raster_bounds, tile) = self.glyph_cache.resolve_glyph(
                     params,

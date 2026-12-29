@@ -82,7 +82,7 @@ pub(super) fn line(
         px(16.),
         &[TextRun {
             len: text.len(),
-            font: font(".ZedMono"),
+            font: font("Lilex"),
             color: black(),
             ..TextRun::default()
         }],
@@ -166,7 +166,7 @@ fn mirrored_wrapped_lines_move_one_visual_line_at_a_time() {
                 px(16.),
                 &[TextRun {
                     len: line.text.len(),
-                    font: font(".ZedMono"),
+                    font: font("Lilex"),
                     color: black(),
                     ..TextRun::default()
                 }],

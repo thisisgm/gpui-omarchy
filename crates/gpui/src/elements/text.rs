@@ -5,6 +5,7 @@ use crate::{
     TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
+use crate::{PlacedLine, WrapAffinity};
 use anyhow::Context as _;
 use gpui_util::ResultExt;
 use itertools::Itertools;
@@ -489,24 +490,44 @@ impl StyledText {
         self
     }
 
+    /// Sets the font family of the overridden ranges. Runs that an override only partly covers are
+    /// split at its ends.
     fn apply_font_family_overrides(
-        runs: &mut [TextRun],
+        runs: &mut Vec<TextRun>,
         overrides: &[(Range<usize>, SharedString)],
     ) {
-        let mut byte_offset = 0;
-        let mut override_idx = 0;
-        for run in runs.iter_mut() {
-            let run_end = byte_offset + run.len;
-            while override_idx < overrides.len() && overrides[override_idx].0.end <= byte_offset {
-                override_idx += 1;
+        if overrides.is_empty() {
+            return;
+        }
+        let old_runs = mem::take(runs);
+        runs.reserve(old_runs.len());
+        let mut overrides = overrides.iter().peekable();
+        let mut offset = 0;
+        for run in old_runs {
+            if run.len == 0 {
+                runs.push(run);
+                continue;
             }
-            if override_idx < overrides.len() {
-                let (ref range, ref family) = overrides[override_idx];
-                if byte_offset >= range.start && run_end <= range.end {
-                    run.font.family = family.clone();
+            let run_end = offset + run.len;
+            while offset < run_end {
+                while overrides
+                    .next_if(|(range, _)| range.is_empty() || range.end <= offset)
+                    .is_some()
+                {}
+                let (piece_end, family) = match overrides.peek() {
+                    Some((range, family)) if range.start <= offset => (range.end, Some(family)),
+                    Some((range, _)) => (range.start, None),
+                    None => (run_end, None),
+                };
+                let piece_end = piece_end.min(run_end);
+                let mut piece = run.clone();
+                piece.len = piece_end - offset;
+                if let Some(family) = family {
+                    piece.font.family = family.clone();
                 }
+                runs.push(piece);
+                offset = piece_end;
             }
-            byte_offset = run_end;
         }
     }
 
@@ -609,7 +630,7 @@ struct TextLayoutInner {
     fade_width_limit: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
-    fade_alignment: Cell<Option<(TextAlign, bool)>>,
+    paint_alignment: Cell<(TextAlign, bool)>,
 }
 
 /// What a text element's size depends on, and where its measurement is stored for
@@ -694,12 +715,24 @@ impl TextMeasure {
             None
         };
 
+        let hard_line_end = if text_style.white_space == WhiteSpace::Nowrap
+            && matches!(text_style.text_overflow, Some(TextOverflow::Truncate(_)))
+            && let Some(max_lines) = text_style.line_clamp
+            && max_lines > 0
+        {
+            text.match_indices('\n')
+                .nth(max_lines - 1)
+                .map(|(index, _)| index)
+        } else {
+            None
+        };
+
         let (truncate_width, truncation_affix, truncate_from) =
             if let Some(text_overflow) = text_style.text_overflow.clone() {
                 let width = known_dimensions.width.or(match available_space.width {
                     crate::AvailableSpace::Definite(x) => match text_style.line_clamp {
-                        Some(max_lines) => Some(x * max_lines),
-                        None => Some(x),
+                        Some(max_lines) if hard_line_end.is_none() => Some(x * max_lines),
+                        _ => Some(x),
                     },
                     _ => None,
                 });
@@ -732,7 +765,17 @@ impl TextMeasure {
             return size;
         }
 
-        let (text, runs) = if let Some(truncate_width) = truncate_width {
+        let (text, runs) = if let Some(hard_line_end) = hard_line_end {
+            let mut wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+            let (text, runs) = wrapper.truncate_at_hard_break(
+                text,
+                hard_line_end,
+                truncate_width,
+                &truncation_affix,
+                runs,
+            );
+            (text, Cow::Owned(runs))
+        } else if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
@@ -774,10 +817,8 @@ impl TextMeasure {
         } else {
             (text.clone(), Cow::Borrowed(runs.as_slice()))
         };
-        let len = text.len();
-
         // Text that fails to shape is measured as empty.
-        let (lines, len) = window
+        let lines = window
             .text_system()
             .shape_text(
                 text,
@@ -787,14 +828,15 @@ impl TextMeasure {
                 text_style.line_clamp, // Limit the number of lines if line_clamp is set.
             )
             .log_err()
-            .map(|lines| (lines, len))
             .unwrap_or_default();
 
         let mut size: Size<Pixels> = Size::default();
+        let mut len = lines.len().saturating_sub(1);
         for line in &lines {
+            len += line.len();
             let line_size = line.size(line_height);
             size.height += line_size.height;
-            size.width = size.width.max(line_size.width).ceil();
+            size.width = size.width.max(line_size.width);
         }
         if let Some(width) = fade_width_limit {
             size.width = size.width.min(width);
@@ -809,7 +851,7 @@ impl TextMeasure {
                 fade_width_limit,
                 size: Some(size),
                 bounds: None,
-                fade_alignment: Cell::new(None),
+                paint_alignment: Cell::new((text_style.text_align, false)),
             });
         }
         size
@@ -835,17 +877,20 @@ impl TextLayoutInner {
             fade_width_limit: self.fade_width_limit,
             size: self.size,
             bounds: None,
-            fade_alignment: Cell::new(None),
+            paint_alignment: Cell::new((self.paint_alignment.get().0, false)),
         }
     }
 
-    fn row_x_offset(&self, line: &WrappedLine, y: Pixels, bounds: Bounds<Pixels>) -> Pixels {
-        let Some((align, align_fade)) = self.fade_alignment.get() else {
-            return Pixels::ZERO;
-        };
+    fn place_line<'a>(
+        &self,
+        line: &'a WrappedLine,
+        bounds: Bounds<Pixels>,
+        origin: Point<Pixels>,
+    ) -> PlacedLine<'a> {
+        let (align, align_fade) = self.paint_alignment.get();
         let width = bounds.size.width;
         let align = line.faded_alignment(align, Some(width), self.line_height, align_fade);
-        line.row_x_offset((y / self.line_height) as usize, align, width)
+        line.placed(self.line_height, align, width).at(origin)
     }
 }
 
@@ -970,12 +1015,14 @@ impl TextLayout {
         if let Some(TextOverflow::Fade(width)) = text_style.text_overflow {
             window.with_text_fade(bounds, width, |window| {
                 element_state
-                    .fade_alignment
-                    .set(Some((text_style.text_align, window.align_faded_text())));
+                    .paint_alignment
+                    .set((text_style.text_align, window.align_faded_text()));
                 paint(window);
             });
         } else {
-            element_state.fade_alignment.set(None);
+            element_state
+                .paint_alignment
+                .set((text_style.text_align, false));
             paint(window);
         }
         Ok(())
@@ -1000,17 +1047,15 @@ impl TextLayout {
         let mut line_start_ix = 0;
         for line in &element_state.lines {
             let line_bottom = line_origin.y + line.size(line_height).height;
-            if position.y > line_bottom {
+            if position.y >= line_bottom {
                 line_origin.y = line_bottom;
                 line_start_ix += line.len() + 1;
             } else {
-                let mut position_within_line = position - line_origin;
-                position_within_line.x -=
-                    element_state.row_x_offset(line, position_within_line.y, bounds);
-                match line.index_for_position(position_within_line, line_height) {
-                    Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
-                    Err(index_within_line) => return Err(line_start_ix + index_within_line),
-                }
+                let placed = element_state.place_line(line, bounds, line_origin);
+                return placed
+                    .index_for_position(position)
+                    .map(|index| line_start_ix + index)
+                    .map_err(|index| line_start_ix + index);
             }
         }
 
@@ -1019,6 +1064,15 @@ impl TextLayout {
 
     /// Get the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
+        self.position_for_index_with_affinity(index, WrapAffinity::Upstream)
+    }
+
+    /// Gets the caret position, choosing a side at a soft wrap.
+    pub fn position_for_index_with_affinity(
+        &self,
+        index: usize,
+        affinity: WrapAffinity,
+    ) -> Option<Point<Pixels>> {
         let element_state = self.0.borrow();
         let element_state = element_state
             .as_ref()
@@ -1040,10 +1094,9 @@ impl TextLayout {
                 line_start_ix = line_end_ix + 1;
                 continue;
             } else {
-                let ix_within_line = index - line_start_ix;
-                let mut position = line.position_for_index(ix_within_line, line_height)?;
-                position.x += element_state.row_x_offset(line, position.y, bounds);
-                return Some(line_origin + position);
+                return element_state
+                    .place_line(line, bounds, line_origin)
+                    .position_for_index(index - line_start_ix, affinity);
             }
         }
 
@@ -1118,11 +1171,7 @@ impl TextLayout {
 
         for wrapped in self.0.borrow().as_ref().unwrap().lines.iter() {
             let mut seen = 0;
-            for boundary in wrapped.layout.wrap_boundaries.iter() {
-                let index = wrapped.layout.unwrapped_layout.runs[boundary.run_ix].glyphs
-                    [boundary.glyph_ix]
-                    .index;
-
+            for index in wrapped.soft_wrap_indices() {
                 accumulator.push_str(&wrapped.text[seen..index]);
                 accumulator.push('\n');
                 seen = index;
@@ -1560,6 +1609,67 @@ mod tests {
             let mut changed = TextLayout::default().measurement("Other text".into(), None, window);
             assert!(!changed.reuse_measurement(&mut next));
         });
+    }
+
+    #[test]
+    fn font_family_overrides_split_runs() {
+        let red = |len| TextRun {
+            color: crate::red(),
+            ..TextStyle::default().to_run(len)
+        };
+        let blue = |len| TextRun {
+            color: crate::blue(),
+            ..TextStyle::default().to_run(len)
+        };
+        let family = |family: &'static str, mut run: TextRun| {
+            run.font.family = family.into();
+            run
+        };
+
+        for (runs, overrides, expected) in [
+            // The start, middle and end of a run.
+            (
+                vec![red(11)],
+                vec![(0..5, "A")],
+                vec![family("A", red(5)), red(6)],
+            ),
+            (
+                vec![red(11)],
+                vec![(2..5, "A"), (8..11, "B")],
+                vec![red(2), family("A", red(3)), red(3), family("B", red(3))],
+            ),
+            // Adjacent overrides.
+            (
+                vec![red(4)],
+                vec![(0..2, "A"), (2..4, "B")],
+                vec![family("A", red(2)), family("B", red(2))],
+            ),
+            // An override that crosses from one run into the next.
+            (
+                vec![red(4), blue(4)],
+                vec![(2..6, "A")],
+                vec![red(2), family("A", red(2)), family("A", blue(2)), blue(2)],
+            ),
+            // An override that covers whole runs.
+            (
+                vec![red(4), blue(4), red(2)],
+                vec![(0..8, "A")],
+                vec![family("A", red(4)), family("A", blue(4)), red(2)],
+            ),
+            (vec![red(4)], vec![], vec![red(4)]),
+            // Empty override inside a run doesn't split it.
+            (vec![red(10)], vec![(3..3, "A")], vec![red(10)]),
+            // Empty text has one empty run.
+            (vec![red(0)], vec![], vec![red(0)]),
+        ] {
+            let overrides = overrides
+                .into_iter()
+                .map(|(range, family)| (range, family.into()))
+                .collect::<Vec<_>>();
+            let mut actual = runs;
+            StyledText::apply_font_family_overrides(&mut actual, &overrides);
+            assert_eq!(actual, expected, "{overrides:?}");
+        }
     }
 
     #[test]
