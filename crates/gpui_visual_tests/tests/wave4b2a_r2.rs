@@ -1438,6 +1438,67 @@ fn scaled_unmirrored_clip_matches_painted_button() {
             .into_any_element()
     });
 
+    assert_scaled_unmirrored_hits(&mut harness, &hits);
+}
+
+#[test]
+fn scaled_unmirrored_outer_clip_matches_painted_button() {
+    for (left, width, inner_clip) in [(0., 300., false), (10., 220., true)] {
+        let hits = Rc::new(Cell::new(0));
+        let clicks = hits.clone();
+        let mut harness = Harness::new(300., 200., move |window, _| {
+            window.set_layout_mirrored(true);
+            let clicks = clicks.clone();
+            let button = at(0., 0., width, 60.)
+                .bg(rgb(0x00ff00))
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    clicks.set(clicks.get() + 1)
+                });
+            let container = if inner_clip {
+                at(40., 60., 100., 60.).overflow_hidden().child(button)
+            } else {
+                at(0., 60., width, 60.).child(button)
+            };
+            let mut body = container.into_any_element();
+            // The outer mask reflects to x=100..300 before it is scaled.
+            let mask = ContentMask {
+                bounds: Bounds::new(point(px(0.), px(0.)), size(px(200.), px(200.))),
+            };
+            let region = canvas(
+                move |bounds, window, cx| {
+                    window.with_content_mask(Some(mask), |window| {
+                        body.prepaint_as_root(
+                            bounds.origin,
+                            bounds.size.map(AvailableSpace::Definite),
+                            window,
+                            cx,
+                        );
+                    });
+                    body
+                },
+                move |bounds, mut body, window, cx| {
+                    window.with_content_mask(Some(mask), |window| {
+                        window.with_unmirrored(bounds, |window| body.paint(window, cx));
+                    });
+                },
+            )
+            .absolute()
+            .left(px(left))
+            .top(px(0.))
+            .w(px(width))
+            .h(px(200.));
+            white_root()
+                .child(scaled(0.8, div().size_full().child(region)))
+                .into_any_element()
+        });
+        let image = harness.screenshot();
+        let green_x = if inner_clip { 110 } else { 200 };
+        assert_eq!(image.get_pixel(green_x, 72).0[..3], [0, 255, 0]);
+        assert_scaled_unmirrored_hits(&mut harness, &hits);
+    }
+}
+
+fn assert_scaled_unmirrored_hits(harness: &mut Harness, hits: &Cell<usize>) {
     let image = harness.screenshot();
     let (mut painted, mut missed, mut outside) = (0, 0, 0);
     for x in (3..299).step_by(9) {

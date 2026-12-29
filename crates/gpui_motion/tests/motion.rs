@@ -50,6 +50,32 @@ fn spring_settles_and_handles_bad_deltas() {
 }
 
 #[test]
+fn spring_settles_at_screen_coordinates() {
+    let mut stalled = Vec::new();
+    for (target, hz) in [
+        (800., 120.),
+        (1000., 120.),
+        (1920., 60.),
+        (20_000., 240.),
+        (1e20, 120.),
+    ] {
+        let mut spring = Spring::new(0., SpringConfig::default());
+        spring.set_target(target);
+        for _ in 0..1200 {
+            spring.step(1. / hz);
+        }
+        println!("Spring: {target} at {hz} Hz, {:?}", spring.state());
+        if spring.is_settled() {
+            assert_eq!(spring.state().position, target);
+            assert_eq!(spring.state().velocity, 0.);
+        } else {
+            stalled.push((target, hz));
+        }
+    }
+    assert!(stalled.is_empty(), "spring stalled for {stalled:?}");
+}
+
+#[test]
 fn oklab_round_trips_srgb_and_alpha() {
     for r in 0..=12 {
         for g in 0..=12 {
@@ -100,6 +126,44 @@ fn oklab_blends_lightness_and_springs_to_target() {
     assert!(early.alpha > target.alpha && early.alpha < black.alpha);
     assert_eq!(spring.step(0., true), target);
     assert!(spring.is_settled());
+}
+
+#[test]
+fn oklab_sanitizes_nonfinite_colors() {
+    let bad = Oklab {
+        l: f32::NAN,
+        a: f32::INFINITY,
+        b: f32::NEG_INFINITY,
+        alpha: f32::NAN,
+    };
+    let transparent = Oklab::default();
+    assert_eq!(Rgba::from(bad), Rgba::from(transparent));
+    assert_eq!(lerp_oklab(bad, transparent, 0.5), transparent);
+    let mut spring = OklabSpring::new(bad, SpringConfig::default());
+    assert_eq!(spring.color(), transparent);
+    spring.set_target(rgb(0xffffff));
+    spring.step(0.1, false);
+    spring.set_target(bad);
+    assert_eq!(spring.step(0., true), transparent);
+
+    let rgba = Rgba {
+        r: f32::NAN,
+        g: f32::INFINITY,
+        b: f32::NEG_INFINITY,
+        a: 2.,
+    };
+    assert_eq!(Oklab::from(rgba), Oklab::from(rgb(0x00ff00)));
+    let hsla = Hsla {
+        h: f32::INFINITY,
+        s: f32::NAN,
+        l: f32::INFINITY,
+        a: f32::NEG_INFINITY,
+    };
+    let white = Oklab {
+        alpha: 0.,
+        ..Oklab::from(rgb(0xffffff))
+    };
+    assert_eq!(Oklab::from(hsla), white);
 }
 
 #[test]

@@ -11,15 +11,17 @@ const BACKGROUND: [u8; 4] = [0, 0, 255, 255];
 
 struct Root {
     live: bool,
+    clipped: bool,
     hits: Rc<RefCell<usize>>,
 }
 
 impl Render for Root {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let hits = self.hits.clone();
+        let (scale, offset) = if self.clipped { (1., 80.) } else { (0.5, 12.) };
         let mut leaving = Presence::new("presence")
             .duration(EXIT)
-            .exit_transform(0.5, point(px(12.), px(0.)));
+            .exit_transform(scale, point(px(offset), px(0.)));
         if self.live {
             leaving = leaving.child(
                 div()
@@ -58,17 +60,27 @@ impl Render for Root {
                     ),
             );
         }
-        div()
-            .size_full()
-            .bg(rgb(0x0000ff))
-            .child(
+        let root = div().size_full().bg(rgb(0x0000ff)).child(
+            div()
+                .id("underlying")
+                .size_full()
+                .role(Role::Button)
+                .on_click(move |_, _, _| *hits.borrow_mut() += 1),
+        );
+        if self.clipped {
+            root.child(
                 div()
-                    .id("underlying")
-                    .size_full()
-                    .role(Role::Button)
-                    .on_click(move |_, _, _| *hits.borrow_mut() += 1),
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w(px(100.))
+                    .h(px(100.))
+                    .overflow_hidden()
+                    .child(leaving),
             )
-            .child(leaving)
+        } else {
+            root.child(leaving)
+        }
     }
 }
 
@@ -81,6 +93,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_clip(false)
+    }
+
+    fn with_clip(clipped: bool) -> Self {
         let atlas = Rc::new(RefCell::new(None));
         let capture_atlas = atlas.clone();
         let mut app = HeadlessAppContext::with_platform(
@@ -99,6 +115,7 @@ impl Harness {
                 window.set_a11y_inspected(true);
                 cx.new(|_| Root {
                     live: true,
+                    clipped,
                     hits: hits.clone(),
                 })
             })
@@ -307,4 +324,57 @@ fn revived_child_replaces_the_ghost() {
     assert_eq!(harness.image(), live);
     assert!(harness.has_leaving_node());
     assert_eq!(harness.callbacks(), 0);
+}
+
+#[test]
+fn sliding_ghost_stays_inside_its_container() {
+    let mut harness = Harness::with_clip(true);
+    let live = harness.image();
+    assert_eq!(live.get_pixel(90, 51).0, [255, 0, 0, 255]);
+    assert_eq!(live.get_pixel(110, 51).0, BACKGROUND);
+    harness.start_exit();
+    assert_eq!(harness.image(), live);
+    harness.advance(EXIT / 2);
+    let half = harness.image();
+    assert_ne!(half.get_pixel(90, 51).0, BACKGROUND);
+    let outside = half
+        .enumerate_pixels()
+        .filter(|&(x, y, pixel)| (x >= 100 || y >= 100) && pixel.0 != BACKGROUND)
+        .count();
+    println!("Ghost clip: {outside} pixels outside its container");
+    assert_eq!(outside, 0, "ghost painted outside its container");
+    harness.advance(EXIT / 2);
+    harness.assert_gone();
+}
+
+#[test]
+fn reentry_coalesces_pending_frame_callbacks() {
+    let mut harness = Harness::new();
+    for _ in 0..3 {
+        harness.set_live(false);
+        harness.draw();
+        harness.set_live(true);
+        harness.draw();
+    }
+    harness.set_live(false);
+    harness.draw();
+    assert_eq!(harness.callbacks(), 1, "re-entry queued extra callbacks");
+    harness.draw();
+    harness.advance(EXIT);
+    harness.assert_gone();
+
+    harness.set_live(true);
+    harness.draw();
+    harness.set_live(false);
+    harness.draw();
+    harness.set_live(true);
+    harness.draw();
+    let frame = harness.window(|window, _| window.rendered_frame_id());
+    assert_eq!(harness.callbacks(), 1);
+    assert!(harness.has_leaving_node());
+    assert_eq!(harness.callbacks(), 0);
+    assert_eq!(
+        harness.window(|window, _| window.rendered_frame_id()),
+        frame
+    );
 }

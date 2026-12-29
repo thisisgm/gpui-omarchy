@@ -285,17 +285,15 @@ impl Window {
             let input = &mut pointer.mirror_input;
             changed |= input.bounds(index, hitbox) != physical;
             input.stamp(index, scope, physical);
-            if let Some(delta) = self.mirror.region_delta()
+            if self.mirror.region_delta().is_some()
                 && let Some(paint) = self.present_scope
                 && let Some(hit) = pointer.presented_hitboxes.get_mut(&hitbox.id)
                 && hit.map == paint.map
             {
-                // Prepaint reflects these masks before it knows about the region.
-                // Paint knows the real ancestor clip and how the local mask moved.
-                let local = hitbox.content_mask.bounds + point(delta, px(0.));
-                let clip = paint.visible_bounds(local);
-                changed |= hit.clip != clip;
-                hit.clip = clip;
+                // Ancestor masks keep their painted position. Descendants stamp
+                // again under any masks applied while painting inside the region.
+                changed |= hit.clip != paint.clip;
+                hit.clip = paint.clip;
             }
         }
         if changed {

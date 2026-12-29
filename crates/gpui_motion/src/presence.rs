@@ -11,6 +11,7 @@ use std::{cell::Cell, panic::Location, rc::Rc, time::Duration};
 pub struct PresenceState {
     snapshot: Option<SceneSnapshot>,
     exit: Option<Exit>,
+    frame_request: Option<Rc<FrameRequest>>,
 }
 
 struct Exit {
@@ -18,20 +19,28 @@ struct Exit {
     duration: Duration,
     scale: f32,
     offset: Point<Pixels>,
-    frame_pending: Rc<Cell<bool>>,
 }
 
-impl Exit {
-    fn request_frame(&self, window: &Window) {
-        if self.frame_pending.replace(true) {
+#[derive(Default)]
+struct FrameRequest {
+    pending: Cell<bool>,
+    active: Cell<bool>,
+}
+
+impl FrameRequest {
+    fn request_frame(self: &Rc<Self>, window: &Window) {
+        self.active.set(true);
+        if self.pending.replace(true) {
             return;
         }
-        let frame_pending = Rc::downgrade(&self.frame_pending);
+        let request = Rc::downgrade(self);
         let view = window.current_view();
         window.on_next_frame(move |_, cx| {
-            if let Some(frame_pending) = frame_pending.upgrade() {
-                frame_pending.set(false);
-                cx.notify(view);
+            if let Some(request) = request.upgrade() {
+                request.pending.set(false);
+                if request.active.get() {
+                    cx.notify(view);
+                }
             }
         });
     }
@@ -168,7 +177,6 @@ impl Element for Presence {
                     duration: self.duration,
                     scale: self.scale,
                     offset: self.offset,
-                    frame_pending: Rc::new(Cell::new(false)),
                 });
                 let elapsed = now.saturating_duration_since(exit.started);
                 let active = elapsed < exit.duration && {
@@ -185,11 +193,18 @@ impl Element for Presence {
                         cx,
                     )
                 };
-                if active {
-                    exit.request_frame(window);
-                } else {
-                    state = PresenceState::default();
+                if !active {
+                    state.snapshot = None;
+                    state.exit = None;
                 }
+            }
+            if state.exit.is_some() {
+                state
+                    .frame_request
+                    .get_or_insert_with(Rc::default)
+                    .request_frame(window);
+            } else if let Some(request) = &state.frame_request {
+                request.active.set(false);
             }
             ((), state)
         });

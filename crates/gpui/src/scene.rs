@@ -479,7 +479,7 @@ impl Scene {
         opacity: f32,
         map: Option<crate::window::PresentMap>,
         dpi: f32,
-        viewport: Bounds<ScaledPixels>,
+        replay_clip: Bounds<ScaledPixels>,
     ) {
         for operation in operations {
             match operation {
@@ -509,12 +509,15 @@ impl Scene {
                     if let Some(map) = map {
                         let clip = map
                             .device_bounds(primitive.content_mask().bounds, dpi)
-                            .intersect(&viewport);
+                            .intersect(&replay_clip);
                         if let Primitive::Path(path) = &mut primitive {
                             path.apply_snapshot_transform(map, dpi, clip);
                         } else {
                             primitive.apply_present(map, dpi, clip);
                         }
+                    } else {
+                        let mask = primitive.content_mask_mut();
+                        mask.bounds = mask.bounds.intersect(&replay_clip);
                     }
                     let _ = self.try_insert_primitive(primitive);
                 }
@@ -1050,6 +1053,21 @@ impl Primitive {
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
             Primitive::BackdropBlur(blur) => &blur.content_mask,
+        }
+    }
+
+    fn content_mask_mut(&mut self) -> &mut ContentMask<ScaledPixels> {
+        match self {
+            Primitive::Shadow(shadow) => &mut shadow.content_mask,
+            Primitive::Quad(quad) => &mut quad.content_mask,
+            Primitive::Path(path) => &mut path.paint.content_mask,
+            Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.content_mask,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::Surface(surface) => &mut surface.content_mask,
+            Primitive::NativeView(native_view) => &mut native_view.content_mask,
+            Primitive::BackdropBlur(blur) => &mut blur.content_mask,
         }
     }
 }

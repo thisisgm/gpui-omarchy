@@ -12,14 +12,37 @@ pub struct Oklab {
     pub a: f32,
     /// The blue-to-yellow opponent channel.
     pub b: f32,
-    /// Alpha, which is unchanged by a color-space conversion.
+    /// Unassociated alpha in the display range.
     pub alpha: f32,
+}
+
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0. }
+}
+
+fn display_channel(value: f32) -> f32 {
+    if value.is_nan() {
+        0.
+    } else {
+        value.clamp(0., 1.)
+    }
+}
+
+impl Oklab {
+    fn sanitized(self) -> Self {
+        Self {
+            l: finite_or_zero(self.l),
+            a: finite_or_zero(self.a),
+            b: finite_or_zero(self.b),
+            alpha: display_channel(self.alpha),
+        }
+    }
 }
 
 impl From<Rgba> for Oklab {
     fn from(color: Rgba) -> Self {
         let linear = |channel: f32| {
-            let channel = f64::from(channel);
+            let channel = f64::from(display_channel(channel));
             if channel <= 0.04045 {
                 channel / 12.92
             } else {
@@ -34,7 +57,7 @@ impl From<Rgba> for Oklab {
             l: (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s) as f32,
             a: (1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s) as f32,
             b: (0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s) as f32,
-            alpha: color.a,
+            alpha: display_channel(color.a),
         }
     }
 }
@@ -42,6 +65,7 @@ impl From<Rgba> for Oklab {
 impl From<Oklab> for Rgba {
     /// Converts to sRGB, clipping out-of-gamut channels to the display range.
     fn from(color: Oklab) -> Self {
+        let color = color.sanitized();
         let srgb = |channel: f64| {
             let channel = channel.clamp(0., 1.);
             if channel <= 0.0031308 {
@@ -65,7 +89,12 @@ impl From<Oklab> for Rgba {
 
 impl From<Hsla> for Oklab {
     fn from(color: Hsla) -> Self {
-        Self::from(Rgba::from(color))
+        Self::from(Rgba::from(Hsla {
+            h: finite_or_zero(color.h),
+            s: display_channel(color.s),
+            l: display_channel(color.l),
+            a: display_channel(color.a),
+        }))
     }
 }
 
@@ -78,9 +107,10 @@ impl From<Oklab> for Hsla {
 /// Interpolates two sRGB colors in Oklab. A NaN amount acts like zero.
 pub fn lerp_oklab(from: impl Into<Oklab>, to: impl Into<Oklab>, t: f32) -> Oklab {
     let t = if t.is_nan() { 0. } else { t.clamp(0., 1.) };
-    let from = from.into();
-    let to = to.into();
-    let lerp = |a, b| a * (1. - t) + b * t;
+    let from = from.into().sanitized();
+    let to = to.into().sanitized();
+    let t = f64::from(t);
+    let lerp = |a, b| (f64::from(a) * (1. - t) + f64::from(b) * t) as f32;
     Oklab {
         l: lerp(from.l, to.l),
         a: lerp(from.a, to.a),
@@ -98,7 +128,7 @@ pub struct OklabSpring {
 impl OklabSpring {
     /// Starts at the supplied color, at rest.
     pub fn new(color: impl Into<Oklab>, config: SpringConfig) -> Self {
-        let Oklab { l, a, b, alpha } = color.into();
+        let Oklab { l, a, b, alpha } = color.into().sanitized();
         Self {
             channels: [l, a, b, alpha].map(|value| Spring::new(value, config)),
         }
@@ -106,7 +136,7 @@ impl OklabSpring {
 
     /// Retargets without interrupting any of the current channel velocities.
     pub fn set_target(&mut self, color: impl Into<Oklab>) {
-        let Oklab { l, a, b, alpha } = color.into();
+        let Oklab { l, a, b, alpha } = color.into().sanitized();
         for (spring, target) in self.channels.iter_mut().zip([l, a, b, alpha]) {
             spring.set_target(target);
         }

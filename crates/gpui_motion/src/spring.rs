@@ -64,72 +64,81 @@ pub struct SpringState {
 #[derive(Clone, Debug)]
 pub struct Spring {
     config: SpringConfig,
-    state: SpringState,
-    target: f32,
+    position: f64,
+    velocity: f64,
+    target: f64,
+    // Integrate relative to the target so a large coordinate cannot round away motion.
+    displacement: f64,
 }
 
 impl Spring {
     /// Creates a spring at rest. Invalid parameters use their defaults.
     pub fn new(position: f32, config: SpringConfig) -> Self {
-        let position = if position.is_finite() { position } else { 0. };
+        let position = if position.is_finite() {
+            f64::from(position)
+        } else {
+            0.
+        };
         Self {
             config: config.sanitized(),
-            state: SpringState {
-                position,
-                velocity: 0.,
-            },
+            position,
+            velocity: 0.,
             target: position,
+            displacement: 0.,
         }
     }
 
     /// Reads the current position and velocity.
     pub fn state(&self) -> SpringState {
-        self.state
+        SpringState {
+            position: self.position as f32,
+            velocity: self.velocity as f32,
+        }
     }
 
     /// Changes the destination. A non-finite destination is ignored.
     pub fn set_target(&mut self, target: f32) {
-        if target.is_finite() {
+        let target = f64::from(target);
+        if target.is_finite() && target != self.target {
             self.target = target;
+            self.displacement = self.position - target;
         }
     }
 
     /// Gives the spring an initial velocity in units per second.
     pub fn set_velocity(&mut self, velocity: f32) {
         if velocity.is_finite() {
-            self.state.velocity = velocity;
+            self.velocity = f64::from(velocity);
         }
     }
 
     /// Immediately sets the value to its target and stops motion.
     pub fn snap(&mut self) -> SpringState {
-        self.state = SpringState {
-            position: self.target,
-            velocity: 0.,
-        };
-        self.state
+        self.position = self.target;
+        self.velocity = 0.;
+        self.displacement = 0.;
+        self.state()
     }
 
     /// Reports whether both distance and velocity are within the rest thresholds.
     pub fn is_settled(&self) -> bool {
-        (self.state.position - self.target).abs() <= self.config.position_epsilon
-            && self.state.velocity.abs() <= self.config.velocity_epsilon
+        self.displacement.abs() <= f64::from(self.config.position_epsilon)
+            && self.velocity.abs() <= f64::from(self.config.velocity_epsilon)
     }
 
     /// Advances by seconds. Invalid and non-positive deltas have no effect.
     /// After a pause longer than one second, the spring resumes at its target.
     pub fn step(&mut self, dt: f32) -> SpringState {
         if !dt.is_finite() || dt <= 0. {
-            return self.state;
+            return self.state();
         }
         if dt > 1. || self.is_settled() {
             return self.snap();
         }
 
         let t = f64::from(dt);
-        let target = f64::from(self.target);
-        let x = f64::from(self.state.position) - target;
-        let v = f64::from(self.state.velocity);
+        let x = self.displacement;
+        let v = self.velocity;
         let mass = f64::from(self.config.mass);
         let frequency_squared = f64::from(self.config.stiffness) / mass;
         let decay = f64::from(self.config.damping) / (2. * mass);
@@ -160,15 +169,14 @@ impl Spring {
             (slow_part + fast_part, slow * slow_part + fast * fast_part)
         };
 
-        self.state = SpringState {
-            position: (target + x) as f32,
-            velocity: v as f32,
-        };
-        if !self.state.position.is_finite() || !self.state.velocity.is_finite() || self.is_settled()
-        {
+        self.position = self.target + x;
+        self.velocity = v;
+        self.displacement = x;
+        let state = self.state();
+        if !state.position.is_finite() || !state.velocity.is_finite() || self.is_settled() {
             return self.snap();
         }
-        self.state
+        state
     }
 
     /// Advances the spring or instantly settles when reduced motion is enabled.

@@ -104,13 +104,16 @@ impl Window {
         }));
         map.offset += offset;
         let map = (map.valid() && (map.scale != 1. || !map.offset.is_zero())).then_some(map);
-        let viewport = self.cover_bounds(Bounds::new(Point::default(), snapshot.viewport));
+        let clip = self.cover_bounds(
+            self.present_scope
+                .map_or_else(|| self.physical_content_bounds(), |scope| scope.clip),
+        );
         self.next_frame.scene.replay_snapshot(
             &snapshot.operations,
             opacity,
             map,
             snapshot.scale_factor,
-            viewport,
+            clip,
         );
 
         // Use the regular image residency accounting and keep cached views from
