@@ -12,13 +12,20 @@ pub struct PresentTransform {
     pub origin: Point<Pixels>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PresentMap {
     pub(crate) scale: f32,
     pub(crate) offset: Point<Pixels>,
 }
 
 impl PresentMap {
+    pub(crate) fn from_transform(transform: PresentTransform) -> Self {
+        Self {
+            scale: transform.scale,
+            offset: transform.origin * (1. - transform.scale),
+        }
+    }
+
     fn compose(self, child: Self) -> Self {
         Self {
             scale: self.scale * child.scale,
@@ -26,7 +33,7 @@ impl PresentMap {
         }
     }
 
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         self.scale > 0.
             && self.scale.is_finite()
             && self.scale.recip().is_finite()
@@ -104,10 +111,7 @@ impl Window {
         if transform.scale == 1. {
             return draw(self);
         }
-        let map = PresentMap {
-            scale: transform.scale,
-            offset: transform.origin * (1. - transform.scale),
-        };
+        let map = PresentMap::from_transform(transform);
         let parent = self.present_scope;
         let map = parent.map_or(map, |parent| parent.map.compose(map));
         if !map.valid() {
@@ -127,7 +131,7 @@ impl Window {
             return draw(self);
         };
         self.invalidator.debug_assert_paint_or_prepaint();
-        self.next_frame.present_scope_count += 1;
+        self.next_frame.replay_barrier_count += 1;
         let previous = self.present_scope.replace(scope);
         let value = draw(self);
         self.present_scope = previous;

@@ -88,9 +88,11 @@ mod memory;
 mod memory_tests;
 mod mirror;
 mod present;
+mod scene_snapshot;
 mod text_fade;
 pub use present::PresentTransform;
 pub(crate) use present::{PresentMap, PresentScope};
+pub use scene_snapshot::SceneSnapshot;
 use text_fade::text_edge_fade;
 mod mirror_coordinates;
 mod mirror_dash;
@@ -1391,7 +1393,7 @@ pub(crate) struct Frame {
     pointer_capture_request: Option<PointerCaptureRequest>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     non_translatable_prepaint_count: usize,
-    present_scope_count: usize,
+    replay_barrier_count: usize,
     group_hitbox_count: usize,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
@@ -1422,7 +1424,7 @@ pub(crate) struct PrepaintStateIndex {
     tooltips_index: usize,
     deferred_draws_index: usize,
     non_translatable_prepaint_count: usize,
-    present_scope_count: usize,
+    replay_barrier_count: usize,
     dispatch_tree_index: usize,
     dispatch_parent: Option<DispatchNodeId>,
     accessed_element_states_index: usize,
@@ -1432,7 +1434,7 @@ pub(crate) struct PrepaintStateIndex {
 
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
-    present_scope_count: usize,
+    replay_barrier_count: usize,
     scene_index: usize,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     debug_bounds_index: usize,
@@ -1662,7 +1664,7 @@ impl Frame {
             pointer_capture_request: None,
             deferred_draws: Vec::new(),
             non_translatable_prepaint_count: 0,
-            present_scope_count: 0,
+            replay_barrier_count: 0,
             group_hitbox_count: 0,
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
@@ -1701,7 +1703,7 @@ impl Frame {
         self.pointer_capture_request = None;
         self.deferred_draws.clear();
         self.non_translatable_prepaint_count = 0;
-        self.present_scope_count = 0;
+        self.replay_barrier_count = 0;
         self.group_hitbox_count = 0;
         self.tab_stops.clear();
         self.focus = None;
@@ -6513,7 +6515,7 @@ impl Window {
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
             non_translatable_prepaint_count: self.next_frame.non_translatable_prepaint_count,
-            present_scope_count: self.next_frame.present_scope_count,
+            replay_barrier_count: self.next_frame.replay_barrier_count,
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             dispatch_parent: self.next_frame.dispatch_tree.active_node_id(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
@@ -6541,11 +6543,11 @@ impl Window {
             [range.start.deferred_draws_index..range.end.deferred_draws_index]
             .iter()
             .any(|draw| {
-                // Replay cannot restore transformed hitboxes or listener coordinates.
-                draw.prepaint_range.start.present_scope_count
-                    != draw.prepaint_range.end.present_scope_count
-                    || draw.paint_range.start.present_scope_count
-                        != draw.paint_range.end.present_scope_count
+                // Replay cannot restore transformed input or revalidate a snapshot.
+                draw.prepaint_range.start.replay_barrier_count
+                    != draw.prepaint_range.end.replay_barrier_count
+                    || draw.paint_range.start.replay_barrier_count
+                        != draw.paint_range.end.replay_barrier_count
                     || !draw.accessed_entities.is_disjoint(&self.directly_notified)
                     || !draw.accessed_entities.is_disjoint(pending)
                     || self.deferred_draws_need_prepaint(&draw.prepaint_range, pending)
@@ -6666,7 +6668,7 @@ impl Window {
 
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
-            present_scope_count: self.next_frame.present_scope_count,
+            replay_barrier_count: self.next_frame.replay_barrier_count,
             scene_index: self.next_frame.scene.len(),
             #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
@@ -6699,8 +6701,8 @@ impl Window {
         coverage: Bounds<ScaledPixels>,
     ) -> bool {
         if self.present_scope.is_some()
-            || prepaint.start.present_scope_count != prepaint.end.present_scope_count
-            || paint.start.present_scope_count != paint.end.present_scope_count
+            || prepaint.start.replay_barrier_count != prepaint.end.replay_barrier_count
+            || paint.start.replay_barrier_count != paint.end.replay_barrier_count
         {
             return false;
         }

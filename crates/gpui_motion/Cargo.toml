@@ -1,0 +1,15 @@
+[package]
+name = "gpui_motion"
+version = "0.3.0"
+edition.workspace = true
+publish = false
+license = "Apache-2.0"
+description = "Optional motion primitives for GPUI applications"
+repository.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui.workspace = true

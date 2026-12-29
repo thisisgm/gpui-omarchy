@@ -267,8 +267,9 @@ impl Window {
             return;
         };
         let mut changed = false;
+        let pointer = &mut self.next_frame.pointer;
         for index in range {
-            let hitbox = &self.next_frame.pointer.hitboxes[index];
+            let hitbox = &pointer.hitboxes[index];
             if inside.is_some_and(|bounds| {
                 hitbox.bounds.left() < bounds.left()
                     || hitbox.bounds.top() < bounds.top()
@@ -281,9 +282,21 @@ impl Window {
                 .mirror
                 .bounds(hitbox.bounds.intersect(&hitbox.content_mask.bounds))
                 .intersect(&self.mirror.physical_mask());
-            let input = &mut self.next_frame.pointer.mirror_input;
+            let input = &mut pointer.mirror_input;
             changed |= input.bounds(index, hitbox) != physical;
             input.stamp(index, scope, physical);
+            if let Some(delta) = self.mirror.region_delta()
+                && let Some(paint) = self.present_scope
+                && let Some(hit) = pointer.presented_hitboxes.get_mut(&hitbox.id)
+                && hit.map == paint.map
+            {
+                // Prepaint reflects these masks before it knows about the region.
+                // Paint knows the real ancestor clip and how the local mask moved.
+                let local = hitbox.content_mask.bounds + point(delta, px(0.));
+                let clip = paint.visible_bounds(local);
+                changed |= hit.clip != clip;
+                hit.clip = clip;
+            }
         }
         if changed {
             self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);

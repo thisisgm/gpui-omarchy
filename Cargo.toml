@@ -5,6 +5,7 @@ members = [
     "crates/gpui",
     "crates/gpui_devtools",
     "crates/gpui_macros",
+    "crates/gpui_motion",
     "crates/gpui_platform",
     "crates/gpui_platform_linux",
     "crates/gpui_renderer_wgpu",
@@ -27,6 +28,7 @@ repository = "https://github.com/zed-industries/gpui"
 bench_metrics = { path = "crates/bench_metrics" , package = "gpui_bench_metrics", version = "=0.3.0" }
 derive_refineable = { path = "crates/refineable/derive_refineable" , package = "gpui_derive_refineable", version = "=0.3.0" }
 gpui = { path = "crates/gpui", default-features = false , package = "gpui", version = "=0.3.0" }
+gpui_motion = { path = "crates/gpui_motion" }
 gpui_macros = { path = "crates/gpui_macros" , package = "gpui-macros", version = "=0.3.0" }
 gpui_platform = { path = "crates/gpui_platform", default-features = false , package = "gpui_platform", version = "=0.3.0" }
 gpui_platform_linux = { path = "crates/gpui_platform_linux", default-features = false , package = "gpui_platform_linux", version = "=0.3.0" }

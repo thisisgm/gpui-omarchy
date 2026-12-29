@@ -87,6 +87,47 @@ impl PathTiles {
         &self.curves
     }
 
+    /// Moves the existing bins together with their curves and winding reference points.
+    pub(crate) fn presented(
+        &self,
+        map: crate::window::PresentMap,
+        dpi: f32,
+        tile_offset: Point<f32>,
+    ) -> Self {
+        let offset = map.offset.scale(dpi);
+        let offset = tile_offset * map.scale + point(offset.x.0, offset.y.0);
+        let position = |p: Point<f32>| p * map.scale + offset;
+        Self {
+            bounds: map.device_bounds(
+                self.bounds + point(ScaledPixels(tile_offset.x), ScaledPixels(tile_offset.y)),
+                dpi,
+            ),
+            tiles: self
+                .tiles
+                .iter()
+                .map(|tile| PathTile {
+                    top_left: position(tile.top_left),
+                    bottom_right: position(tile.bottom_right),
+                    reference: position(tile.reference),
+                    curves_top_left: position(tile.curves_top_left),
+                    curves_bottom_right: position(tile.curves_bottom_right),
+                    ..*tile
+                })
+                .collect(),
+            curves: self
+                .curves
+                .iter()
+                .map(|curve| PathCurve {
+                    p0: position(curve.p0),
+                    p1: position(curve.p1),
+                    a: curve.a * map.scale,
+                    b: curve.b * map.scale,
+                    ..*curve
+                })
+                .collect(),
+        }
+    }
+
     /// Drops the tiles that lie entirely outside `mask`.
     pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
         self.tiles.retain(|tile| {

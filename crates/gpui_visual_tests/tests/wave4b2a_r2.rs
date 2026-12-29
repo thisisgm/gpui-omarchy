@@ -1400,3 +1400,66 @@ fn fade_rtl_link_matches_painted_origin() {
 fn fade_centred_link_matches_painted_origin() {
     check_link(true);
 }
+
+#[test]
+fn scaled_unmirrored_clip_matches_painted_button() {
+    const GREEN: u32 = 0x00ff00;
+    let hits = Rc::new(Cell::new(0));
+    let clicks = hits.clone();
+    let mut harness = Harness::new(300., 200., move |window, _| {
+        window.set_layout_mirrored(true);
+        let clicks = clicks.clone();
+        let button = at(0., 0., 140., 60.)
+            .bg(rgb(GREEN))
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                clicks.set(clicks.get() + 1)
+            });
+        let mut clipped = at(40., 60., 100., 60.)
+            .overflow_hidden()
+            .child(button)
+            .into_any_element();
+        let region = canvas(
+            move |bounds, window, cx| {
+                clipped.prepaint_as_root(
+                    bounds.origin,
+                    bounds.size.map(AvailableSpace::Definite),
+                    window,
+                    cx,
+                );
+                clipped
+            },
+            |bounds, mut clipped, window, cx| {
+                window.with_unmirrored(bounds, |window| clipped.paint(window, cx));
+            },
+        )
+        .size_full();
+        white_root()
+            .child(scaled(0.8, div().size_full().child(region)))
+            .into_any_element()
+    });
+
+    let image = harness.screenshot();
+    let (mut painted, mut missed, mut outside) = (0, 0, 0);
+    for x in (3..299).step_by(9) {
+        for y in (3..199).step_by(9) {
+            let pixel = image.get_pixel(x, y);
+            if pixel != image.get_pixel(x - 1, y - 1) || pixel != image.get_pixel(x + 1, y + 1) {
+                continue;
+            }
+            let green = pixel.0[..3] == [0, 255, 0];
+            let before = hits.get();
+            harness.click(x as f32 + 0.5, y as f32 + 0.5);
+            let clicked = hits.get() > before;
+            painted += usize::from(green);
+            missed += usize::from(green && !clicked);
+            outside += usize::from(!green && clicked);
+        }
+    }
+    assert!(painted >= 30, "fixture painted only {painted} green points");
+    println!("N11: {painted} painted points, {missed} missed, {outside} outside hits");
+    assert_eq!(
+        (missed, outside),
+        (0, 0),
+        "N11: hit bounds differ from the clipped paint"
+    );
+}

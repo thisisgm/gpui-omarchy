@@ -2174,6 +2174,12 @@ pub trait PlatformAtlas {
         None
     }
 
+    /// A generation for retained scene paint, invalidated by removal of any tile.
+    /// An atlas without this guarantee must return `None`.
+    fn snapshot_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// Records that draw number `draw_id` shows `tiles`, for [`Self::evict_unused`].
     #[doc(hidden)]
     fn mark_used(&self, _draw_id: u64, _tiles: &mut dyn Iterator<Item = AtlasTile>) {}
@@ -2229,6 +2235,7 @@ pub struct AtlasState<Backend> {
     last_marked_draw: u64,
     glyphs_invalidated: AtlasInvalidationFlag,
     generation: u64,
+    non_glyph_removal: u64,
     text_epoch: usize,
     pub backend: Backend,
 }
@@ -2248,6 +2255,7 @@ impl<Backend> AtlasState<Backend> {
             last_marked_draw: 0,
             glyphs_invalidated: AtlasInvalidationFlag::default(),
             generation: next_atlas_generation(),
+            non_glyph_removal: 0,
             text_epoch: 0,
             backend,
         }
@@ -2264,6 +2272,11 @@ impl<Backend> AtlasState<Backend> {
     /// The generation of the tiles this state hands out; see [`PlatformAtlas::generation`].
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// See [`PlatformAtlas::snapshot_generation`].
+    pub fn snapshot_generation(&self) -> u64 {
+        self.generation.max(self.non_glyph_removal)
     }
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
@@ -2332,6 +2345,8 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             // A glyph run may still hold this tile, and its region can now go to another glyph.
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.generation = next_atlas_generation();
+            } else {
+                self.non_glyph_removal = next_atlas_generation();
             }
             self.last_used.remove(&(tile.texture_id, tile.tile_id));
             self.backend.remove(tile);
@@ -2361,6 +2376,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     fn remove_tiles(&mut self, mut predicate: impl FnMut(&AtlasKey, u64) -> bool) {
         let backend = &mut self.backend;
         let last_used = &mut self.last_used;
+        let before = self.tiles_by_key.len();
         let mut removed_glyph = false;
         self.tiles_by_key.retain(|key, tile| {
             let id = (tile.texture_id, tile.tile_id);
@@ -2376,6 +2392,8 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         if removed_glyph {
             self.generation = next_atlas_generation();
             self.glyphs_invalidated.mark();
+        } else if self.tiles_by_key.len() != before {
+            self.non_glyph_removal = next_atlas_generation();
         }
     }
 
@@ -2488,6 +2506,10 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn generation(&self) -> Option<u64> {
         Some(self.state.lock().generation())
+    }
+
+    fn snapshot_generation(&self) -> Option<u64> {
+        Some(self.state.lock().snapshot_generation())
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]

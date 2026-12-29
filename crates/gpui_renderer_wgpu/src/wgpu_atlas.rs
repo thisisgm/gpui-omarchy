@@ -369,6 +369,10 @@ impl PlatformAtlas for WgpuAtlas {
     fn generation(&self) -> Option<u64> {
         Some(self.state.lock().generation())
     }
+
+    fn snapshot_generation(&self) -> Option<u64> {
+        Some(self.state.lock().snapshot_generation())
+    }
 }
 
 impl AtlasBackend for WgpuAtlasTextures {

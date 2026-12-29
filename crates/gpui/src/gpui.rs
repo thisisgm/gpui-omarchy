@@ -141,6 +141,8 @@ pub use global::*;
 pub use gpui_macros::{
     AppContext, IntoElement, Render, VisualContext, bench, property_test, register_action, test,
 };
+/// Monotonic time used by GPUI frame and executor clocks.
+pub use gpui_scheduler::Instant;
 pub use gpui_shared_string::*;
 pub use gpui_util::arc_cow::ArcCow;
 pub use input::*;

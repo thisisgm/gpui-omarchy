@@ -2203,6 +2203,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_motion"
+version = "0.3.0"
+dependencies = [
+ "gpui",
+]
+
+[[package]]
 name = "gpui_platform"
 version = "0.3.0"
 dependencies = [
@@ -2347,6 +2354,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "gpui",
+ "gpui_motion",
  "gpui_platform",
  "gpui_renderer_wgpu",
  "gpui_visual_tests",

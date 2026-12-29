@@ -170,12 +170,7 @@ impl Scene {
             let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
                 continue;
             };
-            let pose = animation.transformation.at(elapsed);
-            sprite.transformation = pose.into_matrix(
-                animation.center / animation.present_scale,
-                animation.scale_factor * animation.present_scale,
-            );
-            sprite.color = animation.base_color.opacity(pose.alpha_factor());
+            animation.apply(sprite, elapsed);
         }
     }
 
@@ -443,6 +438,88 @@ impl Scene {
         parent_mask: ContentMask<ScaledPixels>,
     ) {
         self.replay_range(range, prev_scene, Some((delta, parent_mask)));
+    }
+
+    pub(crate) fn snapshot_operations(
+        &self,
+        range: Range<usize>,
+        elapsed: Duration,
+    ) -> Vec<PaintOperation> {
+        self.paint_operations[range]
+            .iter()
+            .filter_map(|operation| {
+                let mut primitive = match operation {
+                    PaintOperation::StartLayer => return Some(PaintOperation::StartLayer),
+                    PaintOperation::EndLayer => return Some(PaintOperation::EndLayer),
+                    PaintOperation::Primitive(primitive) => primitive.clone(),
+                };
+                match &mut primitive {
+                    // These paint outside the scene or depend on the live background.
+                    Primitive::NativeView(_)
+                    | Primitive::Surface(_)
+                    | Primitive::BackdropBlur(_) => {
+                        return None;
+                    }
+                    Primitive::MonochromeSprite(sprite) => {
+                        if let Some(animation) = self.animations.get(sprite.animation.0 as usize) {
+                            animation.apply(sprite, elapsed);
+                            sprite.animation = SpriteAnimationId::NONE;
+                        }
+                    }
+                    _ => {}
+                }
+                Some(PaintOperation::Primitive(primitive))
+            })
+            .collect()
+    }
+
+    pub(crate) fn replay_snapshot(
+        &mut self,
+        operations: &[PaintOperation],
+        opacity: f32,
+        map: Option<crate::window::PresentMap>,
+        dpi: f32,
+        viewport: Bounds<ScaledPixels>,
+    ) {
+        for operation in operations {
+            match operation {
+                PaintOperation::StartLayer => self.push_layer(),
+                PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::Primitive(primitive) => {
+                    let mut primitive = primitive.clone();
+                    match &mut primitive {
+                        Primitive::Shadow(shadow) => shadow.color.a *= opacity,
+                        Primitive::Quad(quad) => {
+                            quad.background = quad.background.opacity(opacity);
+                            quad.border_color.a *= opacity;
+                        }
+                        Primitive::Path(path) => {
+                            path.paint.color = path.paint.color.opacity(opacity)
+                        }
+                        Primitive::Underline(underline) => underline.color.a *= opacity,
+                        Primitive::MonochromeSprite(sprite) => sprite.color.a *= opacity,
+                        Primitive::SubpixelSprite(sprite) => sprite.color.a *= opacity,
+                        Primitive::PolychromeSprite(sprite) => sprite.opacity *= opacity,
+                        Primitive::NativeView(_)
+                        | Primitive::Surface(_)
+                        | Primitive::BackdropBlur(_) => {
+                            continue;
+                        }
+                    }
+                    if let Some(map) = map {
+                        let clip = map
+                            .device_bounds(primitive.content_mask().bounds, dpi)
+                            .intersect(&viewport);
+                        if let Primitive::Path(path) = &mut primitive {
+                            path.apply_snapshot_transform(map, dpi, clip);
+                        } else {
+                            primitive.apply_present(map, dpi, clip);
+                        }
+                    }
+                    let _ = self.try_insert_primitive(primitive);
+                }
+            }
+        }
     }
 
     fn replay_range(
@@ -1585,6 +1662,15 @@ pub(crate) struct SpriteAnimation {
 }
 
 impl SpriteAnimation {
+    fn apply(&self, sprite: &mut MonochromeSprite, elapsed: Duration) {
+        let pose = self.transformation.at(elapsed);
+        sprite.transformation = pose.into_matrix(
+            self.center / self.present_scale,
+            self.scale_factor * self.present_scale,
+        );
+        sprite.color = self.base_color.opacity(pose.alpha_factor());
+    }
+
     /// Moves the animation's center with a sprite a mirrored window painted elsewhere.
     pub(crate) fn shift_center(&mut self, shift: Pixels) {
         self.center.x += shift;
@@ -1776,6 +1862,21 @@ impl PaintedPath {
             tile_offset: Point::default(),
             paint,
         }
+    }
+
+    fn apply_snapshot_transform(
+        &mut self,
+        map: crate::window::PresentMap,
+        dpi: f32,
+        clip: Bounds<ScaledPixels>,
+    ) {
+        let mut tiles = self.tiles.presented(map, dpi, self.tile_offset);
+        tiles.retain_visible(clip);
+        self.tiles = Rc::new(tiles);
+        self.tile_offset = Point::default();
+        self.bounds = map.device_bounds(self.bounds, dpi);
+        self.paint.bounds = map.device_bounds(self.paint.bounds, dpi);
+        self.paint.content_mask.bounds = clip;
     }
 
     pub fn tile_count(&self) -> usize {
