@@ -57,6 +57,7 @@ const SCENE_BUFFERS: usize = 19;
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
+    pub(crate) draw_id: u64,
     pub(crate) paint_operations: Vec<PaintOperation>,
     // While a cache is being painted, include primitives lost to clipping.
     // A later move cannot replay paint that was discarded at the old position.
@@ -98,7 +99,13 @@ struct LogicalQuads {
 
 #[expect(missing_docs)]
 impl Scene {
+    /// Identifies the window draw that built this scene. Zero denotes a standalone scene.
+    pub fn draw_id(&self) -> u64 {
+        self.draw_id
+    }
+
     pub fn clear(&mut self) {
+        self.draw_id = 0;
         self.paint_operations.clear();
         self.replay_bounds = None;
         self.primitive_bounds.clear();

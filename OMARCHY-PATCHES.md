@@ -217,16 +217,19 @@ Follow-up commit, from running the Flea test suite on the port:
   optional raster decoding and BGRA readback (#585, #591), and Linux renderer
   fixes (#537, #687, #688, #690, #692, #704, #1233). X11 retries a deferred
   present from its refresh timer, including after Expose. Two refresh-length
-  waits precede exponential backoff. After six retries, the timer parks until
-  fresh demand. A successful present clears the backoff. Ordinary frame
-  requests retain the fork's power and inactivity throttles. A due X11 retry
+  waits precede exponential backoff. After six retries, the timer parks. An
+  Expose or a fresh draw during the final cooldown arms one attempt at its
+  deadline. A renderer rebuild bypasses the cooldown, and a successful present
+  clears the backoff. Ordinary frame requests retain the fork's power and
+  inactivity throttles. A due X11 retry
   explicitly requests presentation, and Wayland keeps its own retry policy.
   Explicit image drops still evict immediately and retire the image's weak
-  entry directly, including tiles rasterized at different SVG sizes. Weak
-  entries for implicit drops are pruned in one pass. The X11 refresh and bulk
-  atlas tests cover these fork behaviors. The legacy Mesa fallback is covered
-  by adapter classification tests. The catalog exercises installed Vulkan and
-  OpenGL drivers.
+  entry directly, including tiles rasterized at different SVG sizes. An
+  eviction epoch invalidates cached and pending paint that may reference
+  reclaimed image tiles. Weak entries for implicit drops are pruned in one
+  pass. The X11 refresh, bulk atlas, and slot-reuse pixel tests cover these
+  fork behaviors. Adapter classification tests cover the legacy Mesa fallback.
+  The catalog exercises installed Vulkan and OpenGL drivers.
 - `Window::painted_quads` returns each quad as `paint_quad` received it, at the
   draw order of its first kept piece, instead of the interior and border strips
   the 0.3.0 scene draws. The record exists only under `test` and `test-support`

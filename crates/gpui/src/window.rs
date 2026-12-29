@@ -1295,6 +1295,7 @@ pub struct PaintedText {
 
 pub(crate) struct Frame {
     pub(crate) frame_id: u64,
+    image_atlas_epoch: u64,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -1568,6 +1569,7 @@ impl Frame {
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
             frame_id: 0,
+            image_atlas_epoch: 0,
             focus: None,
             window_active: false,
             element_states: FxHashMap::default(),
@@ -1858,6 +1860,7 @@ pub struct Window {
     is_minimizable: bool,
     sprite_atlas: Rc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
+    image_atlas_epoch: u64,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
@@ -3183,6 +3186,7 @@ impl Window {
             is_minimizable,
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
+            image_atlas_epoch: 0,
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
@@ -4224,11 +4228,14 @@ impl Window {
         self.platform_window.insets()
     }
 
-    /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
-    /// This does not present the frame to screen - useful for visual testing where we want
-    /// to capture what would be rendered without displaying it or requiring the window to be visible.
+    /// Renders the current frame's scene to a texture without presenting it to the screen.
+    /// Draw a fresh frame first if an image was evicted after the last draw.
     #[cfg(any(test, feature = "headless-renderer"))]
     pub fn render_to_image(&self) -> anyhow::Result<crate::BgraImage> {
+        anyhow::ensure!(
+            !self.rendered_images_evicted(),
+            "redraw required after image eviction"
+        );
         self.platform_window
             .render_to_image(&self.rendered_frame.scene)
     }
@@ -5473,6 +5480,8 @@ impl Window {
         }
         self.next_draw_id = self.next_draw_id.wrapping_add(1).max(1);
         self.next_frame.frame_id = self.next_draw_id;
+        self.next_frame.scene.draw_id = self.next_draw_id;
+        self.next_frame.image_atlas_epoch = self.image_atlas_epoch;
         let previous_draw = CURRENT_DRAW_ID
             .with(|current| current.replace(Some((self.handle.window_id(), self.next_draw_id))));
         let _draw_scope =
@@ -5489,6 +5498,8 @@ impl Window {
         }
         // A retained press with a different hitbox ID needs the owner to recapture.
         self.refreshing |= self.presented_pointer.redraw_for_capture;
+        // Cached paint stores atlas coordinates, including those of deferred subtrees.
+        self.refreshing |= self.rendered_images_evicted();
         // Dispatch holds the old frame's mouse callbacks, including deferred ranges.
         self.refreshing |= self
             .mouse_dispatches
@@ -5745,9 +5756,14 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
-        let submission = self
-            .platform_window
-            .submit_frame(&self.rendered_frame.scene);
+        let submission = if self.rendered_images_evicted() {
+            // Paint itself can evict a tile after another element has used it.
+            self.refresh();
+            crate::FrameSubmission::Failed
+        } else {
+            self.platform_window
+                .submit_frame(&self.rendered_frame.scene)
+        };
         let presented = submission.outcome() == crate::DrawOutcome::Presented;
         let was_failed = std::mem::replace(&mut self.presented_pointer.failed, !presented);
         if presented {
@@ -8197,13 +8213,19 @@ impl Window {
         if self
             .image_atlas_cache
             .drop_now(&data, self.sprite_atlas.as_ref())
-            && self.needs_present.get() == PendingPresentation::Deferred
         {
-            // The deferred scene can still reference a tile whose slot is now free.
-            self.refresh();
+            self.image_atlas_epoch = self.image_atlas_epoch.wrapping_add(1);
+            if self.needs_present.get().is_pending() {
+                self.refresh();
+            }
         }
 
         Ok(())
+    }
+
+    fn rendered_images_evicted(&self) -> bool {
+        self.rendered_frame.image_atlas_epoch != self.image_atlas_epoch
+            && !self.rendered_frame.painted_images.is_empty()
     }
 
     pub(crate) fn reap_dropped_images(&mut self) {
@@ -17621,14 +17643,44 @@ mod tests {
         cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
 
-        cx.update(|window, _| window.drop_image(image.clone()).unwrap());
-        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
-        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)));
-        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 1)));
+        cx.update(|window, _| {
+            window.drop_image(image.clone()).unwrap();
+            assert!(!window.has_image_atlas_entry(&image));
+            assert!(!window.has_image_frame_atlas_entry(image.id, 0));
+            assert!(!window.has_image_frame_atlas_entry(image.id, 1));
+        });
 
         view.update(cx, |_, cx| cx.notify());
         cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)));
+    }
+
+    #[gpui::test]
+    fn test_drop_image_with_duplicate_id_keeps_other_frames_tracked(cx: &mut TestAppContext) {
+        let image = make_test_render_image(2, 8, 8);
+        let mut duplicate = RenderImage::for_test(1, 8, 8);
+        duplicate.id = image.id;
+        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(image.clone()),
+            frame_index: Rc::new(Cell::new(1)),
+            cached_child: None,
+        });
+
+        cx.update(|window, cx| {
+            window.draw(cx);
+            assert!(window.has_image_frame_atlas_entry(image.id, 1));
+            window.drop_image(Arc::new(duplicate)).unwrap();
+        });
+        view.update(cx, |view, cx| {
+            view.image = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx);
+            assert!(window.has_image_frame_atlas_entry(image.id, 1));
+            window.drop_image(image.clone()).unwrap();
+            assert!(!window.has_image_atlas_entry(&image));
+        });
     }
 
     #[gpui::test]
@@ -17652,7 +17704,10 @@ mod tests {
             }
         });
 
-        cx.update(|window, cx| window.draw(cx));
+        cx.update(|window, cx| {
+            window.draw(cx);
+            window.present(cx);
+        });
         assert_eq!(child_render_count.get(), 1);
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
@@ -17661,16 +17716,18 @@ mod tests {
 
         view.update(cx, |_, cx| cx.notify());
         cx.update(|window, cx| window.draw(cx));
-        assert_eq!(child_render_count.get(), 1);
-        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+        assert_eq!(child_render_count.get(), 2);
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |view, cx| {
             view.cached_child = None;
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx));
-        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
         drop(image);
+        cx.update(|_, _| {});
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
     }
 
     #[gpui::test]

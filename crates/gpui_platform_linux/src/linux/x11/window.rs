@@ -1219,7 +1219,7 @@ impl X11WindowStatePtr {
         run_expose(
             &self.state,
             |state| {
-                state.present_state.request_exposed_pixels();
+                state.present_state.request_fresh_present();
                 if let Some(renderer) = &mut state.renderer {
                     renderer.invalidate_damage();
                 }
@@ -1896,7 +1896,11 @@ impl PlatformWindow for X11Window {
                     return None;
                 };
                 let device_lost = renderer.device_lost();
-                if !device_lost && !inner.present_state.can_present(Instant::now) {
+                if !device_lost
+                    && !inner
+                        .present_state
+                        .can_present(scene.draw_id(), Instant::now)
+                {
                     return inner.present_state.retry_at().map(FrameWake::Retry);
                 }
                 let x_screen_index = inner.x_screen_index;
@@ -2318,6 +2322,7 @@ pub(super) struct PresentState {
     presented: bool,
     failures: u8,
     not_before: Option<Instant>,
+    last_attempted_draw: u64,
 }
 
 impl PresentState {
@@ -2325,8 +2330,15 @@ impl PresentState {
         std::mem::take(&mut self.presented)
     }
 
-    pub(super) fn can_present(&self, now: impl FnOnce() -> Instant) -> bool {
-        self.not_before.is_none_or(|deadline| now() >= deadline)
+    pub(super) fn can_present(&mut self, draw_id: u64, now: impl FnOnce() -> Instant) -> bool {
+        if self.not_before.is_some_and(|deadline| now() < deadline) {
+            if draw_id != self.last_attempted_draw {
+                self.request_fresh_present();
+            }
+            return false;
+        }
+        self.last_attempted_draw = draw_id;
+        true
     }
 
     pub(super) fn retry_at(&self) -> Option<Instant> {
@@ -2334,8 +2346,8 @@ impl PresentState {
             .filter(|_| self.failures < MAX_PRESENT_FAILURES)
     }
 
-    pub(super) fn request_exposed_pixels(&mut self) {
-        // A new Expose after parking owes one attempt at the current cooldown.
+    pub(super) fn request_fresh_present(&mut self) {
+        // Fresh demand after parking owes one attempt at the current cooldown.
         if self.failures == MAX_PRESENT_FAILURES {
             self.failures -= 1;
         }
@@ -2353,6 +2365,8 @@ impl PresentState {
             self.not_before = None;
         }
         if rebuild {
+            // The rebuilt renderer needs its first fresh scene immediately.
+            self.not_before = None;
             return Some(FrameWake::Rebuild);
         }
         if presented {

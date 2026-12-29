@@ -4030,10 +4030,14 @@ mod present_retry_tests {
 
     impl RefreshHarness {
         fn submit(&self, now: Instant, presented: bool) {
+            self.submit_draw(0, now, presented);
+        }
+
+        fn submit_draw(&self, draw_id: u64, now: Instant, presented: bool) {
             run_draw_pass(
                 &self.present,
                 |state| {
-                    if !state.can_present(|| now) {
+                    if !state.can_present(draw_id, || now) {
                         return state.retry_at().map(FrameWake::Retry);
                     }
                     self.attempts.set(self.attempts.get() + 1);
@@ -4160,7 +4164,7 @@ mod present_retry_tests {
         native.skip_next_present();
         run_expose(
             &refresh.present,
-            PresentState::request_exposed_pixels,
+            PresentState::request_fresh_present,
             || {
                 expose();
                 refresh.submit(now, false);
@@ -4207,6 +4211,122 @@ mod present_retry_tests {
         assert_eq!(refresh.tick(timer, next, |_| {}), None);
     }
 
+    #[gpui::test]
+    fn ordinary_redraw_in_parked_cooldown_retries_latest_draw(cx: &mut TestAppContext) {
+        let refresh = RefreshHarness::default();
+        let painted = Rc::new(RefCell::new(None));
+        let handle = cx.add_window(|_, _| Surface {
+            left: px(0.),
+            painted: painted.clone(),
+        });
+        let native = cx.test_window(handle.into());
+        native.enable_frame_feedback();
+        let submitted = Rc::new(Cell::new(None));
+        let _subscription = handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                let submitted = submitted.clone();
+                window
+                    .observe_frame_feedback(cx, move |event, _, _| {
+                        if let FrameFeedbackEvent::Submitted { draw_id, .. } = event {
+                            submitted.set(Some(draw_id));
+                        }
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |_, window, _| assert!(window.is_window_active()))
+            .unwrap();
+        native.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+        let (original_draw, original_hit) = painted.borrow().clone().unwrap();
+        assert_eq!(submitted.get(), Some(original_draw));
+
+        let timer = refresh.demand.borrow_mut().start();
+        let mut now = Instant::now();
+        for _ in 0..6 {
+            now = refresh
+                .tick(timer, now, |_| {
+                    refresh.submit_draw(original_draw, now, false)
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            refresh.tick(timer, now, |_| refresh.submit_draw(
+                original_draw,
+                now,
+                false
+            )),
+            None
+        );
+        assert_eq!(refresh.attempts.get(), 7);
+        assert!(refresh.demand.borrow().timer.is_none());
+        assert!(refresh.present.borrow().retry_at().is_none());
+
+        handle
+            .update(cx, |view, _, cx| {
+                view.left = px(100.);
+                cx.notify();
+            })
+            .unwrap();
+        let requested_at = now + RATE * 6;
+        let deadline = now + RATE * 32;
+        let timer = refresh.demand.borrow_mut().request().unwrap();
+        native.skip_next_present();
+        assert_eq!(
+            refresh.tick(timer, requested_at, |options| {
+                assert!(!options.require_presentation);
+                native.simulate_frame_request(options);
+                let draw_id = painted.borrow().as_ref().unwrap().0;
+                assert_ne!(draw_id, original_draw);
+                refresh.submit_draw(draw_id, requested_at, true);
+            }),
+            Some(deadline),
+            "an ordinary redraw in the parked cooldown must arm one retry"
+        );
+        assert_eq!(refresh.attempts.get(), 7);
+        let (pending_draw, pending_hit) = painted.borrow().clone().unwrap();
+        let check_hits = |cx: &mut TestAppContext, old, new| {
+            handle
+                .update(cx, |_, window, _| {
+                    assert_eq!(
+                        original_hit.is_hovered_at(point(px(10.), px(10.)), window),
+                        old
+                    );
+                    assert_eq!(
+                        pending_hit.is_hovered_at(point(px(110.), px(10.)), window),
+                        new
+                    );
+                })
+                .unwrap();
+        };
+        assert_eq!(submitted.get(), Some(original_draw));
+        check_hits(cx, true, false);
+
+        let next = refresh
+            .tick(timer, deadline, |options| {
+                assert!(options.require_presentation);
+                native.simulate_frame_request(options);
+                refresh.submit_draw(
+                    pending_draw,
+                    deadline,
+                    submitted.get() == Some(pending_draw),
+                );
+            })
+            .unwrap();
+        assert_eq!(submitted.get(), Some(pending_draw));
+        assert_eq!(painted.borrow().as_ref().unwrap().0, pending_draw);
+        assert_eq!(refresh.attempts.get(), 8);
+        assert!(refresh.present.borrow().retry_at().is_none());
+        check_hits(cx, false, true);
+        assert_eq!(refresh.tick(timer, next, |_| {}), None);
+        assert!(refresh.demand.borrow().timer.is_none());
+    }
+
     #[test]
     fn repeated_timeouts_back_off_park_and_reset_on_success() {
         let refresh = RefreshHarness::default();
@@ -4235,7 +4355,7 @@ mod present_retry_tests {
         let exposed_at = now + RATE;
         run_expose(
             &refresh.present,
-            PresentState::request_exposed_pixels,
+            PresentState::request_fresh_present,
             || {
                 refresh.submit(exposed_at, false);
             },
@@ -4261,6 +4381,22 @@ mod present_retry_tests {
             Some(next + RATE),
         );
         assert!(refresh.demand.borrow().retry_only);
+    }
+
+    #[test]
+    fn renderer_rebuild_releases_the_parked_cooldown() {
+        let now = Instant::now();
+        let mut state = PresentState::default();
+        for _ in 0..7 {
+            state.finish(false, false, || now);
+        }
+        assert!(!state.can_present(0, || now));
+        assert!(matches!(
+            state.finish(false, true, || now),
+            Some(FrameWake::Rebuild)
+        ));
+        assert!(state.can_present(1, || now));
+        assert!(state.finish(false, false, || now).is_none());
     }
 }
 

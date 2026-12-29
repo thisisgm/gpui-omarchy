@@ -6,10 +6,14 @@
 //! On a mismatch, the two images and a difference image are written to the test's temporary
 //! directory, which the failure message names.
 
-use std::path::PathBuf;
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use gpui::{point, px};
+use gpui::{
+    AppContext as _, Context, Corners, Entity, FrameFeedbackEvent, HeadlessAppContext, ImageFrame,
+    IntoElement, ParentElement as _, Render, RenderImage, RequestFrameOptions, StyleRefinement,
+    Styled as _, Window, WindowHandle, canvas, div, point, px, size,
+};
 use gpui_visual_tests::{
     Backdrop, HALF_WIDTH, RenderOptions, ScaleFactor, SceneRenderer, SceneSpec, Variant,
     ViewCaching, atlas_filler, catalog,
@@ -324,6 +328,209 @@ fn shifted_cache_matches_fresh_pixels_even_at_the_viewport_edge() -> Result<()> 
     }
     cx.update_window(window.into(), |_, window, _| window.remove_window())?;
     report(mismatches)
+}
+
+struct ImageTile {
+    image: Arc<RenderImage>,
+    visible: Rc<Cell<bool>>,
+}
+
+impl Render for ImageTile {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        image_tile(self.visible.get().then(|| self.image.clone()))
+    }
+}
+
+fn image_tile(image: Option<Arc<RenderImage>>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            if let Some(image) = image {
+                window
+                    .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                    .unwrap();
+            }
+        },
+    )
+    .size(px(24.))
+}
+
+struct EvictionScene {
+    red: Entity<ImageTile>,
+    blue: Option<Arc<RenderImage>>,
+}
+
+impl Render for EvictionScene {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(gpui::white())
+            // Paint the uncached sibling first so it takes the freed texture slot.
+            .child(
+                div()
+                    .absolute()
+                    .left(px(24.))
+                    .top_0()
+                    .child(image_tile(self.blue.clone())),
+            )
+            .child(
+                gpui::AnyView::from(self.red.clone())
+                    .cached(StyleRefinement::default().w(px(24.)).h(px(24.))),
+            )
+    }
+}
+
+fn dedicated_image(bgra: [u8; 4]) -> Arc<RenderImage> {
+    Arc::new(RenderImage::from_frames([ImageFrame::from_bgra(
+        600,
+        600,
+        bgra.repeat(600 * 600),
+        Duration::ZERO,
+    )
+    .unwrap()]))
+}
+
+#[test]
+fn cached_image_after_eviction_cannot_sample_reused_texture() -> Result<()> {
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_visual_tests::text_system()?,
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let red = dedicated_image([0, 0, 255, 255]);
+    let window = cx.open_window(size(px(48.), px(24.)), |_, cx| {
+        let child = cx.new(|_| ImageTile {
+            image: red.clone(),
+            visible: Rc::new(Cell::new(true)),
+        });
+        cx.new(|_| EvictionScene {
+            red: child,
+            blue: None,
+        })
+    })?;
+    cx.simulate_window_scale_factor_change(window.into(), 1.);
+    let native = cx.test_window(window.into());
+    let (submitted, _subscription) = observe_submitted_draw(&mut cx, window)?;
+    let request = RequestFrameOptions {
+        require_presentation: true,
+        ..Default::default()
+    };
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx);
+        assert_eq!(window.frame_cache_stats().hits, 1);
+    })?;
+    native.simulate_frame_request(request);
+    let original_draw = submitted.get().expect("red frame presented");
+    let original_tile = window.update(&mut cx, |_, window, _| {
+        window.rendered_scene().polychrome_sprites[0].tile
+    })?;
+    let pixels = cx.capture_screenshot(window.into())?.into_rgba();
+    assert_eq!(pixels.get_pixel(12, 12).0, [255, 0, 0, 255]);
+    assert_eq!(pixels.get_pixel(36, 12).0, [255, 255, 255, 255]);
+
+    window.update(&mut cx, |root, window, _| {
+        window.drop_image(red.clone()).unwrap();
+        root.blue = Some(dedicated_image([255, 0, 0, 255]));
+    })?;
+    cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
+    native.skip_next_present();
+    native.simulate_frame_request(request);
+    let deferred_draw = window.update(&mut cx, |_, window, _| {
+        let blue_tile = window
+            .rendered_scene()
+            .polychrome_sprites
+            .iter()
+            .find(|sprite| sprite.bounds.origin.x.0 == 24.)
+            .expect("blue sibling painted")
+            .tile;
+        assert_eq!(blue_tile.texture_id, original_tile.texture_id);
+        assert_eq!(blue_tile.bounds, original_tile.bounds);
+        window.rendered_frame_id()
+    })?;
+    assert_ne!(deferred_draw, original_draw);
+    assert_eq!(submitted.get(), Some(original_draw));
+    native.simulate_frame_request(request);
+    assert_eq!(submitted.get(), Some(deferred_draw));
+    let pixels = cx.capture_screenshot(window.into())?.into_rgba();
+    assert_eq!(pixels.get_pixel(36, 12).0, [0, 0, 255, 255]);
+    assert_eq!(
+        pixels.get_pixel(12, 12).0,
+        [255, 0, 0, 255],
+        "cached red image sampled the reused blue tile"
+    );
+    window.update(&mut cx, |_, window, _| window.remove_window())?;
+    Ok(())
+}
+
+#[test]
+fn dropping_image_from_deferred_scene_rebuilds_before_retry() -> Result<()> {
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_visual_tests::text_system()?,
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let red = dedicated_image([0, 0, 255, 255]);
+    let visible = Rc::new(Cell::new(true));
+    let window = cx.open_window(size(px(48.), px(24.)), |_, cx| {
+        let child = cx.new(|_| ImageTile {
+            image: red.clone(),
+            visible: visible.clone(),
+        });
+        cx.new(|_| EvictionScene {
+            red: child,
+            blue: None,
+        })
+    })?;
+    cx.simulate_window_scale_factor_change(window.into(), 1.);
+    let native = cx.test_window(window.into());
+    let (submitted, _subscription) = observe_submitted_draw(&mut cx, window)?;
+    let request = RequestFrameOptions {
+        require_presentation: true,
+        ..Default::default()
+    };
+    native.skip_next_present();
+    native.simulate_frame_request(request);
+    assert!(submitted.get().is_none());
+    let deferred_draw = window.update(&mut cx, |_, window, _| {
+        assert_eq!(window.rendered_scene().polychrome_sprites.len(), 1);
+        window.rendered_frame_id()
+    })?;
+
+    window.update(&mut cx, |root, window, _| {
+        visible.set(false);
+        root.blue = Some(dedicated_image([255, 0, 0, 255]));
+        window.drop_image(red.clone()).unwrap();
+    })?;
+    native.simulate_frame_request(request);
+    let retried_draw = submitted.get().expect("retry presented");
+    assert_ne!(
+        retried_draw, deferred_draw,
+        "retry must rebuild after eviction"
+    );
+    let pixels = cx.capture_screenshot(window.into())?.into_rgba();
+    assert_eq!(pixels.get_pixel(12, 12).0, [255, 255, 255, 255]);
+    assert_eq!(pixels.get_pixel(36, 12).0, [0, 0, 255, 255]);
+    window.update(&mut cx, |_, window, _| window.remove_window())?;
+    Ok(())
+}
+
+fn observe_submitted_draw(
+    cx: &mut HeadlessAppContext,
+    window: WindowHandle<EvictionScene>,
+) -> Result<(Rc<Cell<Option<u64>>>, gpui::Subscription)> {
+    cx.test_window(window.into()).enable_frame_feedback();
+    let submitted = Rc::new(Cell::new(None));
+    let subscription = window.update(cx, |_, window, cx| {
+        let submitted = submitted.clone();
+        window
+            .observe_frame_feedback(cx, move |event, _, _| {
+                if let FrameFeedbackEvent::Submitted { draw_id, .. } = event {
+                    submitted.set(Some(draw_id));
+                }
+            })
+            .expect("frame feedback enabled")
+    })?;
+    Ok((submitted, subscription))
 }
 
 struct ShiftedHost {

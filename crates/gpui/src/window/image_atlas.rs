@@ -118,8 +118,8 @@ impl WindowImageAtlasCache {
         data: &RenderImage,
         sprite_atlas: &dyn PlatformAtlas,
     ) -> bool {
-        let image = self.live_images.remove(&data.id);
-        let had_tiles = image.as_ref().is_some_and(|image| image.tile_count != 0);
+        let mut image = self.live_images.remove(&data.id);
+        let mut removed_tiles = false;
         #[cfg(test)]
         {
             self.drop_work += 1;
@@ -132,24 +132,35 @@ impl WindowImageAtlasCache {
                 },
                 svg_size: None,
             };
-            self.resident_tiles.remove(&key);
+            if self.resident_tiles.remove(&key).is_some() {
+                removed_tiles = true;
+                if let Some(image) = &mut image {
+                    image.remove_tile(&key);
+                }
+            }
             sprite_atlas.remove(&key.atlas_key());
             #[cfg(test)]
             {
                 self.drop_work += 1;
             }
         }
-        if let Some(image) = image {
-            for key in image.svg_tiles {
+        if let Some(mut image) = image {
+            image.tile_count -= image.svg_tiles.len();
+            for key in image.svg_tiles.drain() {
                 self.resident_tiles.remove(&key);
                 sprite_atlas.remove(&key.atlas_key());
+                removed_tiles = true;
                 #[cfg(test)]
                 {
                     self.drop_work += 1;
                 }
             }
+            // A caller can reuse an ID with a shorter raster animation.
+            if image.tile_count != 0 {
+                self.live_images.insert(data.id, image);
+            }
         }
-        had_tiles
+        removed_tiles
     }
 
     #[cfg(test)]
