@@ -160,3 +160,29 @@ fn registry_updates_lookup_search_and_conflicts_in_insertion_order() {
         0
     );
 }
+
+#[test]
+fn command_search_matches_both_greek_sigmas() {
+    let mut registry = CommandRegistry::new();
+    registry.insert(descriptor("alpha", "\u{039f}\u{03a3}\u{0391}", "", None));
+    registry.insert(descriptor("beta", "\u{03bf}\u{03c2}", "", None));
+
+    for query in ["\u{039f}\u{03a3}", "\u{03bf}\u{03c2}", "\u{03bf}\u{03c3}"] {
+        let mut matches = registry.search(query);
+        assert_eq!(
+            matches.next().map(|command| command.id.as_str()),
+            Some("alpha")
+        );
+        assert_eq!(
+            matches.next().map(|command| command.id.as_str()),
+            Some("beta")
+        );
+        assert!(matches.next().is_none());
+    }
+
+    let first = {
+        let query = "\u{039f}\u{03a3}".to_owned();
+        registry.search(&query).next().unwrap()
+    };
+    assert_eq!(first.id, "alpha");
+}

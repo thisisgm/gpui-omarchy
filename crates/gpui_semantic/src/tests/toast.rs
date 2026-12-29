@@ -120,3 +120,73 @@ fn toast_zero_limits_and_dismissed_waiting_entries_are_safe() {
     assert!(queue.dismiss(first));
     assert!(queue.visible().is_empty());
 }
+
+#[test]
+fn staggered_toast_expiries_match_split_steps_with_bounded_work() {
+    const VISIBLE: usize = 1024;
+    const ELAPSED_MS: u64 = 1024;
+    for waiting in [0, 3 * VISIBLE] {
+        let mut batched = ToastQueue::new(VISIBLE, waiting);
+        for duration in 1..=ELAPSED_MS {
+            batched
+                .push(None, "visible", ToastLevel::Info, duration)
+                .unwrap();
+        }
+        for _ in 0..waiting / 2 {
+            batched.push(None, "zero", ToastLevel::Info, 0).unwrap();
+            batched
+                .push(None, "waiting", ToastLevel::Info, 2 * ELAPSED_MS)
+                .unwrap();
+        }
+
+        let mut split = batched.clone();
+        batched.advance(ELAPSED_MS);
+        for _ in 0..ELAPSED_MS {
+            split.advance(1);
+        }
+        assert_eq!(batched.visible(), split.visible());
+        if waiting == 0 {
+            assert!(batched.visible().is_empty());
+            assert_eq!(batched.advance_work(), VISIBLE);
+        } else {
+            // One initial visit per visible toast, then one heap pop per promotion.
+            assert_eq!(batched.advance_work(), 3 * VISIBLE);
+            assert_eq!(batched.visible().len(), VISIBLE);
+            for (index, toast) in batched.visible().iter().enumerate() {
+                assert_eq!(toast.id, (VISIBLE + 2 * index + 2) as u64);
+                assert_eq!(toast.remaining_ms, ELAPSED_MS + index as u64 + 1);
+            }
+            for _ in 0..VISIBLE {
+                let id = batched.visible()[0].id;
+                assert!(batched.dismiss(id));
+                assert!(split.dismiss(id));
+            }
+            assert_eq!(batched.visible(), split.visible());
+            assert_eq!(batched.visible().len(), VISIBLE);
+            assert_eq!(batched.visible()[0].id, (3 * VISIBLE + 1) as u64);
+        }
+    }
+}
+
+#[test]
+fn toast_promotions_handle_the_full_elapsed_range() {
+    let mut queue = ToastQueue::new(2, 3);
+    queue.push(None, "first", ToastLevel::Info, u64::MAX - 1);
+    queue.push(None, "second", ToastLevel::Info, u64::MAX);
+    let long = queue
+        .push(None, "long", ToastLevel::Info, u64::MAX)
+        .unwrap();
+    queue.push(None, "zero", ToastLevel::Info, 0);
+    let last = queue.push(None, "last", ToastLevel::Info, 1).unwrap();
+
+    let mut split = queue.clone();
+    queue.advance(u64::MAX);
+    split.advance(u64::MAX - 1);
+    split.advance(1);
+    assert_eq!(queue.visible(), split.visible());
+    assert_eq!(queue.visible().len(), 2);
+    assert_eq!(queue.visible()[0].id, long);
+    assert_eq!(queue.visible()[0].remaining_ms, u64::MAX - 1);
+    assert_eq!(queue.visible()[1].id, last);
+    assert_eq!(queue.visible()[1].remaining_ms, 1);
+}

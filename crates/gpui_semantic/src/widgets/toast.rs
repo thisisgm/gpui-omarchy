@@ -1,4 +1,7 @@
-use std::collections::VecDeque;
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, VecDeque},
+};
 
 /// Severity used to present and prioritize a toast.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,6 +32,8 @@ pub struct ToastQueue {
     queued: VecDeque<Toast>,
     paused: bool,
     next_id: u64,
+    #[cfg(test)]
+    advance_work: usize,
 }
 
 impl ToastQueue {
@@ -43,6 +48,8 @@ impl ToastQueue {
             queued: VecDeque::new(),
             paused: false,
             next_id: 1,
+            #[cfg(test)]
+            advance_work: 0,
         }
     }
 
@@ -113,26 +120,56 @@ impl ToastQueue {
     ///
     /// Each promotion occurs at the exact expiration time, so elapsed time
     /// can be delivered in one batch or split across calls.
-    pub fn advance(&mut self, mut elapsed_ms: u64) {
-        while let Some(expiry) = self
-            .visible
-            .iter()
-            .filter(|toast| !toast.paused)
-            .map(|toast| toast.remaining_ms)
-            .min()
+    pub fn advance(&mut self, elapsed_ms: u64) {
+        #[cfg(test)]
         {
-            let step = elapsed_ms.min(expiry);
-            for toast in self.visible.iter_mut().filter(|toast| !toast.paused) {
-                toast.remaining_ms -= step;
-            }
-            if step < expiry {
-                break;
-            }
-            elapsed_ms -= step;
-            self.visible
-                .retain(|toast| toast.paused || toast.remaining_ms > 0);
-            self.fill_visible();
+            self.advance_work = 0;
         }
+        if self.paused {
+            return;
+        }
+
+        let has_waiting = !self.queued.is_empty();
+        let mut expiries = Vec::new();
+        self.visible.retain_mut(|toast| {
+            #[cfg(test)]
+            {
+                self.advance_work += 1;
+            }
+            if toast.remaining_ms > elapsed_ms {
+                toast.remaining_ms -= elapsed_ms;
+                return true;
+            }
+            if has_waiting {
+                expiries.push(Reverse(toast.remaining_ms));
+            }
+            false
+        });
+
+        // Only slots that open during this call need an event in the heap.
+        let mut expiries = BinaryHeap::from(expiries);
+        while let Some(&Reverse(expiry)) = expiries.peek() {
+            let Some(mut toast) = self.queued.pop_front() else {
+                break;
+            };
+            expiries.pop();
+            #[cfg(test)]
+            {
+                self.advance_work += 1;
+            }
+            let elapsed_since_promotion = elapsed_ms - expiry;
+            if toast.remaining_ms <= elapsed_since_promotion {
+                expiries.push(Reverse(expiry + toast.remaining_ms));
+            } else {
+                toast.remaining_ms -= elapsed_since_promotion;
+                self.visible.push(toast);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_work(&self) -> usize {
+        self.advance_work
     }
 
     /// Removes a visible or waiting toast and fills any visible slot it freed.

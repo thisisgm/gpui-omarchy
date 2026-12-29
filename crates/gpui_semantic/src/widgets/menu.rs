@@ -1,3 +1,5 @@
+use crate::caseless::starts_with_caseless;
+
 /// One displayed entry in a menu.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MenuItem {
@@ -76,8 +78,7 @@ impl MenuState {
     ///
     /// Keeps the current selection if no label matches.
     pub fn select_by_prefix(&mut self, prefix: &str) {
-        let prefix = prefix.to_lowercase();
-        self.cycle(|item| item.label.to_lowercase().starts_with(&prefix));
+        self.cycle(|item| starts_with_caseless(&item.label, prefix));
     }
 
     pub fn active_item(&self) -> Option<&MenuItem> {

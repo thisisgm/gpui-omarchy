@@ -89,7 +89,19 @@ fn picker_and_plain_text_route_parent_controls_by_override() {
         is_empty: true,
         ..FieldState::default()
     };
-    for key in ["Up", "Down", "Enter", "Escape", "PageUp", "PageDown"] {
+    for key in [
+        "Up",
+        "Down",
+        "Enter",
+        "Escape",
+        "PageUp",
+        "PageDown",
+        "Shift+Up",
+        "Shift+Down",
+        "Shift+Enter",
+        "Shift+PageUp",
+        "Shift+PageDown",
+    ] {
         assert_eq!(
             decide(key, state, FieldOverrides::picker()),
             ForwardToParent,
@@ -124,7 +136,7 @@ fn multiline_navigation_stays_local_and_ctrl_enter_can_submit() {
         ..FieldState::default()
     };
     for preset in [FieldOverrides::multiline(), FieldOverrides::picker()] {
-        for key in ["Enter", "Up", "Down"] {
+        for key in ["Enter", "Up", "Down", "PageUp", "PageDown"] {
             assert_eq!(decide(key, state, preset), Consume, "{key}");
         }
         assert_eq!(decide("Ctrl+Enter", state, preset), ForwardToParent);
@@ -133,6 +145,42 @@ fn multiline_navigation_stays_local_and_ctrl_enter_can_submit() {
         decide("Ctrl+Enter", state, FieldOverrides::plain_text()),
         Consume
     );
+}
+
+#[test]
+fn multiline_selection_and_shift_enter_stay_in_the_field() {
+    let keys = [
+        "Shift+Up",
+        "Shift+Down",
+        "Shift+PageUp",
+        "Shift+PageDown",
+        "Shift+Enter",
+    ];
+    for overrides in [
+        FieldOverrides::plain_text(),
+        FieldOverrides::picker(),
+        FieldOverrides::multiline(),
+    ] {
+        for is_empty in [false, true] {
+            for has_selection in [false, true] {
+                for read_only in [false, true] {
+                    let state = FieldState {
+                        is_empty,
+                        has_selection,
+                        read_only,
+                        multiline: true,
+                    };
+                    for key in keys {
+                        assert_eq!(
+                            decide(key, state, overrides),
+                            Consume,
+                            "{key}, {state:?}, {overrides:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

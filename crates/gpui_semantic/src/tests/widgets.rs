@@ -60,6 +60,23 @@ fn menu_navigation_wraps_and_prefix_search_cycles_only_matching_entries() {
 }
 
 #[test]
+fn menu_prefix_matches_both_greek_sigmas() {
+    let mut menu = MenuState::new(vec![
+        menu_item("first", "First", true, false),
+        menu_item("alpha", "\u{039f}\u{03a3}\u{0391}", true, false),
+        menu_item("beta", "\u{03bf}\u{03c2}", true, false),
+    ]);
+
+    for prefix in ["\u{039f}\u{03a3}", "\u{03bf}\u{03c2}", "\u{03bf}\u{03c3}"] {
+        menu.move_first();
+        menu.select_by_prefix(prefix);
+        assert_eq!(menu.active_item().unwrap().id, "alpha");
+        menu.select_by_prefix(prefix);
+        assert_eq!(menu.active_item().unwrap().id, "beta");
+    }
+}
+
+#[test]
 fn replacing_menu_entries_keeps_only_valid_selection() {
     let first = menu_item("first", "First", true, false);
     let second = menu_item("second", "\u{c9}dit", true, false);

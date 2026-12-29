@@ -13,6 +13,7 @@
 //! # Ok::<(), gpui_semantic::commands::ShortcutParseError>(())
 //! ```
 
+mod caseless;
 pub mod commands;
 pub mod field_keys;
 pub mod tokens;

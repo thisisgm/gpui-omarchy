@@ -104,10 +104,14 @@ pub fn route_field_key(
             !state.read_only && !state.has_selection && overrides.forward_empty_copy_cut
         }
         (Key::Escape, Mods::NONE) => overrides.forward_escape,
-        (Key::Enter, Mods::NONE) => !state.multiline && overrides.forward_enter,
+        (Key::Enter, Mods::NONE | Mods::SHIFT) => !state.multiline && overrides.forward_enter,
         (Key::Enter, Mods::CTRL) if state.multiline => overrides.forward_enter,
-        (Key::Up | Key::Down, Mods::NONE) => !state.multiline && overrides.forward_up_down,
-        (Key::PageUp | Key::PageDown, Mods::NONE) => overrides.forward_page_nav,
+        (Key::Up | Key::Down, Mods::NONE | Mods::SHIFT) => {
+            !state.multiline && overrides.forward_up_down
+        }
+        (Key::PageUp | Key::PageDown, Mods::NONE | Mods::SHIFT) => {
+            !state.multiline && overrides.forward_page_nav
+        }
         (Key::Tab, Mods::NONE | Mods::SHIFT) => overrides.forward_tab,
         _ => true,
     };

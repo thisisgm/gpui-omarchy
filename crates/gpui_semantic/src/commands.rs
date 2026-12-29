@@ -2,6 +2,8 @@
 
 use std::{fmt, str::FromStr};
 
+use crate::caseless::contains_caseless;
+
 /// Modifier keys held with a shortcut's main key.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Modifiers {
@@ -145,11 +147,11 @@ impl Shortcut {
         let mut modifiers = Modifiers::NONE;
 
         for token in tokens {
-            let flag = match token.to_ascii_lowercase().as_str() {
-                "ctrl" => &mut modifiers.ctrl,
-                "alt" => &mut modifiers.alt,
-                "shift" => &mut modifiers.shift,
-                "super" => &mut modifiers.super_key,
+            let flag = match token {
+                name if name.eq_ignore_ascii_case("ctrl") => &mut modifiers.ctrl,
+                name if name.eq_ignore_ascii_case("alt") => &mut modifiers.alt,
+                name if name.eq_ignore_ascii_case("shift") => &mut modifiers.shift,
+                name if name.eq_ignore_ascii_case("super") => &mut modifiers.super_key,
                 "" => return Err(ShortcutParseError::EmptyToken),
                 _ => return Err(ShortcutParseError::UnknownModifier(token.into())),
             };
@@ -261,12 +263,12 @@ impl CommandRegistry {
     /// Finds a case-insensitive substring in the ID, label, or category.
     ///
     /// An empty query matches every command. Disabled commands remain searchable.
+    /// The iterator borrows the query while matching.
     pub fn search(&self, query: &str) -> impl Iterator<Item = &CommandDescriptor> {
-        let query = query.to_lowercase();
         self.iter().filter(move |command| {
             [&command.id, &command.label, &command.category]
                 .iter()
-                .any(|value| value.to_lowercase().contains(&query))
+                .any(|value| contains_caseless(value, query))
         })
     }
 
