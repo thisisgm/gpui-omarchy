@@ -1524,3 +1524,193 @@ fn assert_scaled_unmirrored_hits(harness: &mut Harness, hits: &Cell<usize>) {
         "N11: hit bounds differ from the clipped paint"
     );
 }
+
+#[test]
+fn scaled_unmirrored_pinned_header_does_not_block_button_at_08() {
+    check_pushed_header(0.8);
+}
+
+#[test]
+fn scaled_unmirrored_pinned_header_does_not_block_button_at_125() {
+    check_pushed_header(1.25);
+}
+
+fn check_pushed_header(scale: f32) {
+    let hits = Rc::new(Cell::new(0));
+    let clicks = hits.clone();
+    let state = ListState::new(0, ListAlignment::Top, px(0.));
+    state.splice_with_headers(0..0, (0..12).map(|i| (None, i % 3 == 0)));
+    let list_state = state.clone();
+    let mut harness = Harness::new(300., 220., move |window, _| {
+        window.set_layout_mirrored(true);
+        let clicks = clicks.clone();
+        let button = at(20., 10., 160., 40.)
+            .bg(rgb(0x00ff00))
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                clicks.set(clicks.get() + 1)
+            });
+        let rows = list(list_state.clone(), |index, _, _| {
+            let color = if index % 3 == 0 { 0x0000ff } else { 0xdddddd };
+            div().w_full().h(px(30.)).bg(rgb(color)).into_any_element()
+        })
+        .size_full();
+        let mut body = div()
+            .size_full()
+            .child(button)
+            .child(at(20., 50., 160., 90.).child(rows))
+            .into_any_element();
+        let region = canvas(
+            move |bounds, window, cx| {
+                body.prepaint_as_root(
+                    bounds.origin,
+                    bounds.size.map(AvailableSpace::Definite),
+                    window,
+                    cx,
+                );
+                body
+            },
+            |bounds, mut body, window, cx| {
+                window.with_unmirrored(bounds, |window| body.paint(window, cx));
+            },
+        )
+        .size_full();
+        white_root()
+            .child(scaled(scale, div().size_full().child(region)))
+            .into_any_element()
+    });
+    state.scroll_to(ListOffset {
+        item_ix: 2,
+        offset_in_item: px(20.),
+    });
+    harness.draw();
+    harness.draw();
+    assert_eq!(state.sticky_header_for_scroll(), Some((0, px(-20.))));
+
+    let image = harness.screenshot();
+    let mut painted = 0;
+    for y in (2..218).step_by(3) {
+        for x in (2..298).step_by(5) {
+            if image.get_pixel(x, y).0[..3] == [0, 255, 0] {
+                dispatch_click(&mut harness, x as f32 + 0.5, y as f32 + 0.5);
+                painted += 1;
+            }
+        }
+    }
+    assert!(painted > 200, "only {painted} green samples");
+    println!(
+        "Pinned header at {scale}: {} hits in {painted} green samples",
+        hits.get()
+    );
+    assert_eq!(
+        hits.get(),
+        painted,
+        "pinned header stole clicks at scale {scale}"
+    );
+}
+
+#[test]
+fn scaled_unmirrored_direct_canvas_keeps_centered_mask() {
+    check_direct_canvas_mask(0., 300., 100., 80..160);
+}
+
+#[test]
+fn scaled_unmirrored_direct_canvas_keeps_shifted_mask() {
+    check_direct_canvas_mask(10., 220., 70., 104..184);
+}
+
+fn check_direct_canvas_mask(left: f32, width: f32, mask_left: f32, green_x: std::ops::Range<u32>) {
+    let hits = Rc::new(Cell::new(0));
+    let clicks = hits.clone();
+    let mut harness = Harness::new(300., 200., move |window, _| {
+        window.set_layout_mirrored(true);
+        let clicks = clicks.clone();
+        let mask = ContentMask {
+            bounds: Bounds::new(point(px(mask_left), px(60.)), size(px(100.), px(60.))),
+        };
+        let region = canvas(
+            move |bounds, window, _| {
+                window.with_content_mask(Some(mask), |window| {
+                    window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                })
+            },
+            move |bounds, hitbox, window, _| {
+                window.with_unmirrored(bounds, |window| {
+                    window.with_content_mask(Some(mask), |window| {
+                        window.paint_quad(fill(bounds, rgb(0x00ff00)));
+                    });
+                    window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                        if phase.bubble() && hitbox.is_hovered(window) {
+                            clicks.set(clicks.get() + 1);
+                        }
+                    });
+                });
+            },
+        );
+        white_root()
+            .child(scaled(
+                0.8,
+                div()
+                    .size_full()
+                    .child(at(left, 0., width, 200.).child(region.size_full())),
+            ))
+            .into_any_element()
+    });
+
+    let image = harness.screenshot();
+    assert_eq!(image.get_pixel(120, 72).0[..3], [0, 255, 0]);
+    assert_eq!(image.get_pixel(200, 72).0[..3], [255, 255, 255]);
+    let (mut missed, mut outside) = (0, 0);
+    for (x, y, pixel) in image.enumerate_pixels() {
+        let green = pixel.0[..3] == [0, 255, 0];
+        assert_eq!(green, green_x.contains(&x) && (48..96).contains(&y));
+        let before = hits.get();
+        dispatch_click(&mut harness, x as f32 + 0.5, y as f32 + 0.5);
+        let clicked = hits.get() != before;
+        missed += usize::from(green && !clicked);
+        outside += usize::from(!green && clicked);
+    }
+    println!(
+        "Direct canvas at x={left}: {} hits, {missed} missed, {outside} outside hits",
+        hits.get()
+    );
+    assert_eq!(
+        (missed, outside),
+        (0, 0),
+        "direct canvas hit bounds differ from paint"
+    );
+}
+
+fn dispatch_click(harness: &mut Harness, x: f32, y: f32) {
+    harness.window(|window, cx| {
+        let position = point(px(x), px(y));
+        let button = MouseButton::Left;
+        let modifiers = Modifiers::default();
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
+}

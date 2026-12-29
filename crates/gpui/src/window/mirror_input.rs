@@ -266,6 +266,11 @@ impl Window {
         let Some(scope) = self.mirror.scope else {
             return;
         };
+        let presentation = self
+            .mirror
+            .region_delta()
+            .zip(self.present_scope)
+            .map(|(delta, paint)| (delta, paint, self.content_mask().bounds));
         let mut changed = false;
         let pointer = &mut self.next_frame.pointer;
         for index in range {
@@ -285,15 +290,34 @@ impl Window {
             let input = &mut pointer.mirror_input;
             changed |= input.bounds(index, hitbox) != physical;
             input.stamp(index, scope, physical);
-            if self.mirror.region_delta().is_some()
-                && let Some(paint) = self.present_scope
+            if let Some((delta, paint, logical_mask)) = presentation
                 && let Some(hit) = pointer.presented_hitboxes.get_mut(&hitbox.id)
                 && hit.map == paint.map
             {
-                // Ancestor masks keep their painted position. Descendants stamp
-                // again under any masks applied while painting inside the region.
-                changed |= hit.clip != paint.clip;
-                hit.clip = paint.clip;
+                let mut clip = paint.clip;
+                let mask = hitbox.content_mask.bounds;
+                // The paint clip already places ancestor edges. Move only the
+                // tighter edges that prepaint added for this hitbox.
+                if mask != logical_mask {
+                    let moved = paint.map.bounds(mask + point(delta, Pixels::ZERO));
+                    let mut min = clip.origin;
+                    let mut max = clip.bottom_right();
+                    if mask.left() > logical_mask.left() {
+                        min.x = min.x.max(moved.left());
+                    }
+                    if mask.top() > logical_mask.top() {
+                        min.y = min.y.max(moved.top());
+                    }
+                    if mask.right() < logical_mask.right() {
+                        max.x = max.x.min(moved.right());
+                    }
+                    if mask.bottom() < logical_mask.bottom() {
+                        max.y = max.y.min(moved.bottom());
+                    }
+                    clip = Bounds::from_corners(min, max.max(&min));
+                }
+                changed |= hit.clip != clip;
+                hit.clip = clip;
             }
         }
         if changed {
