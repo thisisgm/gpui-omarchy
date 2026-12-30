@@ -1,11 +1,11 @@
 //! A window that drew far more than usual gives the memory back and looks the same afterwards.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, HeadlessAppContext, IntoElement,
-    ParentElement as _, PlatformHeadlessRenderer, Render, Styled as _, Window, WindowVisibility,
+    AnyWindowHandle, AppContext as _, Bounds, Context, IntoElement, ParentElement as _,
+    PlatformHeadlessRenderer, Render, Styled as _, TestAppContext, Window, WindowVisibility,
     canvas, div, fill, point, px, rgb, size,
 };
 use gpui_devtools::HeadlessBackend;
@@ -59,7 +59,7 @@ fn resident_mib() -> Result<u64> {
     Ok(kib / 1024)
 }
 
-fn quad_capacity(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Result<usize> {
+fn quad_capacity(cx: &mut TestAppContext, window: AnyWindowHandle) -> Result<usize> {
     cx.update_window(window, |_, window, _| {
         window.rendered_scene().quads.capacity()
     })
@@ -67,15 +67,18 @@ fn quad_capacity(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Result
 
 #[test]
 fn a_hidden_window_gives_a_spike_back_and_looks_the_same_when_it_returns() -> Result<()> {
-    let mut cx = HeadlessAppContext::with_platform(text_system()?, Arc::new(()), || {
-        let renderer = WgpuHeadlessRenderer::with_backend(HeadlessBackend::Software)?;
-        Ok(Some(Box::new(renderer) as Box<dyn PlatformHeadlessRenderer>))
-    });
-    let window = cx.open_window(size(px(400.), px(250.)), |_, cx| {
+    let mut cx = TestAppContext::builder()
+        .with_text_system(text_system()?)
+        .with_renderer_factory(|| {
+            let renderer = WgpuHeadlessRenderer::with_backend(HeadlessBackend::Software)?;
+            Ok(Some(Box::new(renderer) as Box<dyn PlatformHeadlessRenderer>))
+        })
+        .build();
+    let window = cx.open_headless_window(size(px(400.), px(250.)), |_, cx| {
         cx.new(|_| Page { is_large: false })
     })?;
     let handle = AnyWindowHandle::from(window);
-    let show = |cx: &mut HeadlessAppContext, is_large| {
+    let show = |cx: &mut TestAppContext, is_large| {
         cx.update(|cx| {
             window.update(cx, |page, _, cx| {
                 page.is_large = is_large;
@@ -95,15 +98,17 @@ fn a_hidden_window_gives_a_spike_back_and_looks_the_same_when_it_returns() -> Re
     let spiked_quads = quad_capacity(&mut cx, handle)?;
     let spiked = resident_mib()?;
 
-    cx.test_window(handle)
+    cx.platform()
+        .window(handle)
+        .expect("open simulated window")
         .simulate_visibility_change(WindowVisibility::Hidden);
     cx.advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let trimmed_quads = quad_capacity(&mut cx, handle)?;
     // The heap follows 2 seconds later, once the GPU's buffers are gone too.
     std::thread::sleep(Duration::from_millis(200));
     cx.advance_clock(Duration::from_secs(2));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let trimmed = resident_mib()?;
     println!(
         "resident MiB: before {base}, spiked {spiked}, trimmed {trimmed}; \
@@ -112,7 +117,9 @@ fn a_hidden_window_gives_a_spike_back_and_looks_the_same_when_it_returns() -> Re
     assert!(spiked_quads >= QUADS);
     assert!(trimmed_quads < 100);
 
-    cx.test_window(handle)
+    cx.platform()
+        .window(handle)
+        .expect("open simulated window")
         .simulate_visibility_change(WindowVisibility::Visible);
     assert!(show(&mut cx, false)? == small);
     assert!(show(&mut cx, true)? == large);

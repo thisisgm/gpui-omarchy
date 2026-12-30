@@ -78,7 +78,7 @@ fn assert_deferred_ancestor(cx: &mut TestAppContext, nested_late: bool) {
     let paint_delta = Rc::new(Cell::new(px(0.)));
     let log = points.clone();
     let line_width = paint_delta.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| DeferredAncestor {
+    let (_, mut cx) = cx.add_window_view(move |_, _| DeferredAncestor {
         points: log,
         paint_delta: line_width,
         renders: Rc::new(Cell::new(0)),
@@ -143,7 +143,7 @@ fn assert_cached_deferred_ancestor(cx: &mut TestAppContext, nested_late: bool) {
         renders: count,
         nested_late,
     });
-    let (host, cx) = cx.add_window_view(move |_, _| CachedHost {
+    let (host, mut cx) = cx.add_window_view(move |_, _| CachedHost {
         child,
         prefix: false,
     });
@@ -161,7 +161,7 @@ fn assert_cached_deferred_ancestor(cx: &mut TestAppContext, nested_late: bool) {
         cx.run_until_parked();
         let before = renders.get();
         points.borrow_mut().clear();
-        host.update(cx, |host, cx| {
+        host.update(&mut cx, |host, cx| {
             host.prefix = prefix;
             cx.notify();
         });
@@ -211,7 +211,7 @@ impl Render for DeferredTarget {
 fn deferred_target_does_not_inherit_an_expired_unmirrored_paint_frame(cx: &mut TestAppContext) {
     let points = Rc::new(RefCell::new(Vec::new()));
     let log = points.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| DeferredTarget(log));
+    let (_, mut cx) = cx.add_window_view(move |_, _| DeferredTarget(log));
     let viewport = cx.update(|window, _| {
         window.set_layout_mirrored(true);
         window.viewport_size().width

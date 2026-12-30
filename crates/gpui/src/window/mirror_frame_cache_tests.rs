@@ -131,7 +131,7 @@ fn cached_hit_indices_match_next_frame_after_topology_changes(cx: &mut TestAppCo
             for scroll in [false, true] {
                 let checks = Rc::new(Cell::new(0));
                 let count = checks.clone();
-                let (view, cx) = cx.add_window_view(move |_, _| Topology {
+                let (view, mut cx) = cx.add_window_view(move |_, _| Topology {
                     prefix: false,
                     checks: count,
                     capture,
@@ -142,19 +142,19 @@ fn cached_hit_indices_match_next_frame_after_topology_changes(cx: &mut TestAppCo
                     window.set_layout_mirrored(true);
                     window.viewport_size().width
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 cx.simulate_event(MouseMoveEvent {
                     position: point(width - px(40.), px(10.)),
                     ..Default::default()
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 for prefix in [true, false] {
                     let before = checks.get();
-                    view.update(cx, |view, cx| {
+                    view.update(&mut cx, |view, cx| {
                         view.prefix = prefix;
                         cx.notify();
                     });
-                    cx.run_until_parked();
+                    cx.run_until_parked_with_frame();
                     assert!(checks.get() > before, "topology change painted the control");
                 }
             }

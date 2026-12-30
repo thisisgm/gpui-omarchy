@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{BackgroundExecutor, Task};
+use gpui::{ForegroundExecutor, Task};
 use std::{
     future::Future,
     sync::{Arc, mpsc},
@@ -27,7 +27,12 @@ impl PlatformDispatcher for RunnableQueue {
         panic!("the recording dispatcher must not schedule timers");
     }
 
-    fn spawn_realtime(&self, _: Box<dyn FnOnce() + Send>) {
+    fn spawn_dedicated_thread(
+        &self,
+        _: String,
+        _: ThreadPriority,
+        _: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
         panic!("the recording dispatcher must not start threads");
     }
 }
@@ -36,7 +41,7 @@ pub(super) fn runnable(
     future: impl Future<Output = ()> + Send + 'static,
 ) -> (RunnableVariant, Task<()>) {
     let (sender, receiver) = mpsc::channel();
-    let executor = BackgroundExecutor::new(Arc::new(RunnableQueue(sender)));
+    let executor = ForegroundExecutor::new(Arc::new(RunnableQueue(sender))).background_executor();
     let task = executor.spawn(future);
     (
         receiver.recv().expect("executor scheduled the future"),

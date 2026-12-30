@@ -2,9 +2,9 @@ use std::{fmt, time::Duration};
 
 use anyhow::Result;
 use gpui::{
-    AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, Hsla,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, Point, Size, TextRenderingMode, Window, rgb,
+    AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, Hsla, Keystroke, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, Size,
+    TestAppContext, TextRenderingMode, Window, rgb,
 };
 
 /// Every scale factor a scene can render at. Pixel snapping matters most at the fractional ones.
@@ -317,7 +317,7 @@ impl Frame {
 
 /// What a [`Frame`] gets to change the scene's window.
 pub struct FrameContext<'a> {
-    pub(crate) cx: &'a mut HeadlessAppContext,
+    pub(crate) cx: &'a mut TestAppContext,
     pub(crate) window: AnyWindowHandle,
     pub(crate) view: AnyView,
     pub(crate) offset: Point<Pixels>,
@@ -368,7 +368,7 @@ impl FrameContext<'_> {
     /// Advances the clock that animations read.
     pub fn advance_clock(&mut self, duration: Duration) {
         self.cx.advance_clock(duration);
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
     }
 
     /// Updates the scene's root view, which must be a `V`.
@@ -385,7 +385,7 @@ impl FrameContext<'_> {
         self.cx.update_window(self.window, |_, window, cx| {
             view.update(cx, |view, cx| update(view, window, cx));
         })?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 
@@ -393,7 +393,7 @@ impl FrameContext<'_> {
     pub fn update_window(&mut self, update: impl FnOnce(&mut Window, &mut App)) -> Result<()> {
         self.cx
             .update_window(self.window, |_, window, cx| update(window, cx))?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 
@@ -401,7 +401,10 @@ impl FrameContext<'_> {
     /// the platform's default mode when the scene's window closes.
     pub fn set_text_rendering_mode(&mut self, mode: TextRenderingMode) -> Result<()> {
         self.cx
-            .simulate_window_subpixel_rendering_support(self.window, true);
+            .platform()
+            .window(self.window)
+            .expect("open simulated window")
+            .simulate_subpixel_rendering_support(true);
         self.update_window(|window, cx| {
             cx.set_text_rendering_mode(mode);
             window.refresh();
@@ -412,14 +415,14 @@ impl FrameContext<'_> {
         self.cx.update_window(self.window, |_, window, cx| {
             window.dispatch_event(event, cx);
         })?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 }
 
 impl<'a> FrameContext<'a> {
     pub(crate) fn new(
-        cx: &'a mut HeadlessAppContext,
+        cx: &'a mut TestAppContext,
         window: AnyWindowHandle,
         view: AnyView,
         offset: Point<Pixels>,

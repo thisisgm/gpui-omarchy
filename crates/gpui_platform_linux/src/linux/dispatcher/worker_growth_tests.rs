@@ -181,7 +181,7 @@ fn tasks_that_block_on_nested_tasks_make_progress() {
 
     // The outermost task and each nested one hold a worker at once, so this needs every one.
     let dispatcher = Arc::new(dispatcher(DEPTH + 1));
-    let executor = BackgroundExecutor::new(dispatcher.clone());
+    let executor = gpui::ForegroundExecutor::new(dispatcher.clone()).background_executor();
     let (sender, receiver) = mpsc::channel();
     executor
         .spawn({

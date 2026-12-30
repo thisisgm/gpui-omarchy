@@ -4,7 +4,7 @@ use core::prelude::v1::test;
 use gpui::{prelude::*, *};
 use gpui_motion::Presence;
 use image::RgbaImage;
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 const EXIT: Duration = Duration::from_millis(200);
 const BACKGROUND: [u8; 4] = [0, 0, 255, 255];
@@ -85,7 +85,7 @@ impl Render for Root {
 }
 
 struct Harness {
-    app: HeadlessAppContext,
+    app: TestAppContext,
     handle: WindowHandle<Root>,
     atlas: Rc<dyn PlatformAtlas>,
     hits: Rc<RefCell<usize>>,
@@ -99,19 +99,18 @@ impl Harness {
     fn with_clip(clipped: bool) -> Self {
         let atlas = Rc::new(RefCell::new(None));
         let capture_atlas = atlas.clone();
-        let mut app = HeadlessAppContext::with_platform(
-            gpui_visual_tests::text_system().unwrap(),
-            Arc::new(()),
-            move || {
+        let app = TestAppContext::builder()
+            .with_text_system(gpui_visual_tests::text_system().unwrap())
+            .with_renderer_factory(move || {
                 let renderer = gpui_platform::current_headless_renderer()?;
                 *capture_atlas.borrow_mut() =
                     renderer.as_ref().map(|renderer| renderer.sprite_atlas());
                 Ok(renderer)
-            },
-        );
+            })
+            .build();
         let hits = Rc::new(RefCell::new(0));
         let handle = app
-            .open_window(size(px(160.), px(120.)), |window, cx| {
+            .open_headless_window(size(px(160.), px(120.)), |window, cx| {
                 window.set_a11y_inspected(true);
                 cx.new(|_| Root {
                     live: true,
@@ -121,7 +120,10 @@ impl Harness {
             })
             .unwrap();
         let atlas = atlas.borrow_mut().take().expect("real renderer atlas");
-        app.simulate_window_scale_factor_change(handle.into(), 1.);
+        app.platform()
+            .window(handle.into())
+            .expect("open simulated window")
+            .simulate_scale_factor_change(1.);
         let mut harness = Self {
             app,
             handle,
@@ -149,28 +151,27 @@ impl Harness {
 
     fn set_live(&mut self, live: bool) {
         let handle = self.handle;
-        self.app.update(|cx| {
-            handle
-                .update(cx, |root, _, cx| {
-                    root.live = live;
-                    cx.notify();
-                })
-                .unwrap();
-        });
+        handle
+            .update(&mut self.app, |root, _, cx| {
+                root.live = live;
+                cx.notify();
+            })
+            .unwrap();
+        self.window(|window, cx| window.draw(cx));
     }
 
     fn callbacks(&mut self) -> usize {
-        self.window(|window, cx| window.simulate_next_frame(cx))
+        self.window(|window, cx| window.run_next_frame_callbacks(cx))
     }
 
     fn advance(&mut self, age: Duration) {
         self.app.advance_clock(age);
         assert_eq!(self.callbacks(), 1, "active ghost must request one frame");
+        self.app.run_until_parked_with_frame();
     }
 
     fn image(&mut self) -> RgbaImage {
-        self.app
-            .capture_screenshot(self.handle.into())
+        self.window(|window, _| window.render_to_image())
             .unwrap()
             .into_rgba()
     }
@@ -284,7 +285,9 @@ fn ghost_drops_on_resize_or_scale_change() {
     harness.start_exit();
     harness
         .app
-        .test_window(harness.handle.into())
+        .platform()
+        .window(harness.handle.into())
+        .expect("open simulated window")
         .simulate_resize(size(px(180.), px(130.)));
     harness.advance(Duration::ZERO);
     assert_eq!(harness.image().dimensions(), (180, 130));
@@ -294,7 +297,10 @@ fn ghost_drops_on_resize_or_scale_change() {
     harness.start_exit();
     harness
         .app
-        .simulate_window_scale_factor_change(harness.handle.into(), 1.5);
+        .platform()
+        .window(harness.handle.into())
+        .expect("open simulated window")
+        .simulate_scale_factor_change(1.5);
     harness.advance(Duration::ZERO);
     harness.assert_gone();
 }

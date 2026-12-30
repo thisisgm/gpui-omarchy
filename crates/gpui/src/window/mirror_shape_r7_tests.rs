@@ -5,7 +5,7 @@ mod quad_coverage;
 
 #[gpui::test]
 fn captured_text_keeps_its_acquired_frame_outside_all_line_rows(cx: &mut TestAppContext) {
-    let cx = empty(cx);
+    let mut cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
         let at = point(width - px(35.), px(10.));
@@ -45,7 +45,7 @@ fn captured_text_keeps_its_acquired_frame_outside_all_line_rows(cx: &mut TestApp
 
 #[gpui::test]
 fn capture_keeps_a_disjoint_foregrounds_acquired_frame(cx: &mut TestAppContext) {
-    let cx = empty(cx);
+    let mut cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
         let at = point(width - px(40.), px(10.));
@@ -99,7 +99,7 @@ fn captured_foreground_keeps_its_frame_after_leaving_its_bounds(cx: &mut TestApp
     let width = Rc::new(Cell::new(px(0.)));
     let log = points.clone();
     let line_width = width.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| SameScopeView {
+    let (_, mut cx) = cx.add_window_view(move |_, _| SameScopeView {
         points: log,
         width: line_width,
         border_only: false,
@@ -111,7 +111,7 @@ fn captured_foreground_keeps_its_frame_after_leaving_its_bounds(cx: &mut TestApp
         window.set_layout_mirrored(true);
         window.viewport_size().width
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let at = point(viewport - width.get() + px(10.), px(10.));
     let outside = at + point(px(11.), px(0.));
     cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
@@ -138,7 +138,7 @@ fn clear_shape_points(
     let width = Rc::new(Cell::new(px(0.)));
     let log = points.clone();
     let line_width = width.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| SameScopeView {
+    let (_, mut cx) = cx.add_window_view(move |_, _| SameScopeView {
         points: log,
         width: line_width,
         border_only,
@@ -151,7 +151,7 @@ fn clear_shape_points(
         window.set_layout_mirrored(true);
         window.viewport_size().width
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     for &(x, y) in clear {
         points.borrow_mut().clear();
         let at = point(viewport - width.get() + px(x), px(y));

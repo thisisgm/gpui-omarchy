@@ -4,8 +4,8 @@ use crate::{
     AtlasState, Bounds, ContentMask, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId,
     GlyphRun, HeadlessAtlasBackend, Hsla, IntoElement, LineLayout, NoopTextSystem, Pixels,
     PlatformTextSystem, Point, RenderGlyphParams, ShapedGlyph, ShapedGlyphs, ShapedRun, Size,
-    Styled as _, TestAppContext, TestDispatcher, TextRenderingMode, VisualTestContext, Window,
-    canvas, point, px, size,
+    Styled as _, TestAppContext, TextRenderingMode, VisualTestContext, Window, canvas, point, px,
+    size,
 };
 use anyhow::Result;
 use std::{
@@ -253,13 +253,12 @@ impl crate::Render for CachedGlyphRoot {
 fn evicting_a_glyph_repaints_cached_views() {
     use crate::AppContext as _;
 
-    let mut app = TestAppContext::build_with_text_system(
-        TestDispatcher::new(0),
-        None,
-        Arc::new(Glyphs::default()),
-    );
+    let mut app = TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(Arc::new(Glyphs::default()))
+        .build();
     let renders = Rc::new(Cell::new(0));
-    let (_, cx) =
+    let (_, mut cx) =
         app.add_window_view(|_, cx| CachedGlyphRoot(cx.new(|_| CachedGlyph(renders.clone()))));
 
     cx.update(|window, cx| {
@@ -324,14 +323,13 @@ fn mid_paint_glyph_eviction_schedules_refresh_for_cached_views() {
         }
     }
 
-    let mut app = TestAppContext::build_with_text_system(
-        TestDispatcher::new(0),
-        None,
-        Arc::new(Glyphs::default()),
-    );
+    let mut app = TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(Arc::new(Glyphs::default()))
+        .build();
     let renders = Rc::new(Cell::new(0));
     let evict_once = Rc::new(Cell::new(false));
-    let (_, cx) = app.add_window_view(|_, cx| MidPaintEvictRoot {
+    let (_, mut cx) = app.add_window_view(|_, cx| MidPaintEvictRoot {
         cached: cx.new(|_| CachedGlyph(renders.clone())),
         evict_once: evict_once.clone(),
         run: Rc::new(GlyphRun::new(line())),
@@ -361,7 +359,8 @@ fn mid_paint_glyph_eviction_schedules_refresh_for_cached_views() {
         );
     });
 
-    cx.simulate_frame_request(Default::default());
+    cx.platform_window()
+        .simulate_frame_request(Default::default());
     cx.update(|window, _| {
         assert_eq!(renders.get(), 2, "mid-paint eviction queued a refresh");
         assert_ne!(
@@ -374,12 +373,11 @@ fn mid_paint_glyph_eviction_schedules_refresh_for_cached_views() {
 #[test]
 fn a_glyph_run_pushes_the_sprites_its_glyphs_push_one_by_one_and_resolves_only_when_its_key_moves()
 {
-    let mut app = TestAppContext::build_with_text_system(
-        TestDispatcher::new(0),
-        None,
-        Arc::new(Glyphs::default()),
-    );
-    let cx = app.add_empty_window();
+    let mut app = TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(Arc::new(Glyphs::default()))
+        .build();
+    let mut cx = app.add_empty_window();
     let run = Rc::new(GlyphRun::new(line()));
     let at = |x: f32, y: f32| point(px(x), px(y));
     let base = Step {
@@ -465,13 +463,13 @@ fn a_glyph_run_pushes_the_sprites_its_glyphs_push_one_by_one_and_resolves_only_w
     for (number, (step, resolves_again)) in steps.into_iter().enumerate() {
         cx.simulate_scale_factor_change(step.scale);
         let line = Arc::clone(run.line());
-        let expected = sprites(cx, move |window| {
+        let expected = sprites(&mut cx, move |window| {
             paint(window, step, |window| {
                 by_glyph(window, &line, step.origin, step.color)
             })
         });
         let painted_run = Rc::clone(&run);
-        let painted = sprites(cx, move |window| {
+        let painted = sprites(&mut cx, move |window| {
             paint(window, step, |window| {
                 window
                     .paint_glyph_run(step.origin, &painted_run, step.color)
@@ -497,12 +495,11 @@ fn a_glyph_run_pushes_the_sprites_its_glyphs_push_one_by_one_and_resolves_only_w
 
 #[test]
 fn negative_glyph_origins_keep_their_subpixel_variant() {
-    let mut app = TestAppContext::build_with_text_system(
-        TestDispatcher::new(0),
-        None,
-        Arc::new(Glyphs::default()),
-    );
-    let cx = app.add_empty_window();
+    let mut app = TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(Arc::new(Glyphs::default()))
+        .build();
+    let mut cx = app.add_empty_window();
     cx.simulate_scale_factor_change(1.);
     let glyph = ShapedGlyph {
         id: GlyphId(3),
@@ -523,7 +520,7 @@ fn negative_glyph_origins_keep_their_subpixel_variant() {
     let origin = point(px(-0.25), px(20.));
     let single = {
         let line = line.clone();
-        sprites(cx, move |window| {
+        sprites(&mut cx, move |window| {
             let from = window.next_frame.scene.monochrome_sprites.len();
             by_glyph(window, &line, origin, gray(0.2));
             // The raster fixture puts variant 3 three pixels to the right of the integer anchor.
@@ -536,7 +533,7 @@ fn negative_glyph_origins_keep_their_subpixel_variant() {
             );
         })
     };
-    let batched = sprites(cx, move |window| {
+    let batched = sprites(&mut cx, move |window| {
         window
             .paint_glyph_run(origin, &GlyphRun::new(line), gray(0.2))
             .unwrap();
@@ -546,30 +543,31 @@ fn negative_glyph_origins_keep_their_subpixel_variant() {
 
 #[test]
 fn a_glyph_run_moved_to_another_atlas_looks_its_tiles_up_there() {
-    let mut app = TestAppContext::build_with_text_system(
-        TestDispatcher::new(0),
-        None,
-        Arc::new(Glyphs::default()),
-    );
+    let mut app = TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(Arc::new(Glyphs::default()))
+        .build();
     let run = Rc::new(GlyphRun::new(line()));
     let origin = point(px(10.), px(20.));
     let color = gray(0.2);
-    let first = app.add_empty_window();
+    let mut first = app.add_empty_window();
     let painted_run = Rc::clone(&run);
-    sprites(first, move |window| {
+    sprites(&mut first, move |window| {
         window.paint_glyph_run(origin, &painted_run, color).unwrap()
     });
     // The second atlas hands out its ids in another order, so a tile carried over from the first
     // would show.
-    let second = app.add_empty_window();
+    let mut second = app.add_empty_window();
     let line = Arc::clone(run.line());
-    sprites(second, move |window| {
+    sprites(&mut second, move |window| {
         by_glyph(window, &line, point(px(10.13), px(20.)), color)
     });
     let line = Arc::clone(run.line());
-    let expected = sprites(second, move |window| by_glyph(window, &line, origin, color));
+    let expected = sprites(&mut second, move |window| {
+        by_glyph(window, &line, origin, color)
+    });
     let painted_run = Rc::clone(&run);
-    let painted = sprites(second, move |window| {
+    let painted = sprites(&mut second, move |window| {
         window.paint_glyph_run(origin, &painted_run, color).unwrap()
     });
     assert!(!expected.is_empty());
@@ -590,17 +588,16 @@ fn every_atlas_and_every_clear_gets_its_own_generation() {
 
 #[test]
 fn a_glyph_run_looks_a_removed_glyph_tile_up_again() {
-    let mut app = TestAppContext::build_with_text_system(
-        TestDispatcher::new(0),
-        None,
-        Arc::new(Glyphs::default()),
-    );
-    let cx = app.add_empty_window();
+    let mut app = TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(Arc::new(Glyphs::default()))
+        .build();
+    let mut cx = app.add_empty_window();
     let run = Rc::new(GlyphRun::new(line()));
     let origin = point(px(10.), px(20.));
     let color = gray(0.2);
     let painted_run = Rc::clone(&run);
-    sprites(cx, move |window| {
+    sprites(&mut cx, move |window| {
         window.paint_glyph_run(origin, &painted_run, color).unwrap();
     });
     let removed_run = Rc::clone(&run);
@@ -638,11 +635,13 @@ fn a_glyph_run_looks_a_removed_glyph_tile_up_again() {
         );
     });
     let painted_run = Rc::clone(&run);
-    let painted = sprites(cx, move |window| {
+    let painted = sprites(&mut cx, move |window| {
         window.paint_glyph_run(origin, &painted_run, color).unwrap();
     });
     let line = Arc::clone(run.line());
-    let expected = sprites(cx, move |window| by_glyph(window, &line, origin, color));
+    let expected = sprites(&mut cx, move |window| {
+        by_glyph(window, &line, origin, color)
+    });
     assert!(!expected.is_empty());
     assert_eq!(
         painted, expected,
@@ -687,8 +686,10 @@ fn wrapped_glyph_line(ids: &[u32]) -> crate::WrappedLine {
 #[test]
 fn r2_offscreen_wrapped_line_keeps_raster_keys_cold() {
     let backend = Arc::new(Glyphs::default());
-    let mut app =
-        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, backend.clone());
+    let mut app = TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(backend.clone())
+        .build();
     let (_, mut cx) = app.add_window_view(|_, _| crate::EmptyView);
     let ids: Vec<_> = (1..=48).collect();
     let items = sprites_with_app(&mut cx, move |window, cx| {
@@ -722,8 +723,10 @@ fn r2_offscreen_wrapped_line_keeps_raster_keys_cold() {
 fn offscreen_color_runs_scan_decorations_once() {
     const RUNS: usize = 2048;
     let backend = Arc::new(Glyphs::default());
-    let mut app =
-        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, backend.clone());
+    let mut app = TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(backend.clone())
+        .build();
     let (_, mut cx) = app.add_window_view(|_, _| crate::EmptyView);
     cx.simulate_scale_factor_change(1.);
 
@@ -816,8 +819,10 @@ fn offscreen_color_runs_scan_decorations_once() {
 #[test]
 fn r2_edge_ink_stays_visible_and_clipped_bounds_stay_cached() {
     let backend = Arc::new(Glyphs::default());
-    let mut app =
-        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, backend.clone());
+    let mut app = TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(backend.clone())
+        .build();
     let (_, mut cx) = app.add_window_view(|_, _| crate::EmptyView);
     cx.simulate_scale_factor_change(1.);
     let draw = |cx: &mut VisualTestContext, left| {
@@ -898,11 +903,13 @@ fn r2_cached_offscreen_text_repaints_when_moved_into_mask() {
     }
 
     let backend = Arc::new(Glyphs::default());
-    let mut app =
-        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, backend.clone());
+    let mut app = TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(backend.clone())
+        .build();
     let top = Rc::new(Cell::new(px(3000.)));
     let renders = Rc::new(Cell::new(0));
-    let (root, cx) = app.add_window_view(|_, cx| Root {
+    let (root, mut cx) = app.add_window_view(|_, cx| Root {
         child: cx.new(|_| CachedText(renders.clone())),
         top: top.clone(),
     });

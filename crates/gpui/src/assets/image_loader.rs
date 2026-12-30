@@ -466,7 +466,7 @@ mod tests {
                 }
             }
 
-            let mut cx = crate::HeadlessAppContext::new(Arc::new(crate::NoopTextSystem::new()));
+            let cx = crate::TestAppContext::single();
             let resource = Resource::Uri(test_uri());
             let format = ImageFormat::from_mime_type("image/x-custom").unwrap();
             let image = Arc::new(Image::from_bytes(format.clone(), b"custom".to_vec()));

@@ -38,7 +38,9 @@ fn frames(
     paint: impl Fn(&mut Window, &mut App) + 'static,
 ) -> (Painted, Painted, f32) {
     let handle = cx.add_window(move |_, _| Paint(Rc::new(paint)));
-    cx.simulate_window_scale_factor_change(handle.into(), scale);
+    cx.platform()
+        .expect_window(handle.into())
+        .simulate_scale_factor_change(scale);
     let mut scenes = Vec::new();
     let mut width = 0.;
     for mirrored in [false, true] {
@@ -210,7 +212,7 @@ fn a_click_in_a_mirrored_window_lands_on_the_logical_element(cx: &mut TestAppCon
     }
     let hits = Rc::new(Cell::new(0));
     let target = hits.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| Target(target));
+    let (_, mut cx) = cx.add_window_view(move |_, _| Target(target));
     let width = cx.update(|window, _| {
         window.set_layout_mirrored(true);
         window.viewport_size().width
@@ -315,10 +317,10 @@ impl Render for Targets {
     }
 }
 
-fn targets(cx: &mut TestAppContext, cover: bool) -> (Log, &mut crate::VisualTestContext, Pixels) {
+fn targets(cx: &mut TestAppContext, cover: bool) -> (Log, crate::VisualTestContext, Pixels) {
     let log = Log::default();
     let shared = log.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| Targets(shared, cover));
+    let (_, mut cx) = cx.add_window_view(move |_, _| Targets(shared, cover));
     let width = cx.update(|window, _| {
         window.set_layout_mirrored(true);
         window.viewport_size().width
@@ -329,7 +331,7 @@ fn targets(cx: &mut TestAppContext, cover: bool) -> (Log, &mut crate::VisualTest
 
 #[gpui::test]
 fn a_click_in_an_unmirrored_region_lands_on_its_logical_child(cx: &mut TestAppContext) {
-    let (log, cx, width) = targets(cx, false);
+    let (log, mut cx, width) = targets(cx, false);
     // a paints at the region's mirrored left edge, where a reflection would find b.
     cx.simulate_click(point(width - px(40.), px(10.)), Modifiers::default());
     assert_eq!(*log.borrow(), ["a"]);
@@ -337,14 +339,14 @@ fn a_click_in_an_unmirrored_region_lands_on_its_logical_child(cx: &mut TestAppCo
 
 #[gpui::test]
 fn a_card_painted_over_an_unmirrored_region_takes_its_clicks(cx: &mut TestAppContext) {
-    let (log, cx, width) = targets(cx, true);
+    let (log, mut cx, width) = targets(cx, true);
     cx.simulate_click(point(width - px(40.), px(10.)), Modifiers::default());
     assert_eq!(*log.borrow(), ["card"]);
 }
 
 #[gpui::test]
 fn a_horizontal_scroll_runs_the_other_way_outside_an_unmirrored_region(cx: &mut TestAppContext) {
-    let (log, cx, width) = targets(cx, false);
+    let (log, mut cx, width) = targets(cx, false);
     for y in [10., 50.] {
         cx.simulate_event(ScrollEvent {
             position: point(width - px(10.), px(y)),
@@ -376,7 +378,7 @@ fn a_mouse_exit_reports_the_logical_position(cx: &mut TestAppContext) {
             window.viewport_size().width
         })
         .unwrap();
-    let cx = &mut crate::VisualTestContext::from_window(handle.into(), cx);
+    let mut cx = crate::VisualTestContext::from_window(handle.into(), cx);
     cx.simulate_event(MouseExitEvent {
         position: point(px(5.), px(5.)),
         pressed_button: None,

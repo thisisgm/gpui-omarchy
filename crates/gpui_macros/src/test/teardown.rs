@@ -1,18 +1,10 @@
 use proc_macro2::{Ident, TokenStream};
 use quote::quote;
 
-pub(super) fn context(cx: &Ident, lock: Option<&Ident>) -> TokenStream {
-    let release_lock = lock.map(|lock| {
-        quote! {
-            __gpui_cleanup(&mut __gpui_failure, || drop(#lock));
-        }
-    });
+pub(super) fn context(cx: &Ident) -> TokenStream {
     quote! {
-        #release_lock
         __gpui_cleanup(&mut __gpui_failure, || #cx.run_until_parked());
-        __gpui_cleanup(&mut __gpui_failure, || {
-            #cx.update(|cx| cx.background_executor().forbid_parking());
-        });
+        __gpui_cleanup(&mut __gpui_failure, || #cx.scheduler().forbid_parking());
         __gpui_cleanup(&mut __gpui_failure, || #cx.quit());
         __gpui_cleanup(&mut __gpui_failure, || #cx.run_until_parked());
         __gpui_cleanup(&mut __gpui_failure, || drop(#cx));
@@ -45,16 +37,19 @@ pub(super) fn wrap(
             }
         }
 
-        let mut __gpui_failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #body
-        })).err();
+        let (__gpui_result, mut __gpui_failure) = match std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| { #body })
+        ) {
+            Ok(value) => (Some(value), None),
+            Err(error) => (None, Some(error)),
+        };
         #after_body
         #contexts
-        __gpui_cleanup(&mut __gpui_failure, || dispatcher.drain_tasks());
-        __gpui_cleanup(&mut __gpui_failure, || drop(dispatcher));
+        __gpui_cleanup(&mut __gpui_failure, || runtime.finish());
         #refcounts
         if let Some(error) = __gpui_failure {
             std::panic::resume_unwind(error);
         }
+        __gpui_result.expect("test body completed")
     }
 }

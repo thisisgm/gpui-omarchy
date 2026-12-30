@@ -1,12 +1,12 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, rc::Rc, sync::Arc, time::Duration};
 
 use accesskit::ActionRequest;
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::BgraImage;
 use gpui::{
-    AnyWindowHandle, App, AssetSource, Entity, HeadlessAppContext, Pixels,
-    PlatformHeadlessRenderer, PlatformTextSystem, Point, Render, Size, Window, WindowAppearance,
-    WindowId, WindowVisibility, point, px,
+    AnyWindowHandle, App, AppContext as _, AssetSource, DevicePixels, Entity, Pixels,
+    PlatformAtlas, PlatformHeadlessRenderer, PlatformTextSystem, Point, Render, Scene, Size,
+    TestAppContext, TrimLevel, Window, WindowAppearance, WindowId, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{HeadlessBackend, WgpuHeadlessRenderer};
 use serde::{Deserialize, Serialize};
@@ -60,11 +60,36 @@ pub enum LintScope {
     FrameAndHover,
 }
 
+// Display ticks update the scene. The host rasterizes only when it reads pixels.
+struct ReadbackRenderer(WgpuHeadlessRenderer);
+
+impl PlatformHeadlessRenderer for ReadbackRenderer {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<BgraImage> {
+        self.0.render_scene_to_image(scene, size)
+    }
+
+    fn render_scene(&mut self, _scene: &Scene, _size: Size<DevicePixels>) -> Result<()> {
+        Ok(())
+    }
+
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
+        self.0.sprite_atlas()
+    }
+
+    fn trim_memory(&mut self, level: TrimLevel) {
+        self.0.trim_memory(level);
+    }
+}
+
 /// Runs an app without a display, on a clock that only moves when asked to.
 ///
 /// Everything happens on the calling thread. Dropping a host closes its windows.
 pub struct Host {
-    cx: HeadlessAppContext,
+    cx: TestAppContext,
     backend: HeadlessBackend,
     /// The windows that build accessibility trees, or `None` to let them draw as they would for
     /// a user without assistive technology.
@@ -77,17 +102,28 @@ impl Host {
     pub fn new(options: HostOptions) -> Self {
         let backend = options.backend;
         Self {
-            cx: HeadlessAppContext::with_platform(options.text_system, options.assets, move || {
-                Ok(match backend {
-                    HeadlessBackend::Noop => None,
-                    backend => Some(Box::new(WgpuHeadlessRenderer::with_backend(backend)?)
-                        as Box<dyn PlatformHeadlessRenderer>),
+            cx: TestAppContext::builder()
+                .with_text_system(options.text_system)
+                .with_assets(options.assets)
+                .with_renderer_factory(move || {
+                    Ok(match backend {
+                        HeadlessBackend::Noop => None,
+                        backend => Some(Box::new(ReadbackRenderer(
+                            WgpuHeadlessRenderer::with_backend(backend)?,
+                        ))
+                            as Box<dyn PlatformHeadlessRenderer>),
+                    })
                 })
-            }),
+                .build(),
             backend,
             inspected: Some(HashSet::new()),
             elapsed: Duration::ZERO,
         }
+    }
+
+    /// Reads application state without flushing effects or drawing.
+    pub fn read<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.cx.read(read)
     }
 
     /// Changes the app, as its `main` would before its first window, and draws until nothing is
@@ -115,7 +151,7 @@ impl Host {
         size: Size<Pixels>,
         build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> Result<AnyWindowHandle> {
-        let window = self.cx.open_window(size, build)?;
+        let window = self.cx.open_headless_window(size, build)?;
         self.settle()?;
         Ok(window.into())
     }
@@ -157,7 +193,7 @@ impl Host {
         self.cx.run_until_parked();
         for _ in 0..SETTLING_FRAMES {
             self.inspect_new_windows()?;
-            if self.next_frame()? == 0 {
+            if !self.next_frame() {
                 break;
             }
         }
@@ -181,17 +217,19 @@ impl Host {
         Ok(())
     }
 
-    /// Delivers a frame to every window, and returns how many callbacks waited for it.
-    fn next_frame(&mut self) -> Result<usize> {
-        let mut callbacks = 0;
-        for window in self.windows() {
-            // A callback of an earlier window may have closed this one.
-            callbacks += self
-                .read_window(window, |window, cx| window.simulate_next_frame(cx))
-                .unwrap_or(0);
+    /// Delivers one tick to each scheduled window and drains the work it starts.
+    fn next_frame(&mut self) -> bool {
+        let ran = self.cx.run_frame();
+        if ran {
+            self.cx.run_until_parked();
         }
-        self.cx.run_until_parked();
-        Ok(callbacks)
+        ran
+    }
+
+    /// Advances virtual time and drains ready tasks without drawing any frames.
+    pub fn advance_clock(&mut self, duration: Duration) {
+        self.cx.advance_clock(duration);
+        self.elapsed += duration;
     }
 
     /// Moves the clock, drawing 60 frames a second, so that timers fire and animations run.
@@ -200,10 +238,9 @@ impl Host {
         while !left.is_zero() {
             let step = left.min(FRAME);
             left -= step;
-            self.elapsed += step;
-            self.cx.advance_clock(step);
+            self.advance_clock(step);
             self.cx.run_until_parked();
-            self.next_frame()?;
+            self.next_frame();
         }
         // Animated sprites move without a redraw, so the last frame shows them where they were.
         self.cx.update(|cx| cx.refresh_windows());
@@ -238,7 +275,7 @@ impl Host {
     /// Rasterizes the frame that `window` drew last, in device pixels.
     pub fn pixels(&mut self, window: AnyWindowHandle) -> Result<BgraImage> {
         ensure!(self.draws_pixels(), "the noop backend draws no pixels");
-        self.cx.capture_screenshot(window)
+        self.read_window(window, |window, _| window.render_to_image())?
     }
 
     /// Checks the frame that `window` drew last.
@@ -351,7 +388,11 @@ impl Host {
     /// Resizes a window, as the user would. `size` is in logical pixels.
     pub fn resize(&mut self, window: AnyWindowHandle, size: Size<Pixels>) -> Result<()> {
         self.ensure_open(window)?;
-        self.cx.test_window(window).simulate_resize(size);
+        self.cx
+            .platform()
+            .window(window)
+            .expect("open simulated window")
+            .simulate_resize(size);
         self.settle()
     }
 
@@ -359,7 +400,10 @@ impl Host {
     pub fn set_scale_factor(&mut self, window: AnyWindowHandle, scale_factor: f32) -> Result<()> {
         self.ensure_open(window)?;
         self.cx
-            .simulate_window_scale_factor_change(window, scale_factor);
+            .platform()
+            .window(window)
+            .expect("open simulated window")
+            .simulate_scale_factor_change(scale_factor);
         self.settle()
     }
 
@@ -371,7 +415,9 @@ impl Host {
     ) -> Result<()> {
         self.ensure_open(window)?;
         self.cx
-            .test_window(window)
+            .platform()
+            .window(window)
+            .expect("open simulated window")
             .simulate_appearance_change(appearance);
         self.settle()
     }
@@ -384,7 +430,9 @@ impl Host {
     ) -> Result<()> {
         self.ensure_open(window)?;
         self.cx
-            .test_window(window)
+            .platform()
+            .window(window)
+            .expect("open simulated window")
             .simulate_visibility_change(visibility);
         self.settle()
     }
@@ -405,14 +453,15 @@ impl Host {
         tape: &mut FrameTape,
         step: impl FnOnce(&mut Window, &mut App),
     ) -> Result<()> {
-        // A step may draw every window, and each has statistics of its own. This ends no update,
-        // because the end of each one visits all windows again.
-        self.cx
-            .update(|cx| cx.reserve_all_window_frame_statistics());
-        let before = self.read_window(window, |window, _| window.rendered_frame_id())?;
+        // A step can draw every window. Reserve their statistics in the same
+        // update that reads the previous frame ID.
+        let before = self.cx.update(|cx| {
+            cx.reserve_all_window_frame_statistics();
+            window.update(cx, |_, window, _| window.rendered_frame_id())
+        })?;
         let (outcome, allocated) = count_allocs(|| {
             self.read_window(window, step)?;
-            self.cx.run_until_parked();
+            self.cx.run_until_parked_with_frame();
             anyhow::Ok(())
         });
         outcome?;
@@ -481,7 +530,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use gpui::{
-        AppContext as _, Context, InteractiveElement as _, IntoElement, Role, SharedString,
+        Context, InteractiveElement as _, IntoElement, Role, SharedString,
         StatefulInteractiveElement as _, div, size,
     };
 

@@ -26,7 +26,7 @@ impl Render for Root {
 }
 
 struct Harness {
-    app: HeadlessAppContext,
+    app: TestAppContext,
     handle: WindowHandle<Root>,
 }
 
@@ -36,18 +36,20 @@ impl Harness {
         height: f32,
         build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
     ) -> Self {
-        let mut app = HeadlessAppContext::with_platform(
-            gpui_visual_tests::text_system().unwrap(),
-            Arc::new(()),
-            gpui_platform::current_headless_renderer,
-        );
+        let app = TestAppContext::builder()
+            .with_text_system(gpui_visual_tests::text_system().unwrap())
+            .with_renderer_factory(gpui_platform::current_headless_renderer)
+            .build();
         let handle = app
-            .open_window(size(px(width), px(height)), |window, cx| {
+            .open_headless_window(size(px(width), px(height)), |window, cx| {
                 window.set_a11y_inspected(true);
                 cx.new(|_| Root(Box::new(build)))
             })
             .unwrap();
-        app.simulate_window_scale_factor_change(handle.into(), 1.);
+        app.platform()
+            .window(handle.into())
+            .expect("open simulated window")
+            .simulate_scale_factor_change(1.);
         let mut harness = Self { app, handle };
         harness.draw();
         harness
@@ -75,7 +77,9 @@ impl Harness {
 
     fn present(&mut self) {
         self.app
-            .test_window(self.handle.into())
+            .platform()
+            .window(self.handle.into())
+            .expect("open simulated window")
             .simulate_frame_request(RequestFrameOptions {
                 require_presentation: true,
                 ..Default::default()
@@ -83,9 +87,9 @@ impl Harness {
     }
 
     fn wait_for_tooltip(&mut self) {
-        self.app.run_until_parked();
+        self.app.run_until_parked_with_frame();
         self.app.advance_clock(Duration::from_millis(700));
-        self.app.run_until_parked();
+        self.app.run_until_parked_with_frame();
     }
 
     fn screenshot(&mut self) -> RgbaImage {
@@ -660,7 +664,7 @@ fn present_tooltip_follows_pointer() {
         });
         harness.move_pointer(pointer, pointer, false);
         harness.app.advance_clock(Duration::from_millis(700));
-        harness.app.run_until_parked();
+        harness.app.run_until_parked_with_frame();
         harness.draw();
         let corner = pointer as u32 + 1;
         assert_eq!(
@@ -1081,7 +1085,10 @@ fn fade_fitting_mirrored_fractional_labels() {
                 });
                 harness
                     .app
-                    .simulate_window_scale_factor_change(harness.handle.into(), dpi);
+                    .platform()
+                    .window(harness.handle.into())
+                    .expect("open simulated window")
+                    .simulate_scale_factor_change(dpi);
                 harness.draw();
                 harness.screenshot()
             };
@@ -1151,7 +1158,10 @@ fn fade_fitting_unmirrored_scaled_menu_labels() {
     for dpi in [1., 1.5, 2.] {
         harness
             .app
-            .simulate_window_scale_factor_change(harness.handle.into(), dpi);
+            .platform()
+            .window(harness.handle.into())
+            .expect("open simulated window")
+            .simulate_scale_factor_change(dpi);
         for step in 0..=20 {
             let scale = (900 + step * 5) as f32 / 1000.;
             let mut capture = |fade| {
@@ -1252,7 +1262,10 @@ fn unmirrored_label_captures(dpi: f32, x: f32, label: &'static str) -> (RgbaImag
     });
     harness
         .app
-        .simulate_window_scale_factor_change(harness.handle.into(), dpi);
+        .platform()
+        .window(harness.handle.into())
+        .expect("open simulated window")
+        .simulate_scale_factor_change(dpi);
     harness.draw();
     let plain = harness.screenshot();
     assert!(plain.pixels().any(|pixel| pixel.0[0] < 255), "label ink");

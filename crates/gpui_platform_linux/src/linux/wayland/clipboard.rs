@@ -622,14 +622,14 @@ mod source_identity_tests {
     fn send<P: Proxy>(
         source: &P,
         executor: &gpui::BackgroundExecutor,
-        dispatcher: &gpui::TestDispatcher,
+        dispatcher: &gpui::TestScheduler,
     ) -> Vec<u8> {
         let (reader, writer) = UnixStream::pair().unwrap();
         source
             .data::<SourceData>()
             .unwrap()
             .send("UTF8_STRING", writer.into(), executor);
-        dispatcher.run_until_parked();
+        dispatcher.run();
         transfer::read(
             File::from(OwnedFd::from(reader)),
             &transfer::cancelled(),
@@ -639,8 +639,10 @@ mod source_identity_tests {
         .unwrap()
     }
     fn exercise<P: Proxy>(kind: DataSourceKind, make: impl Fn(SourceData) -> P) {
-        let dispatcher = gpui::TestDispatcher::new(0);
-        let executor = gpui::BackgroundExecutor::new(Arc::new(dispatcher.clone()));
+        let runtime = gpui::TestRuntime::new(gpui::TestSchedulerConfig::with_seed(0));
+        let dispatcher = runtime.scheduler();
+        let executor =
+            gpui::ForegroundExecutor::from(dispatcher.foreground()).background_executor();
         let mut selection: Selection<Offer> = Selection::default();
         let mut source = |text: &str| {
             let item = ClipboardItem::new_string(text.into());
@@ -659,7 +661,7 @@ mod source_identity_tests {
         let (old, old_marker) = source("old source");
         let (new, new_marker) = source("new source");
         assert_ne!(old.id(), new.id());
-        assert_eq!(send(&old, &executor, &dispatcher), b"old source");
+        assert_eq!(send(&old, &executor, dispatcher), b"old source");
         selection.set_offer(Some(echo(old_marker.clone())));
         assert!(!selection.cancel_source(old.data().unwrap()));
         selection.set_offer(Some(echo(old_marker)));
@@ -673,8 +675,8 @@ mod source_identity_tests {
             selection.ready().unwrap().text().as_deref(),
             Some("new source")
         );
-        assert_eq!(send(&new, &executor, &dispatcher), b"new source");
-        assert!(send(&old, &executor, &dispatcher).is_empty());
+        assert_eq!(send(&new, &executor, dispatcher), b"new source");
+        assert!(send(&old, &executor, dispatcher).is_empty());
         let receive_cancel = selection.cancel.clone();
         assert!(selection.cancel_source(new.data().unwrap()));
         assert!(receive_cancel.load(Ordering::Acquire));

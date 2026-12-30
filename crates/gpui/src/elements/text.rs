@@ -1599,7 +1599,7 @@ mod tests {
 
     // Keep the sequence in one update so only explicit draws can repaint the links.
     fn with_links(cx: &mut TestAppContext, test: impl FnOnce(LinkView, &mut Window, &mut App)) {
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source: "first and second",
             ranges: vec![0..5, 10..16],
             ..Default::default()
@@ -1646,18 +1646,18 @@ mod tests {
     fn interactive_text_click_spans_wrapped_and_hard_lines(cx: &mut TestAppContext) {
         let source = "\u{e9} start middle\n\u{3b2}end";
         let start = "\u{e9} ".len();
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source,
             ranges: vec![0.."\u{e9}".len(), start..source.len()],
             ..Default::default()
         });
-        let before = view.read_with(cx, |links, _| links.clone());
+        let before = view.read_with(&cx, |links, _| links.clone());
         let middle = source.find("dd").unwrap();
         assert_eq!(before.at(start).y, before.at(middle).y);
         cx.simulate_mouse_down(before.at(start), MouseButton::Left, Default::default());
         cx.simulate_resize(size(px(80.), px(200.)));
-        cx.run_until_parked();
-        let after = view.read_with(cx, |links, _| links.clone());
+        cx.run_until_parked_with_frame();
+        let after = view.read_with(&cx, |links, _| links.clone());
         let end = source.find("end").unwrap();
         assert!(after.at(start).y < after.at(middle).y);
         assert!(after.at(middle).y < after.at(end).y);
@@ -1673,13 +1673,13 @@ mod tests {
         with_links(cx, |links, window, cx| {
             let inside = links.at(3);
             let outside = point(inside.x, links.layout.bounds().bottom() + px(1.));
-            window.simulate_mouse_move(links.at(1), cx);
-            window.simulate_mouse_move(inside, cx);
+            window.dispatch_mouse_move(links.at(1), cx);
+            window.dispatch_mouse_move(inside, cx);
             window.draw(cx);
-            window.simulate_mouse_move(inside + point(px(0.), px(1.)), cx);
-            window.simulate_mouse_move(outside, cx);
-            window.simulate_mouse_move(outside, cx);
-            window.simulate_mouse_move(inside, cx);
+            window.dispatch_mouse_move(inside + point(px(0.), px(1.)), cx);
+            window.dispatch_mouse_move(outside, cx);
+            window.dispatch_mouse_move(outside, cx);
+            window.dispatch_mouse_move(inside, cx);
             assert_eq!(*links.hovers.borrow(), [Some(1), Some(3), None, Some(3)]);
         });
     }
@@ -1740,7 +1740,7 @@ mod tests {
 
     #[crate::test]
     fn text_measurement_depends_only_on_its_inputs(cx: &mut crate::TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         cx.update(|window, cx| {
             let text = SharedString::from("Several words that wrap in a narrow parent");
             let narrow = Size {
@@ -1844,9 +1844,9 @@ mod tests {
 
     #[crate::test]
     fn r2_wrapped_ellipsis_requires_hidden_content(cx: &mut crate::TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        let (_, mut cx) = cx.add_window_view(|_, _| crate::EmptyView);
         let actual = ["hello\n", "hello\r\n", "hello\nworld"]
-            .map(|text| clamped_ellipsis_lines(text, 1, false, cx));
+            .map(|text| clamped_ellipsis_lines(text, 1, false, &mut cx));
         assert_eq!(
             actual,
             [
@@ -1859,9 +1859,9 @@ mod tests {
 
     #[crate::test]
     fn r2_nowrap_ellipsis_requires_hidden_content(cx: &mut crate::TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        let (_, mut cx) = cx.add_window_view(|_, _| crate::EmptyView);
         assert_eq!(
-            clamped_ellipsis_lines("a\nb\n", 2, true, cx),
+            clamped_ellipsis_lines("a\nb\n", 2, true, &mut cx),
             vec![SharedString::from("a"), SharedString::from("b")]
         );
     }

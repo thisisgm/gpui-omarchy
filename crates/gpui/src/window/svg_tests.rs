@@ -48,7 +48,7 @@ impl AssetSource for CountingSvg {
 fn svg_atlas_hits_parse_once_at_truncating_sizes(cx: &mut TestAppContext) {
     let source = Arc::new(CountingSvg(AtomicUsize::new(0)));
     cx.update(|cx| cx.svg_renderer = SvgRenderer::new(source.clone()));
-    let cx = cx.add_empty_window();
+    let mut cx = cx.add_empty_window();
     cx.update(|window, _| window.set_scale_factor(1.));
 
     let mut parses = Vec::new();
@@ -100,7 +100,7 @@ fn svg_atlas_hits_parse_once_at_truncating_sizes(cx: &mut TestAppContext) {
 #[gpui::test]
 fn svg_image_layout_keeps_the_requested_scale(cx: &mut TestAppContext) {
     let renderer = cx.update(|cx| cx.svg_renderer());
-    let cx = cx.add_empty_window();
+    let mut cx = cx.add_empty_window();
     let mut mismatches = Vec::new();
     for mixed in [false, true] {
         let bytes = image_svg(24, 12, mixed);
@@ -155,7 +155,7 @@ fn svg_mixed_image_paints_in_a_device_limited_atlas(cx: &mut TestAppContext) {
             .unwrap()
     });
     assert_eq!(image.size(0), size(DevicePixels(1200), DevicePixels(60)));
-    let cx = cx.add_empty_window();
+    let mut cx = cx.add_empty_window();
     cx.update(|window, _| {
         window.sprite_atlas = Rc::new(LimitedAtlas {
             inner: HeadlessAtlas::default(),

@@ -146,7 +146,9 @@ mod tests {
             opacity: 0.5,
             radius: 8.,
         });
-        cx.simulate_window_scale_factor_change(handle.into(), 2.);
+        cx.platform()
+            .expect_window(handle.into())
+            .simulate_scale_factor_change(2.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx);
             let scene = &window.rendered_frame.scene;

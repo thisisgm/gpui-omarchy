@@ -91,6 +91,12 @@ anyhow.workspace = true
 gpui.workspace = true
 
 [dev-dependencies]
+async-io.workspace = true
+futures.workspace = true
+async-process = "2.6"
+gpui_macros.workspace = true
+inventory.workspace = true
+libtest-mimic = "0.8.2"
 bench_metrics = { path = "../../crates/bench_metrics", package = "gpui_bench_metrics" }
 criterion.workspace = true
 
@@ -102,3 +108,19 @@ gpui_renderer_wgpu = { workspace = true, optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 console_error_panic_hook.workspace = true
+
+[[test]]
+name = "native"
+path = "tests/native/main.rs"
+harness = false
+
+[[test]]
+name = "lifecycle"
+path = "tests/lifecycle/main.rs"
+harness = false
+
+[[test]]
+name = "visual"
+path = "tests/visual/main.rs"
+harness = false
+required-features = ["test-support"]

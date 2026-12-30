@@ -71,9 +71,9 @@ use crate::{
 use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 use anyhow::bail;
-use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
+use gpui_scheduler::Runnable;
 pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -207,10 +207,7 @@ impl Default for ActivationPolicy {
 }
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub(crate) use test::{TestDisplay, TestPlatform, TestWindow};
-
-#[cfg(any(test, feature = "test-support"))]
-pub use test::dispatcher::TestDispatcher;
+pub use test::{TestPlatform, TestWindow};
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
@@ -432,7 +429,13 @@ pub trait Platform: 'static {
     /// Returns the host OS and application target reported by this backend.
     fn platform_info(&self) -> PlatformInfo;
 
-    fn background_executor(&self) -> BackgroundExecutor;
+    /// GPUI derives background work from [`Self::foreground_executor`] even if this is overridden.
+    #[deprecated(note = "use foreground_executor().background_executor() instead")]
+    fn background_executor(&self) -> BackgroundExecutor {
+        self.foreground_executor().background_executor()
+    }
+
+    /// Returns the UI executor from which the app derives its background executor.
     fn foreground_executor(&self) -> ForegroundExecutor;
     fn text_system(&self) -> Arc<dyn PlatformTextSystem>;
 
@@ -571,6 +574,10 @@ pub trait Platform: 'static {
     }
     /// Registers the callback invoked when the system's thermal state changes.
     fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
+    /// Prevents App Nap-style throttling without inhibiting idle sleep.
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>>;
 
     /// Returns the operating system's power mode, or [`PowerMode::Unknown`]
@@ -1195,6 +1202,9 @@ pub enum FrameRequestSource {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 #[expect(missing_docs)]
 pub struct RequestFrameOptions {
+    /// Ignore the inactive-window interval for this tick without forcing presentation.
+    /// Power, thermal and animation limits still apply.
+    pub bypass_inactive_throttling: bool,
     /// Whether a presentation is required.
     pub require_presentation: bool,
     /// Force refresh of all rendering states when true.
@@ -1637,6 +1647,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_controls(&self) -> WindowControls {
         WindowControls::default()
     }
+    /// Registers the callback that identifies the window control under the pointer.
+    fn on_hit_test_window_control(
+        &self,
+        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+    ) {
+    }
     fn start_window_move(&self) {}
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn can_start_external_drag(&self) -> bool {
@@ -1867,11 +1883,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
-    #[cfg(target_os = "windows")]
-    fn on_hit_test_window_control(
-        &self,
-        callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
-    );
 
     // endregion: Windows
 
@@ -1982,6 +1993,12 @@ pub struct GpuStatsUnsupported;
 #[doc(hidden)]
 pub type RunnableVariant = Runnable<RunnableMeta>;
 
+#[cfg(not(target_family = "wasm"))]
+fn run_blocking(runnable: RunnableVariant) {
+    let _timing = crate::profiler::profile_blocking_task(runnable.metadata());
+    runnable.run();
+}
+
 #[doc(hidden)]
 pub type TimerResolutionGuard = gpui_util::Deferred<Box<dyn FnOnce() + Send>>;
 
@@ -1991,12 +2008,20 @@ pub enum TasksIncluded {
     CompletedAndRunning,
 }
 
-/// This type is public so that our test macro can generate and use it, but it should not
-/// be considered part of our public API.
+/// Native dispatch primitives used by GPUI's platform scheduler.
 #[doc(hidden)]
 pub trait PlatformDispatcher: Send + Sync {
     fn is_main_thread(&self) -> bool;
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority);
+
+    /// Runs synchronous work separately from cooperative workers on native platforms.
+    fn dispatch_blocking(&self, runnable: RunnableVariant) {
+        cfg_select! {
+            target_family = "wasm" => self.dispatch(runnable, Priority::default()),
+            _ => blocking::unblock(move || run_blocking(runnable)).detach(),
+        }
+    }
+
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority);
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant);
 
@@ -2013,7 +2038,14 @@ pub trait PlatformDispatcher: Send + Sync {
         None
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>);
+    /// Starts `body` on a new named thread without blocking the caller.
+    /// Apply `priority` before running the body where the platform supports it.
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        priority: crate::ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> Result<()>;
 
     fn now(&self) -> Instant {
         Instant::now()
@@ -2025,11 +2057,6 @@ pub trait PlatformDispatcher: Send + Sync {
 
     fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
         ActivityGuard::noop()
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_test(&self) -> Option<&test::dispatcher::TestDispatcher> {
-        None
     }
 
     // This cfg must match the `threaded_dispatcher` module's, which implements

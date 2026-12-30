@@ -462,7 +462,7 @@ mod tests {
 
     #[gpui::test]
     fn image_object_fit_cover_crops_to_element_bounds(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let image = test_image_with_size(200, 100);
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             img(ImageSource::Render(image.clone()))
@@ -517,7 +517,7 @@ mod tests {
 
     #[gpui::test]
     fn explicit_aspect_ratio_is_not_overridden_by_intrinsic_ratio(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
 
         // A portrait image in a square container
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
@@ -592,7 +592,7 @@ mod tests {
 
     #[gpui::test]
     fn image_object_fit_cover_clamps_corner_radii_to_visible_bounds(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             img(ImageSource::Render(test_image_with_size(200, 100)))
                 .size_full()
@@ -617,7 +617,7 @@ mod tests {
 
     #[gpui::test]
     fn image_crop_narrower_than_half_a_texel_keeps_one_texel(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(2.), px(32.)), |_, _| {
             img(ImageSource::Render(test_image_with_size(1, 4)))
                 .size_full()
@@ -641,7 +641,7 @@ mod tests {
 
     #[gpui::test]
     fn image_crop_at_far_edge_stays_inside_source_tile(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let image = test_image_with_size(4, 4);
         window.draw(point(px(0.), px(0.)), size(px(16.), px(16.)), |_, _| {
             canvas(
@@ -685,7 +685,7 @@ mod tests {
 
     #[gpui::test]
     fn stale_frame_index_is_clamped_when_image_changes(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
 
         // Assert that a cached frame_index from a previous multi-frame image
         // does not cause an out-of-bounds panic when the image is replaced

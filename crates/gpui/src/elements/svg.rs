@@ -268,8 +268,7 @@ mod tests {
 
     use crate::{
         Context, Easing, IntoElement, Render, SpriteAnimationId, Styled, TestAppContext,
-        TimedTransformation, Transformation, VisualTestContext, Window, div, prelude::*, px, red,
-        size, svg,
+        TimedTransformation, Transformation, Window, div, prelude::*, px, red, size, svg,
     };
 
     const SQUARE_SVG: &[u8] =
@@ -307,7 +306,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (impl FnMut(Duration) -> Pose, Rc<Cell<usize>>) {
         let renders = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let renders = renders.clone();
             move |_, _| AnimatedSvgView {
                 transformation,
@@ -315,11 +314,10 @@ mod tests {
             }
         });
         cx.run_until_parked();
-        let cx: &mut VisualTestContext = cx;
         let pose_after = move |advance: Duration| {
-            cx.executor().advance_clock(advance);
+            cx.advance_clock(advance);
             cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
+                window.run_next_frame_callbacks(cx);
                 window.tick_scene_animations(cx);
                 let sprite = window
                     .rendered_frame
@@ -416,7 +414,7 @@ mod tests {
     #[crate::test]
     fn test_scene_presents_as_often_as_its_least_capped_animation(cx: &mut TestAppContext) {
         let spin = TimedTransformation::rotation(Duration::from_secs(1), Transformation::default());
-        let (_, cx) = cx.add_window_view(move |_, _| CappedView { spin });
+        let (_, mut cx) = cx.add_window_view(move |_, _| CappedView { spin });
         cx.run_until_parked();
         cx.update(|window, _| {
             assert_eq!(

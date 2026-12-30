@@ -4015,7 +4015,7 @@ mod tests {
         }
 
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
         let listeners = cx.update(|window, cx| {
             window.draw(cx);
             window.rendered_frame.pointer.mouse_listeners.len()
@@ -4149,9 +4149,10 @@ mod tests {
 
         let move_mouse = |cx: &mut TestAppContext, position| {
             cx.update_window(window, |_, window, cx| {
-                window.simulate_mouse_move(position, cx)
+                window.dispatch_mouse_move(position, cx)
             })
             .unwrap();
+            cx.run_frame();
         };
 
         let initial_render_count = render_count.get();
@@ -4215,7 +4216,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx);
-            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
         })
         .unwrap();
         assert!(hover_transitions.borrow().is_empty());
@@ -4255,7 +4256,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx);
-            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
@@ -4304,7 +4305,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx);
-            window.simulate_mouse_move(pointer_position, cx);
+            window.dispatch_mouse_move(pointer_position, cx);
         })
         .unwrap();
         assert!(hover_transitions.borrow().is_empty());
@@ -4326,13 +4327,13 @@ mod tests {
         assert_eq!(*hover_transitions.borrow(), [true]);
 
         cx.update_window(any_window, |_, window, cx| {
-            window.simulate_mouse_move(point(px(30.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(30.), px(10.)), cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
 
         cx.update_window(any_window, |_, window, cx| {
-            window.simulate_mouse_move(pointer_position, cx);
+            window.dispatch_mouse_move(pointer_position, cx);
             window.dispatch_event(
                 MouseExitEvent {
                     position: pointer_position,
@@ -4363,7 +4364,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx);
-            window.simulate_mouse_move(mouse_position, cx);
+            window.dispatch_mouse_move(mouse_position, cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
@@ -4612,7 +4613,7 @@ mod tests {
         #[strategy = 1..120u16] viewport: u16,
         target: proptest::sample::Index,
     ) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let list = UniformListScrollHandle::new();
         let uniform = list.0.borrow().base_handle.clone();
         let column = ScrollColumn {
@@ -4669,7 +4670,7 @@ mod tests {
         #[strategy = 0..5u16] padding: u16,
         #[strategy = 0..500u16] offset: u16,
     ) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let heights = heights
             .into_iter()
             .map(|h| px(f32::from(h)))
@@ -4698,7 +4699,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_skips_rows_outside_the_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             origin: point(px(7.), px(31.)),
             height: px(20.),
@@ -4722,7 +4723,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_ignores_collapsed_rows_inside_gaps(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(23.),
             padding: px(2.),
@@ -4740,7 +4741,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_reveals_or_aligns_and_clamps_after_removal(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(40.),
             ..Default::default()
@@ -4815,15 +4816,14 @@ mod tests {
         let anchor = ScrollAnchor::for_handle(inner.clone());
         let target = Rc::new(Cell::new(px(0.)));
         inner.set_offset(point(px(0.), px(-20.4)));
-        let (_, cx) = cx.add_window_view(|_, _| Nested {
+        let (_, mut cx) = cx.add_window_view(|_, _| Nested {
             outer: outer.clone(),
             inner: inner.clone(),
             anchor: anchor.clone(),
             target: target.clone(),
         });
         cx.simulate_scale_factor_change(1.);
-        let window = cx.update(|window, _| window.window_handle());
-        let platform = cx.test_window(window);
+        let platform = cx.platform_window();
         for offset in [-25.4, -25.4, 0.] {
             outer.set_offset(point(px(0.), px(offset)));
             cx.update(|window, cx| {
@@ -4841,7 +4841,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_aligns_oversized_child_to_top_left(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
         let origin = point(px(7.), px(11.));
         handle.scroll_to_item(0);
@@ -4895,7 +4895,6 @@ mod tests {
             })
             .unwrap();
         test_app
-            .dispatcher
             .advance_clock(GestureTuning::default().long_press_duration + Duration::from_millis(1));
         test_app.run_until_parked();
 
@@ -5042,9 +5041,7 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -5052,7 +5049,7 @@ mod tests {
             Some(ActiveTooltip::WaitingForShow { .. })
         ));
 
-        test_app.dispatcher.advance_clock(extra_delay);
+        test_app.advance_clock(extra_delay);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -5068,9 +5065,7 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -5116,9 +5111,7 @@ mod tests {
 
         assert!(active_tooltip.borrow().is_none());
 
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(active_tooltip.borrow().is_none());
@@ -5127,9 +5120,7 @@ mod tests {
     #[test]
     fn tooltip_hides_when_parent_clips_the_pointer() {
         let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         let active_tooltip = captured_active_tooltip
@@ -5165,7 +5156,7 @@ mod tests {
                     .unwrap()
                     .update(cx, |owner, _| owner.hoverable = true);
                 window.draw(cx);
-                window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+                window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
             })
             .unwrap();
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
@@ -5184,9 +5175,7 @@ mod tests {
                 window.draw(cx);
             })
             .unwrap();
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
         test_app
             .update_window(any_window, |_, window, cx| window.draw(cx))
@@ -5201,10 +5190,9 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
+        test_app.run_frame();
 
         assert!(matches!(
             active_tooltip.borrow().as_ref(),
@@ -5225,6 +5213,7 @@ mod tests {
             })
             .unwrap();
 
+        test_app.run_frame();
         assert!(active_tooltip.borrow().is_none());
     }
 
@@ -5793,7 +5782,7 @@ mod tests {
         }
 
         let handle = ScrollHandle::new();
-        let (view, cx) = cx.add_window_view(|_, _| Viewport {
+        let (view, mut cx) = cx.add_window_view(|_, _| Viewport {
             handle: handle.clone(),
             has_child: true,
         });
@@ -5805,7 +5794,7 @@ mod tests {
         cx.simulate_event(scroll.clone());
         assert_eq!(handle.offset().y, px(-20.));
 
-        view.update(cx, |view, cx| {
+        view.update(&mut cx, |view, cx| {
             view.has_child = false;
             cx.notify();
         });
@@ -5830,8 +5819,8 @@ mod tests {
             assert_eq!(handle.offset(), Point::default());
         }
 
-        let cx = cx.add_empty_window();
-        check(cx, |handle| {
+        let mut cx = cx.add_empty_window();
+        check(&mut cx, |handle| {
             crate::img(Arc::new(crate::RenderImage::for_test(1, 1, 1)))
                 .id("image")
                 .size_full()
@@ -5840,7 +5829,7 @@ mod tests {
                 .track_scroll(handle)
                 .into_any_element()
         });
-        check(cx, |handle| {
+        check(&mut cx, |handle| {
             crate::svg()
                 .id("svg")
                 .size_full()
@@ -5853,7 +5842,7 @@ mod tests {
 
     #[gpui::test]
     fn padding_across_zero_does_not_create_scroll_overflow(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(1.));
         let handle = ScrollHandle::new();
         cx.draw(Point::default(), size(px(128.), px(128.)), |_, cx| {
@@ -5876,7 +5865,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_extent_uses_containing_width_for_percentage_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
         cx.draw(Point::default(), size(px(400.), px(100.)), |_, cx| {
             let container = div()
@@ -5895,7 +5884,7 @@ mod tests {
 
     #[gpui::test]
     fn lists_use_containing_width_for_percentage_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let state = crate::ListState::new(3, crate::ListAlignment::Top, px(0.)).measure_all();
         let handle = UniformListScrollHandle::new();
         cx.draw(Point::default(), size(px(400.), px(100.)), |_, cx| {
@@ -6079,7 +6068,7 @@ mod tests {
                     );
                 })
                 .unwrap();
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         };
 
         // (items, wheel delta, offset afterwards, offsets the view's render
@@ -6104,7 +6093,7 @@ mod tests {
                     offsets_seen_in_render,
                 }
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             offsets_seen_in_render.borrow_mut().clear();
 
             scroll(cx, window, delta_x);
@@ -6155,7 +6144,7 @@ mod tests {
                 handle: handle.clone(),
                 content_size: px(200.),
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_eq!(handle.max_offset(), point(px(100.), px(100.)));
 
             window
@@ -6174,7 +6163,7 @@ mod tests {
                     );
                 })
                 .unwrap();
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_eq!(handle.max_offset(), point(px(300.), px(300.)));
             assert_eq!(handle.offset(), expected.map(px));
         }

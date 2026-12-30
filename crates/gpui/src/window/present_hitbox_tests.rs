@@ -40,7 +40,9 @@ fn failed_present_freezes_hitboxes_until_success(cx: &mut TestAppContext) {
         .update_window(handle.into(), |_, window, _| window.mouse_hit_test.ids[0])
         .unwrap();
 
-    cx.skip_next_present(handle.into());
+    cx.platform()
+        .expect_window(handle.into())
+        .skip_next_present();
     handle.update(cx, |view, _, _| view.empty = true).unwrap();
     draw_and_present(cx, handle.into(), at_left);
     cx.update_window(handle.into(), |_, window, _| {
@@ -49,7 +51,9 @@ fn failed_present_freezes_hitboxes_until_success(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    cx.skip_next_present(handle.into());
+    cx.platform()
+        .expect_window(handle.into())
+        .skip_next_present();
     handle
         .update(cx, |view, _, _| {
             view.empty = false;

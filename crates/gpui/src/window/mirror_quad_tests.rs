@@ -122,7 +122,7 @@ fn cached_quad_coverage_rebases_after_prefix_insert_and_remove(cx: &mut TestAppC
         width: line_width,
         renders: count,
     });
-    let (host, cx) = cx.add_window_view(move |_, _| ShapeHost {
+    let (host, mut cx) = cx.add_window_view(move |_, _| ShapeHost {
         child,
         prefix: false,
     });
@@ -141,7 +141,7 @@ fn cached_quad_coverage_rebases_after_prefix_insert_and_remove(cx: &mut TestAppC
         cx.run_until_parked();
         let before = renders.get();
         points.borrow_mut().clear();
-        host.update(cx, |host, cx| {
+        host.update(&mut cx, |host, cx| {
             host.prefix = prefix;
             cx.notify();
         });

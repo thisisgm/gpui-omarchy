@@ -1780,7 +1780,11 @@ impl WaylandConnection {
             token.set_surface(&context.requesting_surface);
             token.commit();
         } else {
-            let executor = state.common.borrow().background_executor.clone();
+            let executor = state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor();
             open_uri_internal(executor, uri, None, state.graphical_environment.clone());
         }
     }
@@ -1798,7 +1802,11 @@ impl WaylandConnection {
             token.set_surface(&context.requesting_surface);
             token.commit();
         } else {
-            let executor = state.common.borrow().background_executor.clone();
+            let executor = state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor();
             reveal_path_internal(executor, path, None, state.graphical_environment.clone());
         }
     }
@@ -2567,7 +2575,11 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
         let mut state = client.borrow_mut();
 
         if let xdg_activation_token_v1::Event::Done { token } = event {
-            let executor = state.common.borrow().background_executor.clone();
+            let executor = state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor();
             let environment = state.graphical_environment.clone();
             match pending_activation {
                 PendingActivation::Uri(uri) => {
@@ -4362,7 +4374,10 @@ mod drag_origin_tests {
         use std::cell::Cell;
 
         let window = cx.add_window(|_, _| Empty);
-        let native = cx.test_window(window.into());
+        let native = cx
+            .platform()
+            .window(window.into())
+            .expect("open simulated window");
         native.set_start_external_drag_result(true);
         let mut event_loop = calloop::EventLoop::try_new().unwrap();
         let loop_handle = event_loop.handle();
@@ -4376,13 +4391,13 @@ mod drag_origin_tests {
         native.set_cancel_external_drag_handler({
             let mut live = true;
             let delivered = delivered.clone();
-            let app = super::Rc::downgrade(&cx.app);
+            let app = cx.to_async();
             let pending = pending.clone();
             move |native| {
                 if !std::mem::take(&mut live) {
                     return false;
                 }
-                let mut native = native.clone();
+                let native = native.clone();
                 let delivered = delivered.clone();
                 let app = app.clone();
                 super::dispatch_drag_ended(&loop_handle, pending.clone(), move |input| {
@@ -4392,7 +4407,7 @@ mod drag_origin_tests {
                     ));
                     native.simulate_input(input);
                     assert!(
-                        app.upgrade().unwrap().try_borrow_mut().is_ok(),
+                        app.try_update(|_| ()).is_ok(),
                         "Ended re-entered the input callback while the App was borrowed"
                     );
                     delivered.set(delivered.get() + 1);
@@ -4473,7 +4488,6 @@ mod drag_origin_tests {
             assert!(window.start_keyboard_external_drag(cx));
         })
         .unwrap();
-        let mut native = native;
         native.simulate_input(super::PlatformInput::FileDrop(
             super::FileDropEvent::OwnDragEntered {
                 position: gpui::point(gpui::px(10.), gpui::px(10.)),

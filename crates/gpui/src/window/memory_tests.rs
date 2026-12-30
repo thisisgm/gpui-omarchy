@@ -27,6 +27,13 @@ fn draw(cx: &mut TestAppContext, window: WindowHandle<Quads>, quads: usize) {
             cx.notify();
         })
         .unwrap();
+    if let Some(native) = cx.platform().window(window.into()) {
+        native.simulate_scheduled_frame();
+    } else {
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
+            .unwrap();
+    }
+    cx.run_until_parked();
 }
 
 /// Draws a large frame into both of the window's frames, then a single small one, so the frame that
@@ -47,7 +54,7 @@ fn spike(cx: &mut TestAppContext) -> WindowHandle<Quads> {
 
 /// Tells the app that memory is low, as the platform does.
 fn warn(cx: &TestAppContext) {
-    let callback = &cx.test_platform().memory_warning_callback;
+    let callback = &cx.platform().memory_warning_callback;
     let mut warn = callback.take().expect("the app listens for warnings");
     warn();
     callback.replace(Some(warn));
@@ -55,7 +62,7 @@ fn warn(cx: &TestAppContext) {
 
 /// Moves the clock and runs what is due.
 fn pass(cx: &TestAppContext, time: Duration) {
-    cx.executor().advance_clock(time);
+    cx.advance_clock(time);
     cx.run_until_parked();
 }
 
@@ -98,7 +105,7 @@ fn a_hidden_window_gives_a_spike_back_after_a_second(cx: &mut TestAppContext) {
     let before = capacity(cx, window);
     assert!(before.is_spiked(), "{before:?}");
 
-    let platform_window = cx.test_window(window.into());
+    let platform_window = cx.platform().expect_window(window.into());
     platform_window.simulate_visibility_change(WindowVisibility::Hidden);
     pass(cx, SECOND / 2);
     platform_window.simulate_visibility_change(WindowVisibility::Visible);
@@ -176,7 +183,8 @@ fn a_memory_warning_trims_a_window_that_draws(cx: &mut TestAppContext) {
 #[gpui::test]
 fn one_small_frame_is_enough_to_give_both_frames_back(cx: &mut TestAppContext) {
     let hidden = spike(cx);
-    cx.test_window(hidden.into())
+    cx.platform()
+        .expect_window(hidden.into())
         .simulate_visibility_change(WindowVisibility::Hidden);
     pass(cx, SECOND);
     let after = capacity(cx, hidden);
@@ -192,7 +200,7 @@ fn one_small_frame_is_enough_to_give_both_frames_back(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_window_that_opens_hidden_gives_a_spike_back_after_a_second(cx: &mut TestAppContext) {
     let windows = HeadlessWindows::new(cx.foreground_executor().clone(), cx.executor());
-    cx.test_platform().headless_windows.replace(Some(windows));
+    cx.platform().headless_windows.replace(Some(windows));
     let window = spike(cx);
     let visibility = window.update(cx, |_, window, _| window.visibility());
     assert_eq!(visibility.unwrap(), WindowVisibility::Hidden);
@@ -207,11 +215,13 @@ fn a_window_that_opens_hidden_gives_a_spike_back_after_a_second(cx: &mut TestApp
 fn a_timer_that_finds_the_app_in_use_tries_again(cx: &mut TestAppContext) {
     let window = spike(cx);
     // Runs the tasks that are due while the app is borrowed, for longer than any retry waits.
-    cx.update(|cx| cx.background_executor().advance_clock(SECOND * 15));
+    let scheduler = cx.scheduler().clone();
+    cx.update(|_| scheduler.advance_clock(SECOND * 15));
     assert!(capacity(cx, window).is_spiked(), "nothing could trim it");
 
     draw_spike(cx, window);
-    cx.test_window(window.into())
+    cx.platform()
+        .expect_window(window.into())
         .simulate_visibility_change(WindowVisibility::Hidden);
     pass(cx, SECOND);
     let after = capacity(cx, window);
@@ -248,7 +258,8 @@ fn many_windows_trim_in_as_many_updates_as_one(cx: &mut TestAppContext) {
 fn windows_that_hide_one_after_another_share_a_pass(cx: &mut TestAppContext) {
     let windows: Vec<_> = (0..32).map(|_| spike(cx)).collect();
     for window in &windows {
-        cx.test_window((*window).into())
+        cx.platform()
+            .expect_window((*window).into())
             .simulate_visibility_change(WindowVisibility::Hidden);
         pass(cx, Duration::from_millis(1));
     }
@@ -273,14 +284,16 @@ fn staggered_reveal_after_idle_deadline(cx: &mut TestAppContext) {
         let windows: Vec<_> = (0..count).map(|_| cx.add_window(|_, _| Quads(1))).collect();
         pass(&cx, ms(9500));
         for window in &windows {
-            cx.test_window((*window).into())
+            cx.platform()
+                .expect_window((*window).into())
                 .simulate_visibility_change(WindowVisibility::Hidden);
         }
         pass(&cx, ms(700));
         // Leaves out the updates of the visibility callbacks themselves.
         let mut timer_updates = 0;
         for window in &windows {
-            cx.test_window((*window).into())
+            cx.platform()
+                .expect_window((*window).into())
                 .simulate_visibility_change(WindowVisibility::Visible);
             let before = flushes(&cx);
             pass(&cx, ms(1));
@@ -299,9 +312,7 @@ fn staggered_reveal_after_idle_deadline(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_window_at_rest_leaves_no_timer_behind(cx: &mut TestAppContext) {
     spike(cx);
-    let executor = cx.executor();
-    let dispatcher = executor.dispatcher().as_test().unwrap();
-    let has_timers = || dispatcher.scheduler().has_pending_tasks();
+    let has_timers = || cx.scheduler().has_pending_tasks();
     assert!(has_timers());
     pass(cx, SECOND * 10);
     pass(cx, SECOND * 2);
@@ -313,7 +324,8 @@ fn the_kill_switch_keeps_every_buffer(cx: &mut TestAppContext) {
     cx.update(|cx| cx.reclaims_memory = false);
     let window = spike(cx);
     let before = capacity(cx, window);
-    cx.test_window(window.into())
+    cx.platform()
+        .expect_window(window.into())
         .simulate_visibility_change(WindowVisibility::Hidden);
     cx.update(|cx| cx.reclaim_under_pressure());
     pass(cx, SECOND * 100);
@@ -399,7 +411,8 @@ fn a_trim_evicts_tiles_that_are_off_screen(cx: &mut TestAppContext) {
     pass(cx, SECOND * 10);
     assert!(atlas.contains(&svg(1)), "it was made a moment ago");
 
-    cx.test_window(window.into())
+    cx.platform()
+        .expect_window(window.into())
         .simulate_visibility_change(WindowVisibility::Hidden);
     pass(cx, SECOND);
     assert!(!atlas.contains(&svg(1)));

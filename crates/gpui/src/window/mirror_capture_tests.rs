@@ -89,7 +89,7 @@ impl Render for CaptureView {
 fn captured_region_keeps_its_coordinates_outside_the_viewport(cx: &mut TestAppContext) {
     let points = Points::default();
     let log = points.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| CaptureView(log));
+    let (_, mut cx) = cx.add_window_view(move |_, _| CaptureView(log));
     let width = cx.update(|window, _| {
         window.set_layout_mirrored(true);
         window.viewport_size().width
@@ -128,7 +128,7 @@ fn captured_region_keeps_its_coordinates_outside_the_viewport(cx: &mut TestAppCo
 fn a_touch_tap_maps_synthetic_mouse_events_once(cx: &mut TestAppContext) {
     let points = Points::default();
     let log = points.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| CaptureView(log));
+    let (_, mut cx) = cx.add_window_view(move |_, _| CaptureView(log));
     let width = cx.update(|window, _| {
         window.set_layout_mirrored(true);
         window.viewport_size().width

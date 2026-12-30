@@ -10,9 +10,9 @@ use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use gpui::{
-    AppContext as _, Context, Corners, Entity, FrameFeedbackEvent, HeadlessAppContext, ImageFrame,
-    IntoElement, ParentElement as _, Render, RenderImage, RequestFrameOptions, StyleRefinement,
-    Styled as _, Window, WindowHandle, canvas, div, point, px, size,
+    AppContext as _, Context, Corners, Entity, FrameFeedbackEvent, ImageFrame, IntoElement,
+    ParentElement as _, Render, RenderImage, RequestFrameOptions, StyleRefinement, Styled as _,
+    TestAppContext, Window, WindowHandle, canvas, div, point, px, size,
 };
 use gpui_visual_tests::{
     Backdrop, HALF_WIDTH, RenderOptions, ScaleFactor, SceneRenderer, SceneSpec, Variant,
@@ -275,16 +275,15 @@ fn only_subpixel_text_has_colored_edges() -> Result<()> {
 
 #[test]
 fn shifted_cache_matches_fresh_pixels_even_at_the_viewport_edge() -> Result<()> {
-    use gpui::{AppContext as _, HeadlessAppContext, Window, size};
-    use std::{cell::Cell, rc::Rc, sync::Arc};
+    use gpui::{AppContext as _, TestAppContext, Window, size};
+    use std::{cell::Cell, rc::Rc};
 
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_visual_tests::text_system()?,
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_visual_tests::text_system()?)
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
     let x = Rc::new(Cell::new(px(24.)));
-    let window = cx.open_window(size(px(184.), px(144.)), |_, cx| {
+    let window = cx.open_headless_window(size(px(184.), px(144.)), |_, cx| {
         let child = cx.new(|_| ShiftedPaint);
         cx.new(|_| ShiftedHost {
             child,
@@ -293,7 +292,10 @@ fn shifted_cache_matches_fresh_pixels_even_at_the_viewport_edge() -> Result<()> 
     })?;
     let mut mismatches = Vec::new();
     for scale in [1., 1.25, 1.5, 2.] {
-        cx.simulate_window_scale_factor_change(window.into(), scale);
+        cx.platform()
+            .window(window.into())
+            .expect("open simulated window")
+            .simulate_scale_factor_change(scale);
         x.set(px(24.));
         cx.update_window(window.into(), |_, window, cx| {
             window.set_a11y_inspected(true);
@@ -392,13 +394,12 @@ fn dedicated_image(bgra: [u8; 4]) -> Arc<RenderImage> {
 
 #[test]
 fn cached_image_after_eviction_cannot_sample_reused_texture() -> Result<()> {
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_visual_tests::text_system()?,
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_visual_tests::text_system()?)
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
     let red = dedicated_image([0, 0, 255, 255]);
-    let window = cx.open_window(size(px(48.), px(24.)), |_, cx| {
+    let window = cx.open_headless_window(size(px(48.), px(24.)), |_, cx| {
         let child = cx.new(|_| ImageTile {
             image: red.clone(),
             visible: Rc::new(Cell::new(true)),
@@ -408,13 +409,20 @@ fn cached_image_after_eviction_cannot_sample_reused_texture() -> Result<()> {
             blue: None,
         })
     })?;
-    cx.simulate_window_scale_factor_change(window.into(), 1.);
-    let native = cx.test_window(window.into());
+    cx.platform()
+        .window(window.into())
+        .expect("open simulated window")
+        .simulate_scale_factor_change(1.);
+    let native = cx
+        .platform()
+        .window(window.into())
+        .expect("open simulated window");
     let (submitted, _subscription) = observe_submitted_draw(&mut cx, window)?;
     let request = RequestFrameOptions {
         require_presentation: true,
         ..Default::default()
     };
+    cx.run_until_parked_with_frame();
     cx.update_window(window.into(), |_, window, cx| {
         window.draw(cx);
         assert_eq!(window.frame_cache_stats().hits, 1);
@@ -464,14 +472,13 @@ fn cached_image_after_eviction_cannot_sample_reused_texture() -> Result<()> {
 
 #[test]
 fn dropping_image_from_deferred_scene_rebuilds_before_retry() -> Result<()> {
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_visual_tests::text_system()?,
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_visual_tests::text_system()?)
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
     let red = dedicated_image([0, 0, 255, 255]);
     let visible = Rc::new(Cell::new(true));
-    let window = cx.open_window(size(px(48.), px(24.)), |_, cx| {
+    let window = cx.open_headless_window(size(px(48.), px(24.)), |_, cx| {
         let child = cx.new(|_| ImageTile {
             image: red.clone(),
             visible: visible.clone(),
@@ -481,8 +488,14 @@ fn dropping_image_from_deferred_scene_rebuilds_before_retry() -> Result<()> {
             blue: None,
         })
     })?;
-    cx.simulate_window_scale_factor_change(window.into(), 1.);
-    let native = cx.test_window(window.into());
+    cx.platform()
+        .window(window.into())
+        .expect("open simulated window")
+        .simulate_scale_factor_change(1.);
+    let native = cx
+        .platform()
+        .window(window.into())
+        .expect("open simulated window");
     let (submitted, _subscription) = observe_submitted_draw(&mut cx, window)?;
     let request = RequestFrameOptions {
         require_presentation: true,
@@ -580,11 +593,11 @@ impl Render for ReplacingImage {
 }
 
 fn replacement_window(
-    cx: &mut HeadlessAppContext,
+    cx: &mut TestAppContext,
     current: Arc<RenderImage>,
     drop_first: bool,
 ) -> Result<WindowHandle<ReplacingImage>> {
-    let window = cx.open_window(size(px(48.), px(24.)), |_, cx| {
+    let window = cx.open_headless_window(size(px(48.), px(24.)), |_, cx| {
         cx.new(|_| ReplacingImage {
             current,
             retired: None,
@@ -592,19 +605,24 @@ fn replacement_window(
             reinsert: None,
         })
     })?;
-    cx.simulate_window_scale_factor_change(window.into(), 1.);
+    cx.platform()
+        .window(window.into())
+        .expect("open simulated window")
+        .simulate_scale_factor_change(1.);
     Ok(window)
 }
 
 #[test]
 fn eviction_during_paint_submits_all_ten_video_frames() -> Result<()> {
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_visual_tests::text_system()?,
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_visual_tests::text_system()?)
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
     let window = replacement_window(&mut cx, dedicated_image([0, 0, 255, 255]), true)?;
-    let native = cx.test_window(window.into());
+    let native = cx
+        .platform()
+        .window(window.into())
+        .expect("open simulated window");
     let (submitted, _subscription) = observe_submitted_draw(&mut cx, window)?;
     let request = RequestFrameOptions {
         require_presentation: true,
@@ -637,15 +655,17 @@ fn eviction_during_paint_submits_all_ten_video_frames() -> Result<()> {
 
 #[test]
 fn eviction_during_paint_keeps_alternating_canvas_pixels() -> Result<()> {
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_visual_tests::text_system()?,
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_visual_tests::text_system()?)
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
     let red = dedicated_image([0, 0, 255, 255]);
     let blue = dedicated_image([255, 0, 0, 255]);
     let window = replacement_window(&mut cx, red.clone(), false)?;
-    let native = cx.test_window(window.into());
+    let native = cx
+        .platform()
+        .window(window.into())
+        .expect("open simulated window");
     let (submitted, _subscription) = observe_submitted_draw(&mut cx, window)?;
     let request = RequestFrameOptions {
         require_presentation: true,
@@ -682,17 +702,19 @@ fn eviction_during_paint_keeps_alternating_canvas_pixels() -> Result<()> {
 
 #[test]
 fn eviction_during_paint_rejects_a_reinserted_tile_and_recovers() -> Result<()> {
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_visual_tests::text_system()?,
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_visual_tests::text_system()?)
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
     let green = dedicated_image([0, 255, 0, 255]);
     let red = dedicated_image([0, 0, 255, 255]);
     let mut blue = dedicated_image([255, 0, 0, 255]);
     Arc::get_mut(&mut blue).unwrap().id = red.id;
     let window = replacement_window(&mut cx, green.clone(), false)?;
-    let native = cx.test_window(window.into());
+    let native = cx
+        .platform()
+        .window(window.into())
+        .expect("open simulated window");
     let (submitted, _subscription) = observe_submitted_draw(&mut cx, window)?;
     let request = RequestFrameOptions {
         require_presentation: true,
@@ -717,8 +739,9 @@ fn eviction_during_paint_rejects_a_reinserted_tile_and_recovers() -> Result<()> 
     assert_ne!(stale_draw, original_draw);
     assert_eq!(submitted.get(), Some(original_draw));
     assert_eq!(
-        cx.capture_screenshot(window.into())
-            .unwrap_err()
+        window
+            .update(&mut cx, |_, window, _| window.render_to_image())?
+            .expect_err("stale tile must require a redraw")
             .to_string(),
         "redraw required after image eviction"
     );
@@ -753,14 +776,13 @@ fn offscreen_eviction_keeps_a_deferred_scene() -> Result<()> {
 }
 
 fn check_offscreen_eviction(defer: bool) -> Result<()> {
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_visual_tests::text_system()?,
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_visual_tests::text_system()?)
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
     let red = dedicated_image([0, 0, 255, 255]);
     let blue = dedicated_image([255, 0, 0, 255]);
-    let window = cx.open_window(size(px(48.), px(24.)), |_, cx| {
+    let window = cx.open_headless_window(size(px(48.), px(24.)), |_, cx| {
         let child = cx.new(|_| ImageTile {
             image: red,
             visible: Rc::new(Cell::new(true)),
@@ -770,8 +792,14 @@ fn check_offscreen_eviction(defer: bool) -> Result<()> {
             blue: Some(blue.clone()),
         })
     })?;
-    cx.simulate_window_scale_factor_change(window.into(), 1.);
-    let native = cx.test_window(window.into());
+    cx.platform()
+        .window(window.into())
+        .expect("open simulated window")
+        .simulate_scale_factor_change(1.);
+    let native = cx
+        .platform()
+        .window(window.into())
+        .expect("open simulated window");
     let (submitted, _subscription) = observe_submitted_draw(&mut cx, window)?;
     let request = RequestFrameOptions {
         require_presentation: true,
@@ -816,10 +844,13 @@ fn check_offscreen_eviction(defer: bool) -> Result<()> {
 }
 
 fn observe_submitted_draw<V: Render>(
-    cx: &mut HeadlessAppContext,
+    cx: &mut TestAppContext,
     window: WindowHandle<V>,
 ) -> Result<(Rc<Cell<Option<u64>>>, gpui::Subscription)> {
-    cx.test_window(window.into()).enable_frame_feedback();
+    cx.platform()
+        .window(window.into())
+        .expect("open simulated window")
+        .enable_frame_feedback();
     let submitted = Rc::new(Cell::new(None));
     let subscription = window.update(cx, |_, window, cx| {
         let submitted = submitted.clone();

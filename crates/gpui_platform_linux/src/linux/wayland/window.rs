@@ -1944,7 +1944,10 @@ mod deferred_frame_tests {
 
         // Deliver this Wayland window's frames, input and frame time to the GPUI window.
         window.callbacks.borrow_mut().request_frame = Some(Box::new({
-            let gpui_window = cx.test_window(view.into());
+            let gpui_window = cx
+                .platform()
+                .window(view.into())
+                .expect("open simulated window");
             let platform = platform.clone();
             move |options| {
                 gpui_window.set_frame_time(platform.frame_time());
@@ -1956,7 +1959,10 @@ mod deferred_frame_tests {
             }
         }));
         window.callbacks.borrow_mut().input = Some(Box::new({
-            let mut gpui_window = cx.test_window(view.into());
+            let gpui_window = cx
+                .platform()
+                .window(view.into())
+                .expect("open simulated window");
             move |input, _| {
                 gpui_window.set_frame_time(platform.frame_time());
                 gpui::DispatchEventResult {
@@ -1976,7 +1982,7 @@ mod deferred_frame_tests {
         run_frame(cx.executor().now());
         assert!(one_shot.borrow().is_empty());
 
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse("down").unwrap(),
             is_held: false,
@@ -1985,7 +1991,7 @@ mod deferred_frame_tests {
         assert_eq!(one_shot.borrow().last(), Some(&0.0));
         assert_eq!(spring.borrow().last(), Some(&px(0.0)));
 
-        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.advance_clock(Duration::from_millis(16));
         run_frame(cx.executor().now());
         let progress = *one_shot.borrow().last().unwrap();
         let position = *spring.borrow().last().unwrap();
@@ -2540,6 +2546,7 @@ impl WaylandWindowStatePtr {
             return;
         };
         request_frame_callback(RequestFrameOptions {
+            bypass_inactive_throttling: false,
             force_render,
             require_presentation,
             signal_at: signal_at.and_then(|at| PlatformFrameSignal::capture(|| at)),

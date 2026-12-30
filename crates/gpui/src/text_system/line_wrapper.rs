@@ -773,10 +773,7 @@ impl Boundary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Font, FontFeatures, FontStyle, FontWeight, NoopTextSystem, TestAppContext, TestDispatcher,
-        font,
-    };
+    use crate::{Font, FontFeatures, FontStyle, FontWeight, NoopTextSystem, TestAppContext, font};
     #[cfg(target_os = "macos")]
     use crate::{TextRun, WindowTextSystem, WrapBoundary};
 
@@ -815,8 +812,7 @@ mod tests {
     }
 
     fn build_wrapper() -> LineWrapper {
-        let dispatcher = TestDispatcher::new(0);
-        let cx = TestAppContext::build(dispatcher, None);
+        let cx = TestAppContext::single();
         let id = cx.text_system().resolve_font(&font("Lilex"));
         LineWrapper::new(
             id,

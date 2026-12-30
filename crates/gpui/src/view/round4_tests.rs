@@ -111,7 +111,7 @@ fn redraw_in_mouse_callback(cx: &mut TestAppContext, unmount: bool) {
         CachedRoot(parent)
     });
     cx.update_window(handle.into(), |_, window, cx| {
-        window.simulate_mouse_move(point(px(20.), px(20.)), cx);
+        window.dispatch_mouse_move(point(px(20.), px(20.)), cx);
         window.refresh();
         window.draw(cx);
         window.dispatch_event(mouse_down(20.), cx);
@@ -363,9 +363,9 @@ impl Render for LayoutHover {
 fn layout_hover_stays_put(cx: &mut TestAppContext, group: bool) {
     let handle = cx.add_window(|_, _| LayoutHover { group });
     cx.update_window(handle.into(), |_, window, cx| {
-        window.simulate_mouse_move(point(px(80.), px(80.)), cx);
+        window.dispatch_mouse_move(point(px(80.), px(80.)), cx);
         window.draw(cx);
-        window.simulate_mouse_move(point(px(20.), px(10.)), cx);
+        window.dispatch_mouse_move(point(px(20.), px(10.)), cx);
         let tops: Vec<_> = (0..8)
             .map(|_| {
                 window.refresh();
@@ -446,7 +446,7 @@ fn change_overlay(cx: &mut TestAppContext, initially_covered: bool) {
     });
     let parent = handle.update(cx, |root, _, _| root.0.entity_id()).unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
-        window.simulate_mouse_move(point(px(20.), px(20.)), cx);
+        window.dispatch_mouse_move(point(px(20.), px(20.)), cx);
         window.refresh();
         window.draw(cx);
         assert_eq!(white_at_pointer(window), !initially_covered);

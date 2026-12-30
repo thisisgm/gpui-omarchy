@@ -341,7 +341,7 @@ pub(crate) fn trim_heap() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TestDispatcher;
+    use crate::{TestRuntime, TestSchedulerConfig};
 
     const SECOND: Duration = Duration::from_secs(1);
 
@@ -501,7 +501,10 @@ mod tests {
 
     #[test]
     fn heap_trims_run_30_seconds_apart_even_if_their_threads_are_late() {
-        let executor = BackgroundExecutor::new(Arc::new(TestDispatcher::new(0)));
+        let runtime = TestRuntime::new(TestSchedulerConfig::with_seed(0));
+        let scheduler = runtime.scheduler();
+        let foreground = crate::ForegroundExecutor::from(scheduler.foreground());
+        let executor = foreground.background_executor();
         let start = executor.now();
         let heap = HeapTrim::default();
         let trims = Arc::new(Mutex::new(Vec::new()));
@@ -513,8 +516,8 @@ mod tests {
         };
         let run = |job| executor.spawn(job).detach();
         let at = |second| {
-            executor.advance_clock(start + SECOND * second - executor.now());
-            executor.run_until_parked();
+            scheduler.advance_clock(start + SECOND * second - executor.now());
+            scheduler.run();
         };
 
         // The first job finds no free thread for 5 s, and then waits its 2 s.

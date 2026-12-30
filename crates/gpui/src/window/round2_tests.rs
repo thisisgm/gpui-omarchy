@@ -165,7 +165,9 @@ fn round2_failed_present_dispatches_one_pointer_generation(cx: &mut TestAppConte
                 .update(cx, |_, window, _| window.set_layout_mirrored(false))
                 .unwrap();
         }
-        cx.skip_next_present(window.into());
+        cx.platform()
+            .expect_window(window.into())
+            .skip_next_present();
         redraw(cx, window);
         click(cx, window, point(px(290.), px(10.)));
     }
@@ -306,7 +308,9 @@ fn round2_inert_block_mouse_still_occludes(cx: &mut TestAppContext) {
     assert_eq!(covered_clicks.get(), 0);
     click(cx, window, exposed);
     assert_eq!(covered_clicks.get(), 1);
-    cx.skip_next_present(window.into());
+    cx.platform()
+        .expect_window(window.into())
+        .skip_next_present();
     redraw(cx, window);
     click(cx, window, covered);
     assert_eq!(covered_clicks.get(), 1);
@@ -709,6 +713,7 @@ fn round2_idle_host_replays_cached_view_and_memo_with_accesskit(cx: &mut TestApp
         assert_eq!(clicks.get(), if open { 1 } else { 2 });
     }
 
+    cx.run_frame();
     let after_close = (renders.get(), memo_renders.get());
     draw(cx, window);
     assert_eq!((renders.get(), memo_renders.get()), after_close);
@@ -718,7 +723,9 @@ fn round2_idle_host_replays_cached_view_and_memo_with_accesskit(cx: &mut TestApp
 #[gpui::test]
 fn round2_present_retry_does_not_sample_draw_phases_twice(cx: &mut TestAppContext) {
     let window = open(cx, |_, _| div().size_full().into_any_element());
-    cx.skip_next_present(window.into());
+    cx.platform()
+        .expect_window(window.into())
+        .skip_next_present();
     redraw(cx, window);
     cx.update_window(window.into(), |_, window, cx| {
         let failed = *window.frame_stage_samples().last().unwrap();
@@ -744,9 +751,8 @@ fn round2_active_pointer_sustain_does_not_count_as_idle(cx: &mut TestAppContext)
     use crate::{PlatformWindow, RequestFrameOptions, WindowOptions};
 
     let window = cx
-        .app
-        .borrow_mut()
-        .open_window_sync(WindowOptions::default(), |_, cx| {
+        .application_handle()
+        .open_window(WindowOptions::default(), |_, cx| {
             cx.new(|_| {
                 Surface(Box::new(|_, _| {
                     div()
@@ -757,7 +763,7 @@ fn round2_active_pointer_sustain_does_not_count_as_idle(cx: &mut TestAppContext)
             })
         })
         .unwrap();
-    let mut platform = cx.test_window(window.into());
+    let platform = cx.platform().expect_window(window.into());
     platform.enable_frame_feedback();
     platform.simulate_active_status_change(true);
     platform.simulate_frame_request(RequestFrameOptions::default());

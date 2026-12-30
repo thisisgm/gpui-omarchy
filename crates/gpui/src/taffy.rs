@@ -1698,7 +1698,7 @@ mod tests {
         });
         let root = window.root(cx).expect("window should have a root");
         let mut node_counts = Vec::new();
-        for _ in 0..20 {
+        for frame in 0..=20 {
             root.update(cx, |tree, cx| tree.churn_element_ids(cx));
             let node_count = cx
                 .update_window(window.into(), |_, window, cx| {
@@ -1706,7 +1706,9 @@ mod tests {
                     window.layout_node_count()
                 })
                 .expect("window should remain open");
-            node_counts.push(node_count);
+            if frame != 0 {
+                node_counts.push(node_count);
+            }
         }
         // Each frame's evicted nodes are kept for the next frame to reuse, and every node
         // a frame doesn't reuse is removed, so the tree stays the size of one frame.

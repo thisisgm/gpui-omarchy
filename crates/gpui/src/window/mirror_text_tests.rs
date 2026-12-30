@@ -3,8 +3,8 @@ use super::{Paint, Painted, frames};
 use crate::{
     AppContext as _, Bounds, ContentMask, DecorationRun, DevicePixels, Font, FontId, FontMetrics,
     FontRun, GlyphId, LineLayout, NoopTextSystem, Pixels, PlatformTextSystem, RenderGlyphParams,
-    SharedString, Size, TestAppContext, TestDispatcher, TextAlign, TextRenderingMode, TextRun,
-    UnderlineStyle, Window, black, font, point, px, red, size,
+    SharedString, Size, TestAppContext, TextAlign, TextRenderingMode, TextRun, UnderlineStyle,
+    Window, black, font, point, px, red, size,
 };
 use anyhow::Result;
 use std::{borrow::Cow, cell::Cell, rc::Rc, sync::Arc};
@@ -57,7 +57,10 @@ impl PlatformTextSystem for Glyphs {
 }
 
 pub(super) fn text_cx() -> TestAppContext {
-    TestAppContext::build_with_text_system(TestDispatcher::new(0), None, Arc::new(Glyphs))
+    TestAppContext::builder()
+        .with_seed(0)
+        .with_text_system(Arc::new(Glyphs))
+        .build()
 }
 
 pub(super) fn line(

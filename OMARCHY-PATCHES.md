@@ -1121,3 +1121,34 @@ release-note fragments and shader workflow edits are outside this port.
 The memory pressure path trims pooled record buffers with the same
 high-water policy as the frame projections. Full trim drops the spare pool.
 The scheduler and test context stay on the pre-5C-6 APIs.
+
+## Wave 5C-6 scheduler and application contexts
+
+The Linux scheduler still dispatches foreground work through calloop, grows
+the fork's existing cooperative worker pool on demand, and services delayed
+runnables on its timer thread. Timers now return `Timer`. Blocking work has a
+separate pool, and dedicated sessions keep local futures and their cancellation
+on their named thread. The scheduler keeps Linux thread priority and the
+fork's timed-wait lock-order regression. Scoped background execution was
+removed with upstream #482.
+
+This ports the Linux and shared portions of #352, #475, #480, #482, #768,
+#771, #804, #968, #972, #991, and #993. The scheduler uses the upstream
+`async-task` revision for `WeakWaker`, which is absent from crates.io 4.8.0.
+The WebAssembly thread package is excluded.
+
+Application configuration now builds the app at launch. Embedded callers use
+`ApplicationHandle` with scoped read and update access. `WindowContext` and
+`GlobalContext` carry the deprecated `VisualContext` and `BorrowAppContext`
+aliases. The embedded test harness uses a `TestAppContext` builder, owned
+visual contexts, and a deterministic scheduler session per app. Call
+`run_frame()` for one display tick or `run_until_parked_with_frame()` to
+drain tasks around it. `run_until_parked()` only drains tasks.
+
+This ports #888, #890, #893, #920, #921, #922, #925, #926, #931, #935, #936,
+#938, #957, #961, #963, #966, #995, and #1220. The simulated platform tracks
+input and placement and keeps the per-app credential store and queued
+one-shot failures. The test macro still cleans up sibling apps after a panic.
+Devtools and the visual catalog use the same headless test builder and keep
+the fork's text system, renderer selection, frame feedback, and memory
+reclamation hooks.

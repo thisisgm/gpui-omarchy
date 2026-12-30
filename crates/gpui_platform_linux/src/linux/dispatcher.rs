@@ -16,7 +16,7 @@ use std::{
 
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
-    profiler,
+    ThreadPriority, profiler,
 };
 
 enum TimerCommand {
@@ -302,11 +302,22 @@ impl PlatformDispatcher for LinuxDispatcher {
         }
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(move || {
-            set_realtime_priority();
-            f();
-        });
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        thread::Builder::new().name(name).spawn(move || {
+            match priority {
+                ThreadPriority::Normal
+                | ThreadPriority::UserInteractive
+                | ThreadPriority::Utility => {}
+                ThreadPriority::High => set_realtime_priority(),
+            }
+            body();
+        })?;
+        Ok(())
     }
 }
 

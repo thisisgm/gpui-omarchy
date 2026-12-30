@@ -151,11 +151,15 @@ fn d3_public_test_harness_draws_without_present(cx: &mut TestAppContext) {
 fn d4_press_on_retained_frame_then_retry(cx: &mut TestAppContext) {
     let (window, state) = slider_window(cx, Recapture::Paint, false);
     redraw(cx, window);
-    cx.skip_next_present(window.into());
+    cx.platform()
+        .expect_window(window.into())
+        .skip_next_present();
     redraw(cx, window);
     down(cx, window, INSIDE);
     assert!(state.dragging.get(), "press reached the retained slider");
-    cx.skip_next_present(window.into());
+    cx.platform()
+        .expect_window(window.into())
+        .skip_next_present();
     present(cx, window);
     move_pointer(cx, window, OUTSIDE);
     assert_eq!(
@@ -175,7 +179,9 @@ fn unpresented_press_then_failed_present(cx: &mut TestAppContext, recapture: Rec
     notify(cx, window);
     down(cx, window, INSIDE);
     assert!(state.dragging.get(), "press reached the unpresented slider");
-    cx.skip_next_present(window.into());
+    cx.platform()
+        .expect_window(window.into())
+        .skip_next_present();
     present(cx, window);
     move_pointer(cx, window, OUTSIDE);
     up(cx, window, OUTSIDE);
@@ -201,7 +207,9 @@ fn r5_unpresented_press_paint(cx: &mut TestAppContext) {
 fn retained_press_then_memo_retry(cx: &mut TestAppContext, recapture: Recapture) {
     let (window, state) = slider_window(cx, recapture, true);
     redraw(cx, window);
-    cx.skip_next_present(window.into());
+    cx.platform()
+        .expect_window(window.into())
+        .skip_next_present();
     cx.update_window(window.into(), |_, window, cx| {
         window.refresh();
         window.draw(cx);
@@ -290,7 +298,9 @@ fn d6_fuzz_drag_with_unpresented_draws(cx: &mut TestAppContext) {
         for turn in 0..moves {
             match random.next(4) {
                 0 => {
-                    cx.skip_next_present(window.into());
+                    cx.platform()
+                        .expect_window(window.into())
+                        .skip_next_present();
                     redraw(cx, window);
                 }
                 1 => redraw(cx, window),

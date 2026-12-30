@@ -2,7 +2,6 @@ use gpui::{App, Context, IntoElement, Render, TestAppContext, Window};
 use std::{
     cell::{Cell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind},
-    rc::Rc,
 };
 
 thread_local! {
@@ -43,12 +42,13 @@ fn observe_shutdown(cx: &mut App) {
 }
 
 fn retain_visual(cx: &mut TestAppContext) {
-    let weak = Rc::downgrade(&cx.app);
+    let app = cx.to_async();
     APPS_RELEASED.with(|apps| {
-        apps.borrow_mut()
-            .push(Box::new(move || weak.upgrade().is_none()))
+        apps.borrow_mut().push(Box::new(move || {
+            matches!(app.try_read(|_| ()), Err(gpui::AppAccessError::Released))
+        }))
     });
-    let executor = cx.foreground_executor.clone();
+    let executor = cx.foreground_executor().clone();
     cx.on_quit(move || {
         QUIT_HOOKS.with(|count| count.set(count.get() + 1));
         executor

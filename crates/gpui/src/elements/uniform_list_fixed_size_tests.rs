@@ -38,7 +38,7 @@ impl Render for TestList {
 
 #[gpui::test]
 fn fixed_item_size_matches_measured_layout(cx: &mut TestAppContext) {
-    let cx = cx.add_empty_window();
+    let mut cx = cx.add_empty_window();
 
     for count in [0, 1, 47, 1_000] {
         for offset in [0.0, 45.0, 20_000.0] {

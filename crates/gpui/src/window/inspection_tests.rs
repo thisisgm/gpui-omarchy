@@ -36,7 +36,7 @@ impl Render for Root {
     }
 }
 
-fn open(cx: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+fn open(cx: &mut TestAppContext) -> (Entity<Root>, VisualTestContext) {
     cx.add_window_view(|_, cx| Root {
         leaves: ["first", "second"].map(|name| cx.new(|_| Leaf(name))),
     })
@@ -48,26 +48,26 @@ fn stats(cx: &mut VisualTestContext) -> FrameCacheStats {
 
 fn draw(cx: &mut VisualTestContext, change: impl FnOnce(&mut Window, &mut App)) {
     cx.update(change);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 }
 
 #[crate::test]
 fn each_frame_counts_the_cached_views_it_reused(cx: &mut TestAppContext) {
-    let (root, cx) = open(cx);
-    draw(cx, |window, _| window.refresh());
-    assert_eq!(stats(cx), FrameCacheStats { hits: 0, misses: 2 });
+    let (root, mut cx) = open(cx);
+    draw(&mut cx, |window, _| window.refresh());
+    assert_eq!(stats(&mut cx), FrameCacheStats { hits: 0, misses: 2 });
 
     let first = cx.read_entity(&root, |root, _| root.leaves[0].clone());
-    draw(cx, |_, cx| first.update(cx, |_, cx| cx.notify()));
-    assert_eq!(stats(cx), FrameCacheStats { hits: 1, misses: 1 });
+    draw(&mut cx, |_, cx| first.update(cx, |_, cx| cx.notify()));
+    assert_eq!(stats(&mut cx), FrameCacheStats { hits: 1, misses: 1 });
 
-    draw(cx, |_, cx| root.update(cx, |_, cx| cx.notify()));
-    assert_eq!(stats(cx), FrameCacheStats { hits: 2, misses: 0 });
+    draw(&mut cx, |_, cx| root.update(cx, |_, cx| cx.notify()));
+    assert_eq!(stats(&mut cx), FrameCacheStats { hits: 2, misses: 0 });
 
-    draw(cx, |window, _| window.set_a11y_inspected(true));
-    draw(cx, |_, cx| root.update(cx, |_, cx| cx.notify()));
+    draw(&mut cx, |window, _| window.set_a11y_inspected(true));
+    draw(&mut cx, |_, cx| root.update(cx, |_, cx| cx.notify()));
     assert_eq!(
-        stats(cx),
+        stats(&mut cx),
         FrameCacheStats { hits: 2, misses: 0 },
         "inspection reuses the accessibility nodes of cached views"
     );
@@ -75,7 +75,7 @@ fn each_frame_counts_the_cached_views_it_reused(cx: &mut TestAppContext) {
 
 #[crate::test]
 fn a_rolled_back_prepaint_counts_no_views(cx: &mut TestAppContext) {
-    let (root, cx) = open(cx);
+    let (root, mut cx) = open(cx);
     let leaf = cx.read_entity(&root, |root, _| root.leaves[0].clone());
     cx.draw(point(px(0.), px(0.)), size(px(50.), px(50.)), |_, _| {
         crate::canvas(
@@ -100,7 +100,7 @@ fn a_rolled_back_prepaint_counts_no_views(cx: &mut TestAppContext) {
 
 #[crate::test]
 fn the_rendered_frame_can_be_inspected(cx: &mut TestAppContext) {
-    let (root, cx) = open(cx);
+    let (root, mut cx) = open(cx);
     let first = Bounds::new(point(px(0.), px(0.)), size(px(30.), px(20.)));
     let second = Bounds::new(point(px(30.), px(0.)), size(px(30.), px(20.)));
     // The second frame is replayed from the view cache.
@@ -118,15 +118,15 @@ fn the_rendered_frame_can_be_inspected(cx: &mut TestAppContext) {
             assert_eq!(quads.len(), 2);
             assert!(quads.iter().all(|quad| quad.background == red().into()));
         });
-        draw(cx, |_, cx| root.update(cx, |_, cx| cx.notify()));
+        draw(&mut cx, |_, cx| root.update(cx, |_, cx| cx.notify()));
     }
 }
 
 #[crate::test]
 fn the_accessibility_tree_is_built_for_inspection_only_on_request(cx: &mut TestAppContext) {
-    let (_, cx) = open(cx);
+    let (_, mut cx) = open(cx);
     let window = cx.update(|window, _| window.window_handle());
-    draw(cx, |window, _| {
+    draw(&mut cx, |window, _| {
         assert!(!window.is_a11y_active());
         assert!(window.last_a11y_update().is_none());
         window.set_a11y_inspected(true);
@@ -152,18 +152,18 @@ fn the_accessibility_tree_is_built_for_inspection_only_on_request(cx: &mut TestA
         }
         assert!(update.node_info(super::a11y::ROOT_NODE_ID).is_none());
     });
-    assert_eq!(cx.test_window(window).a11y_tree_updates(), 0);
+    assert_eq!(cx.platform().expect_window(window).a11y_tree_updates(), 0);
 
     cx.update(|window, _| window.a11y.set_active_for_test(true));
-    draw(cx, |window, _| window.refresh());
+    draw(&mut cx, |window, _| window.refresh());
     assert_eq!(
-        cx.test_window(window).a11y_tree_updates(),
+        cx.platform().expect_window(window).a11y_tree_updates(),
         1,
         "the platform asked for the tree"
     );
 
     cx.update(|window, _| window.a11y.set_active_for_test(false));
-    draw(cx, |window, _| window.set_a11y_inspected(false));
+    draw(&mut cx, |window, _| window.set_a11y_inspected(false));
     cx.update(|window, _| assert!(!window.is_a11y_active()));
 }
 
@@ -179,7 +179,7 @@ impl Render for Parent {
 
 #[crate::test]
 fn view_names_are_kept_only_for_the_tree_drawn_last(cx: &mut TestAppContext) {
-    let (parent, cx) = cx.add_window_view(|_, cx| Parent {
+    let (parent, mut cx) = cx.add_window_view(|_, cx| Parent {
         child: cx.new(|_| Leaf("child")),
     });
     let names_after_replacing_the_child = |cx: &mut VisualTestContext| {
@@ -194,14 +194,14 @@ fn view_names_are_kept_only_for_the_tree_drawn_last(cx: &mut TestAppContext) {
         cx.update(|window, _| window.a11y.view_type_names.len())
     };
     assert_eq!(
-        names_after_replacing_the_child(cx),
+        names_after_replacing_the_child(&mut cx),
         0,
         "no tree needs the names"
     );
     for _ in 0..2 {
-        draw(cx, |window, _| window.set_a11y_inspected(true));
+        draw(&mut cx, |window, _| window.set_a11y_inspected(true));
         assert_eq!(
-            names_after_replacing_the_child(cx),
+            names_after_replacing_the_child(&mut cx),
             2,
             "the parent and its child"
         );
@@ -217,9 +217,9 @@ fn view_names_are_kept_only_for_the_tree_drawn_last(cx: &mut TestAppContext) {
             assert!(view.is_some_and(|view| view.ends_with("Leaf")), "{view:?}");
         });
 
-        draw(cx, |window, _| window.set_a11y_inspected(false));
+        draw(&mut cx, |window, _| window.set_a11y_inspected(false));
         assert_eq!(
-            names_after_replacing_the_child(cx),
+            names_after_replacing_the_child(&mut cx),
             2,
             "nothing is added without a tree"
         );
@@ -247,12 +247,12 @@ fn painted_texts(cx: &mut VisualTestContext) -> Vec<crate::PaintedText> {
 
 #[crate::test]
 fn painted_text_is_recorded_only_for_inspection(cx: &mut TestAppContext) {
-    let (_, cx) = cx.add_window_view(|_, _| Label);
-    draw(cx, |window, _| window.refresh());
-    assert!(painted_texts(cx).is_empty());
+    let (_, mut cx) = cx.add_window_view(|_, _| Label);
+    draw(&mut cx, |window, _| window.refresh());
+    assert!(painted_texts(&mut cx).is_empty());
 
-    draw(cx, |window, _| window.set_a11y_inspected(true));
-    let texts = painted_texts(cx);
+    draw(&mut cx, |window, _| window.set_a11y_inspected(true));
+    let texts = painted_texts(&mut cx);
     let [text] = texts.as_slice() else {
         panic!("one text was painted, not {texts:?}");
     };
@@ -271,8 +271,8 @@ fn painted_text_is_recorded_only_for_inspection(cx: &mut TestAppContext) {
         Bounds::new(point(px(0.), px(0.)), size(px(60.), px(100.)))
     );
 
-    draw(cx, |window, _| window.set_a11y_inspected(false));
-    assert!(painted_texts(cx).is_empty());
+    draw(&mut cx, |window, _| window.set_a11y_inspected(false));
+    assert!(painted_texts(&mut cx).is_empty());
 }
 
 /// A line with its string and a bare layout, which has none.
@@ -310,9 +310,9 @@ impl Render for Lines {
 #[crate::test]
 fn a_layout_without_its_string_changes_no_other_text(cx: &mut TestAppContext) {
     for bare_first in [true, false] {
-        let (_, cx) = cx.add_window_view(|_, _| Lines { bare_first });
-        draw(cx, |window, _| window.set_a11y_inspected(true));
-        let texts = painted_texts(cx);
+        let (_, mut cx) = cx.add_window_view(|_, _| Lines { bare_first });
+        draw(&mut cx, |window, _| window.set_a11y_inspected(true));
+        let texts = painted_texts(&mut cx);
         let [label] = texts.as_slice() else {
             panic!("one text has a string, not {texts:?}");
         };
@@ -327,11 +327,11 @@ fn a_layout_without_its_string_changes_no_other_text(cx: &mut TestAppContext) {
 
 #[crate::test]
 fn painted_text_is_where_a_mirrored_window_paints_it(cx: &mut TestAppContext) {
-    let (_, cx) = cx.add_window_view(|_, _| Label);
-    draw(cx, |window, _| window.set_a11y_inspected(true));
-    let plain = painted_texts(cx).remove(0);
-    draw(cx, |window, _| window.set_layout_mirrored(true));
-    let mirrored = painted_texts(cx).remove(0);
+    let (_, mut cx) = cx.add_window_view(|_, _| Label);
+    draw(&mut cx, |window, _| window.set_a11y_inspected(true));
+    let plain = painted_texts(&mut cx).remove(0);
+    draw(&mut cx, |window, _| window.set_layout_mirrored(true));
+    let mirrored = painted_texts(&mut cx).remove(0);
 
     let width = cx.update(|window, _| window.viewport_size().width);
     let reflect = |bounds: Bounds<Pixels>| {
@@ -365,8 +365,8 @@ fn an_accessibility_action_reaches_its_node(cx: &mut TestAppContext) {
         }
     }
 
-    let (counter, cx) = cx.add_window_view(|_, _| Counter(0));
-    draw(cx, |window, _| window.set_a11y_inspected(true));
+    let (counter, mut cx) = cx.add_window_view(|_, _| Counter(0));
+    draw(&mut cx, |window, _| window.set_a11y_inspected(true));
     let node = cx.update(|window, _| {
         let update = window.last_a11y_update().expect("the tree was built");
         let button = update
@@ -377,7 +377,7 @@ fn an_accessibility_action_reaches_its_node(cx: &mut TestAppContext) {
         button.expect("the tree has the button").0
     });
     for (target_node, count) in [(node, 1), (accesskit::NodeId(node.0 ^ 1), 1), (node, 2)] {
-        draw(cx, |window, cx| {
+        draw(&mut cx, |window, cx| {
             window.perform_a11y_action(
                 accesskit::ActionRequest {
                     action: accesskit::Action::Click,
@@ -394,17 +394,17 @@ fn an_accessibility_action_reaches_its_node(cx: &mut TestAppContext) {
 
 #[crate::test]
 fn each_frame_has_its_own_id(cx: &mut TestAppContext) {
-    let (_, cx) = open(cx);
+    let (_, mut cx) = open(cx);
     let first = cx.update(|window, _| window.rendered_frame_id());
-    draw(cx, |_, _| {});
+    draw(&mut cx, |_, _| {});
     assert_eq!(cx.update(|window, _| window.rendered_frame_id()), first);
-    draw(cx, |window, _| window.refresh());
+    draw(&mut cx, |window, _| window.refresh());
     assert!(cx.update(|window, _| window.rendered_frame_id()) > first);
 }
 
 #[crate::test]
 fn primitives_without_a_finite_place_are_recorded(cx: &mut TestAppContext) {
-    let (_, cx) = open(cx);
+    let (_, mut cx) = open(cx);
     let paint = |cx: &mut VisualTestContext, x: f32| {
         cx.draw(
             point(px(0.), px(0.)),
@@ -424,6 +424,6 @@ fn primitives_without_a_finite_place_are_recorded(cx: &mut TestAppContext) {
             },
         );
     };
-    paint(cx, 1.);
-    paint(cx, f32::NAN);
+    paint(&mut cx, 1.);
+    paint(&mut cx, f32::NAN);
 }

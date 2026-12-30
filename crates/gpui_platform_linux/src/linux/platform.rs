@@ -165,11 +165,11 @@ impl LinuxCommon {
 
         let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
 
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(dispatcher);
 
         let common = LinuxCommon {
-            background_executor,
-            foreground_executor: ForegroundExecutor::new(dispatcher),
+            background_executor: foreground_executor.background_executor(),
+            foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
             auto_hide_scrollbars: false,
@@ -716,10 +716,6 @@ impl Platform for LinuxPlatform {
         }
     }
 
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.with_common(|common| common.background_executor.clone())
-    }
-
     fn foreground_executor(&self) -> ForegroundExecutor {
         self.with_common(|common| common.foreground_executor.clone())
     }
@@ -773,7 +769,7 @@ impl Platform for LinuxPlatform {
 
     #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
-        let executor = self.background_executor();
+        let executor = self.foreground_executor().background_executor();
         let (guard_tx, guard_rx) = oneshot::channel();
         executor
             .spawn({
@@ -969,8 +965,10 @@ impl Platform for LinuxPlatform {
         #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
         let identifier = self.connection.borrow().window_identifier();
         #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
-        let directory =
-            portal_starting_directory(options.starting_directory, &self.background_executor());
+        let directory = portal_starting_directory(
+            options.starting_directory,
+            &self.foreground_executor().background_executor(),
+        );
 
         #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
         self.foreground_executor()
@@ -1098,7 +1096,8 @@ impl Platform for LinuxPlatform {
     fn open_with_system(&self, path: &Path) {
         let path = path.to_owned();
         let environment = self.connection.borrow().graphical_environment();
-        self.background_executor()
+        self.foreground_executor()
+            .background_executor()
             .spawn(async move {
                 let mut command = new_std_command("xdg-open");
                 command.arg(path);
@@ -1228,60 +1227,66 @@ impl Platform for LinuxPlatform {
         let key = key.to_string();
         let username = username.to_string();
         let password = password.to_vec();
-        self.background_executor().spawn(async move {
-            let keyring = oo7::Keyring::new().await?;
-            keyring.unlock().await?;
-            keyring
-                .create_item(
-                    &key,
-                    &[(CREDENTIAL_KEY_ATTRIBUTE, &key), ("username", &username)],
-                    password,
-                    true,
-                )
-                .await?;
-            Ok(())
-        })
+        self.foreground_executor()
+            .background_executor()
+            .spawn(async move {
+                let keyring = oo7::Keyring::new().await?;
+                keyring.unlock().await?;
+                keyring
+                    .create_item(
+                        &key,
+                        &[(CREDENTIAL_KEY_ATTRIBUTE, &key), ("username", &username)],
+                        password,
+                        true,
+                    )
+                    .await?;
+                Ok(())
+            })
     }
 
     #[cfg(feature = "credentials")]
     fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         let key = key.to_string();
-        self.background_executor().spawn(async move {
-            let keyring = oo7::Keyring::new().await?;
-            keyring.unlock().await?;
+        self.foreground_executor()
+            .background_executor()
+            .spawn(async move {
+                let keyring = oo7::Keyring::new().await?;
+                keyring.unlock().await?;
 
-            let items = keyring
-                .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
-                .await?;
-            let Some(item) = items.first() else {
-                return Ok(None);
-            };
-            let attributes = item.attributes().await?;
-            let username = attributes
-                .get("username")
-                .context("Cannot find username in stored credentials")?;
-            item.unlock().await?;
-            let secret = item.secret().await?;
-            Ok(Some((username.to_string(), secret.to_vec())))
-        })
+                let items = keyring
+                    .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
+                    .await?;
+                let Some(item) = items.first() else {
+                    return Ok(None);
+                };
+                let attributes = item.attributes().await?;
+                let username = attributes
+                    .get("username")
+                    .context("Cannot find username in stored credentials")?;
+                item.unlock().await?;
+                let secret = item.secret().await?;
+                Ok(Some((username.to_string(), secret.to_vec())))
+            })
     }
 
     #[cfg(feature = "credentials")]
     fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
         let key = key.to_string();
-        self.background_executor().spawn(async move {
-            let keyring = oo7::Keyring::new().await?;
-            keyring.unlock().await?;
+        self.foreground_executor()
+            .background_executor()
+            .spawn(async move {
+                let keyring = oo7::Keyring::new().await?;
+                keyring.unlock().await?;
 
-            let items = keyring
-                .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
-                .await?;
-            if let Some(item) = items.first() {
-                item.delete().await?;
-            }
+                let items = keyring
+                    .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
+                    .await?;
+                if let Some(item) = items.first() {
+                    item.delete().await?;
+                }
 
-            Ok(())
-        })
+                Ok(())
+            })
     }
 
     fn window_appearance(&self) -> WindowAppearance {
@@ -2674,7 +2679,7 @@ mod tests {
             let released = Arc::new(AtomicUsize::new(0));
             let (guard_tx, guard_rx) = oneshot::channel();
             assert!(guard_tx.send(Ok(release_guard(released.clone()))).is_ok());
-            let guard = await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+            let guard = await_idle_sleep_prevention(guard_rx, cx.background_executor())
                 .await
                 .expect("acquisition should succeed");
 
@@ -2688,7 +2693,7 @@ mod tests {
             let (guard_tx, guard_rx) = oneshot::channel::<Result<ActivityGuard>>();
             assert!(guard_tx.send(Err(anyhow!("inhibition rejected"))).is_ok());
             assert_eq!(
-                await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+                await_idle_sleep_prevention(guard_rx, cx.background_executor())
                     .await
                     .err()
                     .expect("acquisition should fail")
@@ -2702,7 +2707,7 @@ mod tests {
             let (guard_tx, guard_rx) = oneshot::channel::<Result<ActivityGuard>>();
             drop(guard_tx);
             assert_eq!(
-                await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+                await_idle_sleep_prevention(guard_rx, cx.background_executor())
                     .await
                     .err()
                     .expect("acquisition should fail")
@@ -2715,15 +2720,15 @@ mod tests {
         async fn late_guard_after_timeout_is_released(cx: &mut TestAppContext) {
             let released = Arc::new(AtomicUsize::new(0));
             let (guard_tx, guard_rx) = oneshot::channel();
-            let task = cx.background_executor.spawn({
-                let executor = cx.background_executor.clone();
+            let task = cx.background_executor().spawn({
+                let executor = cx.executor();
                 async move { await_idle_sleep_prevention(guard_rx, &executor).await }
             });
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(9));
+            cx.advance_clock(Duration::from_secs(9));
             cx.run_until_parked();
             assert!(!guard_tx.is_canceled());
-            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.advance_clock(Duration::from_secs(1));
             assert_eq!(
                 task.await
                     .err()

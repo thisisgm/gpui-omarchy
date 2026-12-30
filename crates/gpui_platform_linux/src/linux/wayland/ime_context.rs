@@ -476,7 +476,7 @@ mod tests {
     {
         use gpui::AppContext as _;
 
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let (field, mut handler) = window.update(|window, cx| {
             let mut fixture = FakeField::new("abcd", 1..3);
             fixture.reversed = true;

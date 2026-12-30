@@ -1,12 +1,12 @@
 #![cfg(feature = "test-support")]
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{cell::Cell, rc::Rc};
 
 use anyhow::Result;
 use gpui::{
-    AppContext as _, Context, HeadlessAppContext, InteractiveElement as _, IntoElement, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PlatformInput,
-    PresentTransform, Render, Role, StatefulInteractiveElement as _, Styled as _,
+    AppContext as _, Context, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PlatformInput,
+    PresentTransform, Render, Role, StatefulInteractiveElement as _, Styled as _, TestAppContext,
     TextRenderingMode, Window, div, point, present_transform, px, rgb, size,
 };
 use image::RgbaImage;
@@ -17,12 +17,11 @@ fn fade_font() -> gpui::Font {
     font
 }
 
-fn app() -> Result<HeadlessAppContext> {
-    Ok(HeadlessAppContext::with_platform(
-        gpui_visual_tests::text_system()?,
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    ))
+fn app() -> Result<TestAppContext> {
+    Ok(TestAppContext::builder()
+        .with_text_system(gpui_visual_tests::text_system()?)
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build())
 }
 
 #[derive(Clone, Copy)]
@@ -70,13 +69,19 @@ impl Render for FadeLabel {
 
 fn fade_image(label: FadeLabel, mode: TextRenderingMode) -> Result<RgbaImage> {
     let mut cx = app()?;
-    let window = cx.open_window(size(px(176.), px(60.)), |window, cx| {
+    let window = cx.open_headless_window(size(px(176.), px(60.)), |window, cx| {
         window.set_a11y_inspected(true);
         cx.set_text_rendering_mode(mode);
         cx.new(|_| label)
     })?;
-    cx.simulate_window_scale_factor_change(window.into(), 1.);
-    cx.simulate_window_subpixel_rendering_support(window.into(), true);
+    cx.platform()
+        .window(window.into())
+        .expect("open simulated window")
+        .simulate_scale_factor_change(1.);
+    cx.platform()
+        .window(window.into())
+        .expect("open simulated window")
+        .simulate_subpixel_rendering_support(true);
     cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
     let image = cx.capture_screenshot(window.into())?.into_rgba();
     cx.update_window(window.into(), |_, window, _| {
@@ -221,8 +226,11 @@ impl Render for Pill {
 #[test]
 fn wave4b2a_cap_height_centers_capitals_in_a_fixed_line() -> Result<()> {
     let mut cx = app()?;
-    let window = cx.open_window(size(px(180.), px(40.)), |_, cx| cx.new(|_| Pill))?;
-    cx.simulate_window_scale_factor_change(window.into(), 1.);
+    let window = cx.open_headless_window(size(px(180.), px(40.)), |_, cx| cx.new(|_| Pill))?;
+    cx.platform()
+        .window(window.into())
+        .expect("open simulated window")
+        .simulate_scale_factor_change(1.);
     cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
     let image = cx.capture_screenshot(window.into())?.into_rgba();
     let center = |x| {
@@ -299,7 +307,7 @@ fn wave4b2a_present_pixels_pointer_and_accesskit_share_bounds() -> Result<()> {
         let scales = Rc::new(Cell::new((0.25, 2.)));
         let last_click = Rc::new(Cell::new(None));
         let last_move = Rc::new(Cell::new(None));
-        let window = cx.open_window(size(px(160.), px(80.)), |window, cx| {
+        let window = cx.open_headless_window(size(px(160.), px(80.)), |window, cx| {
             window.set_a11y_inspected(true);
             cx.new(|_| PresentedBox {
                 scales: scales.clone(),
@@ -308,7 +316,10 @@ fn wave4b2a_present_pixels_pointer_and_accesskit_share_bounds() -> Result<()> {
                 last_move: last_move.clone(),
             })
         })?;
-        cx.simulate_window_scale_factor_change(window.into(), 1.);
+        cx.platform()
+            .window(window.into())
+            .expect("open simulated window")
+            .simulate_scale_factor_change(1.);
         cx.update_window(window.into(), |_, window, cx| window.draw(cx))?;
         let image = cx.capture_screenshot(window.into())?.into_rgba();
         let blue = |x, y| image.get_pixel(x, y).0 == [0x30, 0x80, 0xc0, 255];
@@ -440,7 +451,7 @@ fn wave4b2a_cached_subtrees_rebuild_when_the_presentation_changes() -> Result<()
 
     let mut cx = app()?;
     let scale = Rc::new(Cell::new(0.5));
-    let window = cx.open_window(size(px(100.), px(60.)), |_, cx| {
+    let window = cx.open_headless_window(size(px(100.), px(60.)), |_, cx| {
         let fill = cx.new(|_| CachedFill);
         let presentation = cx.new(|_| CachedPresentation {
             scale: scale.clone(),
@@ -448,8 +459,11 @@ fn wave4b2a_cached_subtrees_rebuild_when_the_presentation_changes() -> Result<()
         });
         cx.new(|_| Host(presentation))
     })?;
-    cx.simulate_window_scale_factor_change(window.into(), 1.);
-    let sample = |scale_factor, expected, cx: &mut HeadlessAppContext| -> Result<()> {
+    cx.platform()
+        .window(window.into())
+        .expect("open simulated window")
+        .simulate_scale_factor_change(1.);
+    let sample = |scale_factor, expected, cx: &mut TestAppContext| -> Result<()> {
         scale.set(scale_factor);
         cx.update_window(window.into(), |_, window, cx| {
             window.draw(cx);

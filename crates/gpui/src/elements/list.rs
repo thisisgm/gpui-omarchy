@@ -2238,7 +2238,7 @@ mod test {
         let state = ListState::new(0, gpui::ListAlignment::Top, px(0.));
         state.splice_with_headers(0..0, (0..9).map(|index| (None, index == 1 || index == 4)));
         let clicked = Rc::new(Cell::new(None));
-        let (_, cx) = cx.add_window_view(|window, _| {
+        let (_, mut cx) = cx.add_window_view(|window, _| {
             window.set_a11y_inspected(true);
             Sections {
                 state: state.clone(),
@@ -2257,7 +2257,7 @@ mod test {
                 window.draw(cx);
             });
         };
-        show(2, 2., cx);
+        show(2, 2., &mut cx);
         assert_eq!(state.sticky_header_for_scroll(), Some((1, px(0.))));
         cx.simulate_click(point(px(5.), px(3.)), gpui::Modifiers::default());
         assert_eq!(clicked.get(), Some(1));
@@ -2280,22 +2280,22 @@ mod test {
         });
         assert_eq!(state.bounds_for_item(2).unwrap().top(), px(20.));
 
-        show(3, 8., cx);
+        show(3, 8., &mut cx);
         assert_eq!(state.sticky_header_for_scroll(), Some((1, px(-8.))));
         cx.simulate_click(point(px(5.), px(3.)), gpui::Modifiers::default());
         assert_eq!(clicked.get(), Some(1));
-        show(4, 0., cx);
+        show(4, 0., &mut cx);
         assert_eq!(state.sticky_header_for_scroll(), Some((4, px(0.))));
         cx.simulate_click(point(px(5.), px(25.)), gpui::Modifiers::default());
         assert_eq!(clicked.get(), Some(4));
         state.splice(4..5, 0);
-        show(4, 3., cx);
+        show(4, 3., &mut cx);
         assert_eq!(state.sticky_header_for_scroll(), Some((1, px(0.))));
     }
 
     #[gpui::test]
     fn test_autoscroll_above_item_top_renders_items_above(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.));
         state.scroll_to(gpui::ListOffset {
@@ -2348,7 +2348,7 @@ mod test {
 
     #[gpui::test]
     fn test_reset_after_paint_before_scroll(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.));
 
@@ -2391,7 +2391,7 @@ mod test {
 
     #[gpui::test]
     fn test_scroll_by_positive_and_negative_distance(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.));
 
@@ -2436,7 +2436,7 @@ mod test {
 
     #[gpui::test]
     fn test_list_applies_scroll_events_in_order_between_paints(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
         let pixels = |dy| ScrollDelta::Pixels(point(px(0.), px(dy)));
 
@@ -2468,17 +2468,17 @@ mod test {
 
     #[gpui::test]
     fn test_scroll_handler_range_stops_at_last_row_above_bottom_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
         let events = record_scroll_ranges(&state);
-        draw_painted_list(&state, [0., 20.], |_| 20., cx);
+        draw_painted_list(&state, [0., 20.], |_| 20., &mut cx);
         for (dy, expected) in [(-120., 6..10), (20., 5..10), (-20., 6..10)] {
-            simulate_scroll(dy, cx);
+            simulate_scroll(dy, &mut cx);
             let (range, count) = events.take().unwrap();
             assert_eq!(range, expected);
             assert!(range.end <= count);
         }
-        let painted = draw_painted_list(&state, [0., 20.], |_| 20., cx);
+        let painted = draw_painted_list(&state, [0., 20.], |_| 20., &mut cx);
         assert_eq!(painted_rows(&painted), [6, 7, 8, 9]);
     }
 
@@ -2514,12 +2514,12 @@ mod test {
 
     #[gpui::test]
     fn test_scroll_handler_range_far_down_uniform_list(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
             for (padding, end) in [([32., 0.], 1_048_578), ([99., 0.], 1_048_577)] {
-                let state = far_uniform_list(alignment, padding, |_| 64., cx);
+                let state = far_uniform_list(alignment, padding, |_| 64., &mut cx);
                 state.scroll_to(list_offset(1_048_575, 0.));
-                assert_next_row_range(&state, padding, |_| 64., 1_048_576..end, cx);
+                assert_next_row_range(&state, padding, |_| 64., 1_048_576..end, &mut cx);
             }
         }
     }
@@ -2549,18 +2549,18 @@ mod test {
     /// The sum of these row heights does not fit in an `f32`.
     #[gpui::test]
     fn test_scroll_handler_range_at_far_bottom_with_rounded_heights(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
             for padding in [[0., 0.], [32., 0.], [0., 32.], [32., 32.], [99., 0.]] {
-                let state = far_uniform_list(alignment, padding, |_| 20.5, cx);
+                let state = far_uniform_list(alignment, padding, |_| 20.5, &mut cx);
                 let events = record_scroll_ranges(&state);
                 state.scroll_to(list_offset(1_048_560, 0.));
-                draw_painted_list(&state, padding, |_| 20.5, cx);
+                draw_painted_list(&state, padding, |_| 20.5, &mut cx);
                 // The 1 px steps leave the bottom and return to it.
                 for dy in [-90., -1000., 1., -1., 30., -7.5, -1000., 50.] {
-                    simulate_scroll(dy, cx);
+                    simulate_scroll(dy, &mut cx);
                     let (range, _) = events.take().unwrap();
-                    let painted = draw_painted_list(&state, padding, |_| 20.5, cx);
+                    let painted = draw_painted_list(&state, padding, |_| 20.5, &mut cx);
                     assert_eq!(
                         range.collect::<Vec<_>>(),
                         painted_rows(&painted),
@@ -2579,15 +2579,15 @@ mod test {
 
     #[gpui::test]
     fn test_scrollbar_drag_keeps_ragged_far_tail_unclipped(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         for dragged in [false, true] {
             let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
-            draw_painted_list(&state, [0.; 2], ragged_far_height, cx);
+            draw_painted_list(&state, [0.; 2], ragged_far_height, &mut cx);
             state.reset_with_uniform_height(1_048_580, px(64.));
             state.scroll_to(list_offset(1_048_577, 0.));
-            draw_painted_list(&state, [0.; 2], ragged_far_height, cx);
+            draw_painted_list(&state, [0.; 2], ragged_far_height, &mut cx);
             move_scrollbar_to_end(&state, dragged);
-            let painted = draw_painted_list(&state, [0.; 2], ragged_far_height, cx);
+            let painted = draw_painted_list(&state, [0.; 2], ragged_far_height, &mut cx);
             assert_eq!(
                 painted_rows(&painted),
                 [1_048_576, 1_048_577, 1_048_578, 1_048_579],
@@ -2600,11 +2600,11 @@ mod test {
 
     #[gpui::test]
     fn test_scrollbar_drag_keeps_padded_far_list_unclipped(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         for dragged in [false, true] {
-            let state = far_uniform_list(crate::ListAlignment::Top, [31., 0.], |_| 64., cx);
+            let state = far_uniform_list(crate::ListAlignment::Top, [31., 0.], |_| 64., &mut cx);
             move_scrollbar_to_end(&state, dragged);
-            let painted = draw_painted_list(&state, [31., 0.], |_| 64., cx);
+            let painted = draw_painted_list(&state, [31., 0.], |_| 64., &mut cx);
             assert_eq!(painted.last().unwrap().2, px(100.), "dragged {dragged}");
             assert_eq!(state.is_scrolled_to_end(), Some(true), "dragged {dragged}");
         }
@@ -2612,17 +2612,17 @@ mod test {
 
     #[gpui::test]
     fn test_scroll_handler_range_includes_leading_rows_without_height(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let height = |ix| if ix == 0 { 0. } else { 20. };
         for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
             for count in [3, 10] {
                 let state = ListState::new(count, alignment, px(200.));
                 let events = record_scroll_ranges(&state);
-                draw_painted_list(&state, [20., 0.], height, cx);
+                draw_painted_list(&state, [20., 0.], height, &mut cx);
                 for dy in [-10., 300., -300.] {
-                    simulate_scroll(dy, cx);
+                    simulate_scroll(dy, &mut cx);
                     let (range, _) = events.take().unwrap();
-                    let painted = draw_painted_list(&state, [20., 0.], height, cx);
+                    let painted = draw_painted_list(&state, [20., 0.], height, &mut cx);
                     assert_eq!(
                         range.collect::<Vec<_>>(),
                         painted_rows(&painted),
@@ -2636,7 +2636,7 @@ mod test {
     /// `offset_in_item` rounds to `f32`, so the way back can end just short of the bottom.
     #[gpui::test]
     fn test_returning_to_bottom_with_fractional_heights(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         for height in [|_| 33.3, |_| 20.1, |_| 17.7] {
             let state = ListState::new(50, crate::ListAlignment::Bottom, px(2000.));
             let at_end = Rc::new(Cell::new(false));
@@ -2644,11 +2644,11 @@ mod test {
                 let at_end = at_end.clone();
                 move |event, _, _| at_end.set(!event.is_scrolled)
             });
-            draw_painted_list(&state, [0.; 2], height, cx);
+            draw_painted_list(&state, [0.; 2], height, &mut cx);
             for dy in [10., 3.3, 0.7, 47.9] {
-                simulate_scroll(dy, cx);
+                simulate_scroll(dy, &mut cx);
                 assert!(!at_end.get());
-                simulate_scroll(-dy, cx);
+                simulate_scroll(-dy, &mut cx);
                 assert!(at_end.get(), "delta {dy}");
             }
         }
@@ -2663,17 +2663,17 @@ mod test {
             4 | 9 => 0.,
             _ => 20.,
         };
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
             for padding in [[0., 0.], [32., 0.], [0., 32.], [32., 32.], [99., 0.]] {
                 let state = ListState::new(40, alignment, px(400.));
                 let events = record_scroll_ranges(&state);
                 state.scroll_to(list_offset(1, 0.));
-                draw_painted_list(&state, padding, height, cx);
+                draw_painted_list(&state, padding, height, &mut cx);
                 for dy in [-20., -30., -90., 50.] {
-                    simulate_scroll(dy, cx);
+                    simulate_scroll(dy, &mut cx);
                     let (range, _) = events.take().unwrap();
-                    let painted = draw_painted_list(&state, padding, height, cx);
+                    let painted = draw_painted_list(&state, padding, height, &mut cx);
                     assert_eq!(
                         range.collect::<Vec<_>>(),
                         painted_rows(&painted),
@@ -2686,7 +2686,7 @@ mod test {
 
     #[gpui::test]
     fn test_reversing_at_bottom_before_paint_stops_following(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let state = ListState::new(10, crate::ListAlignment::Bottom, px(200.));
         state.set_follow_mode(FollowMode::Tail);
         draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
@@ -2707,7 +2707,7 @@ mod test {
 
     #[gpui::test]
     fn test_child_scroll_handler_can_stop_list_scroll(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.));
         let child_saw_event = Rc::new(Cell::new(false));
@@ -2769,7 +2769,7 @@ mod test {
 
     #[gpui::test]
     fn test_item_viewport_queries_before_logical_scroll_top(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.)).measure_all();
 
@@ -2787,7 +2787,7 @@ mod test {
 
     #[gpui::test]
     fn test_item_viewport_queries_measured_item_inside_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.)).measure_all();
 
@@ -2805,7 +2805,7 @@ mod test {
 
     #[gpui::test]
     fn test_item_viewport_queries_measured_item_above_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.)).measure_all();
 
@@ -2823,7 +2823,7 @@ mod test {
 
     #[gpui::test]
     fn test_item_viewport_queries_measured_item_below_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.)).measure_all();
 
@@ -2841,7 +2841,7 @@ mod test {
 
     #[gpui::test]
     fn test_item_viewport_queries_remain_stable_with_zero_height_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.)).measure_all();
 
@@ -2872,7 +2872,7 @@ mod test {
 
     #[gpui::test]
     fn test_item_viewport_queries_after_scroll_to_end_before_layout(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.)).measure_all();
 
@@ -2889,7 +2889,7 @@ mod test {
 
     #[gpui::test]
     fn test_measure_all_after_width_change(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
 
@@ -2924,7 +2924,7 @@ mod test {
 
     #[gpui::test]
     fn test_remeasure(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // Create a list with 10 items, each 100px tall. We'll keep a reference
         // to the item height so we can later change the height and assert how
@@ -2990,7 +2990,7 @@ mod test {
 
     #[gpui::test]
     fn test_remeasure_item_preserves_scroll_offset(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let item_height = Rc::new(Cell::new(100usize));
         let state = ListState::new(20, crate::ListAlignment::Top, px(10.));
@@ -3044,7 +3044,7 @@ mod test {
 
     #[gpui::test]
     fn test_provisional_item_heights_keep_scroll_anchor(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let state = ListState::new(20, crate::ListAlignment::Top, px(100.));
         let painted = Rc::new(RefCell::new(Vec::new()));
         let first_rendered = Rc::new(Cell::new(None::<usize>));
@@ -3090,7 +3090,7 @@ mod test {
 
     #[gpui::test]
     fn test_unready_measurements_preserve_pending_fraction(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for (provisional_height, destination, final_height, expected_offset) in [
             (Some(200.), None, 200., 100.),
             (None, Some(40.), 200., 80.),
@@ -3141,7 +3141,7 @@ mod test {
 
     #[gpui::test]
     fn test_navigation_cancels_provisional_and_paints_destination(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for measured in [false, true] {
             let navigations: [(&str, fn(&ListState), usize, f32); 7] = [
                 (
@@ -3308,7 +3308,7 @@ mod test {
 
     #[gpui::test]
     fn test_unready_overdraw_and_backfill_preserve_scroll_anchor(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for (overdraw, anchor, unready_item) in
             [(100., list_offset(0, 0.), 2), (0., list_offset(2, 40.), 1)]
         {
@@ -3368,7 +3368,7 @@ mod test {
 
     #[gpui::test]
     fn test_unready_overdraw_stops_at_first_pending_item(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for anchor in [0, 10] {
             let state = ListState::new(13, crate::ListAlignment::Top, px(100.));
             let ready = Rc::new(Cell::new(false));
@@ -3428,7 +3428,7 @@ mod test {
 
     #[gpui::test]
     fn test_scrollbar_and_reset_do_not_resurrect_provisional(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
         let painted = Rc::new(RefCell::new(Vec::new()));
         let draw = |cx: &mut VisualTestContext| {
@@ -3483,7 +3483,7 @@ mod test {
 
     #[gpui::test]
     fn test_splice_preserves_only_surviving_scroll_offsets(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let painted = Rc::new(RefCell::new(Vec::new()));
         let draw = |state: &ListState, height, cx: &mut VisualTestContext| {
             painted.borrow_mut().clear();
@@ -3546,7 +3546,7 @@ mod test {
 
     #[gpui::test]
     fn test_uniform_height_hint_preserves_measured_bounds(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
         let view = cx.update(|_, cx| {
@@ -3567,7 +3567,7 @@ mod test {
 
     #[gpui::test]
     fn test_uniform_height_hint_survives_first_layout_and_width_change(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 20 rows of 50px in a 200px viewport. Rows below the viewport are not
         // measured, so only the uniform hint gives them height.
@@ -3593,7 +3593,7 @@ mod test {
 
     #[gpui::test]
     fn test_uniform_height_hint_covers_spliced_rows(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let row = |_: usize| div().h(px(50.)).w_full().into_any();
 
         let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
@@ -3614,7 +3614,7 @@ mod test {
 
     #[gpui::test]
     fn test_reset_without_height_clears_the_uniform_hint(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 20 rows of 50px in a 200px viewport. Rows below the viewport take their
         // height only from the uniform hint.
@@ -3650,7 +3650,7 @@ mod test {
 
     #[gpui::test]
     fn test_child_autoscroll_overrides_pending_and_release_fills_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for (count, child, request, expected, released) in [
             (10, 2, 40.0..45.0, list_offset(2, 40.), list_offset(2, 40.)),
             (3, 2, 40.0..45.0, list_offset(2, 40.), list_offset(1, 0.)),
@@ -3736,7 +3736,7 @@ mod test {
 
     #[gpui::test]
     fn test_remeasure_then_scroll_does_not_revert_scroll_position(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(20, crate::ListAlignment::Top, px(10.));
 
@@ -3792,7 +3792,7 @@ mod test {
 
     #[gpui::test]
     fn test_scroll_after_remeasure_clamps_to_shrunk_item_height(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for provisional in [false, true] {
             let state = ListState::new(20, crate::ListAlignment::Top, px(10.));
             let painted = Rc::new(RefCell::new(Vec::new()));
@@ -3840,7 +3840,7 @@ mod test {
 
     #[gpui::test]
     fn test_follow_tail_stays_at_bottom_as_items_grow(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 10 items, each 50px tall → 500px total content, 200px viewport.
         // With follow-tail on, the list should always show the bottom.
@@ -3909,7 +3909,7 @@ mod test {
 
     #[gpui::test]
     fn test_pause_following_tail_reengages_when_still_at_bottom(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 10 items × 50px = 500px total, 200px viewport.
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
@@ -3950,7 +3950,7 @@ mod test {
 
     #[gpui::test]
     fn test_pause_following_tail_freezes_off_bottom(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 10 items, 200px viewport. Item height is adjustable to simulate a
         // diagram block growing/shrinking on zoom.
@@ -4019,7 +4019,7 @@ mod test {
 
     #[gpui::test]
     fn test_follow_tail_disengages_on_user_scroll(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 10 items × 50px = 500px total, 200px viewport.
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
@@ -4059,7 +4059,7 @@ mod test {
 
     #[gpui::test]
     fn test_follow_tail_disengages_on_scrollbar_reposition(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 10 items × 50px = 500px total, 200px viewport.
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
@@ -4109,7 +4109,7 @@ mod test {
 
     #[gpui::test]
     fn test_scrollbar_drag_with_growing_content(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let last_item_height = Rc::new(Cell::new(50usize));
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
@@ -4174,7 +4174,7 @@ mod test {
 
     #[gpui::test]
     fn test_set_follow_tail_snaps_to_bottom(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 10 items × 50px = 500px total, 200px viewport.
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
@@ -4225,7 +4225,7 @@ mod test {
 
     #[gpui::test]
     fn test_bottom_aligned_scrollbar_offset_at_end(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         const ITEMS: usize = 10;
         const ITEM_SIZE: f32 = 50.0;
@@ -4270,7 +4270,7 @@ mod test {
     /// next paint should re-engage follow_tail using fresh measurements.
     #[gpui::test]
     fn test_follow_tail_reengages_when_scrolled_back_to_bottom(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 10 items × 50px = 500px total, 200px viewport.
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
@@ -4325,7 +4325,7 @@ mod test {
     /// is suspended, the re-engagement check should still work correctly
     #[gpui::test]
     fn test_follow_tail_reengagement_not_fooled_by_unmeasured_items(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 20 items × 50px = 1000px total, 200px viewport, 1000px
         // overdraw so all items get measured during the follow_tail
@@ -4386,7 +4386,7 @@ mod test {
     /// so the end of the measured rows is not the end of the list.
     #[gpui::test]
     fn test_follow_tail_stays_paused_above_unmeasured_streamed_rows(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
         let draw_at = |height, cx: &mut VisualTestContext| {
             draw_list(&state, height, |_| div().h(px(50.)).into_any(), cx);
@@ -4402,35 +4402,35 @@ mod test {
 
         state.set_follow_mode(FollowMode::Tail);
         // Measure all 20 rows, so there is room to scroll up.
-        draw_at(1000., cx);
-        draw(cx);
+        draw_at(1000., &mut cx);
+        draw(&mut cx);
         assert!(state.is_following_tail());
-        scroll(100., cx);
-        draw(cx);
+        scroll(100., &mut cx);
+        draw(&mut cx);
         assert!(!state.is_following_tail());
 
         state.splice(20..20, 10);
-        scroll(-100., cx);
-        draw(cx);
+        scroll(-100., &mut cx);
+        draw(&mut cx);
         assert_eq!(state.logical_scroll_top(), list_offset(16, 0.));
         assert!(!state.is_following_tail());
 
         state.splice(30..30, 5);
-        draw(cx);
+        draw(&mut cx);
         assert_eq!(state.logical_scroll_top(), list_offset(16, 0.));
         assert!(!state.is_following_tail());
 
         state.scroll_to(list_offset(31, 0.));
-        draw(cx);
+        draw(&mut cx);
         assert!(state.is_following_tail());
         state.splice(35..35, 5);
-        draw(cx);
+        draw(&mut cx);
         assert_eq!(state.logical_scroll_top(), list_offset(36, 0.));
     }
 
     #[gpui::test]
     fn test_follow_tail_reengages_after_scrollbar_disengagement(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         // 10 items × 50px = 500px total, 200px viewport, scroll_max = 300px.
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
@@ -4474,7 +4474,7 @@ mod test {
     fn test_follow_tail_reengages_after_scrollbar_drag_to_bottom_while_growing(
         cx: &mut TestAppContext,
     ) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
 
@@ -4521,7 +4521,7 @@ mod test {
 
     #[gpui::test]
     fn test_horizontal_padding_insets_items(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
         let item_bounds = Rc::new(RefCell::new(Vec::new()));
@@ -4568,7 +4568,7 @@ mod test {
 
     #[gpui::test]
     fn test_inferred_width_includes_horizontal_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(2, crate::ListAlignment::Top, px(10.));
         let full_width_item_bounds = Rc::new(RefCell::new(None));
@@ -4622,7 +4622,7 @@ mod test {
 
     #[gpui::test]
     fn test_autoscroll_above_item_top_with_horizontal_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(0.));
         state.scroll_to(gpui::ListOffset {
@@ -4670,7 +4670,7 @@ mod test {
 
     #[gpui::test]
     fn test_horizontal_padding_change_remeasures_items(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
 
@@ -4706,7 +4706,7 @@ mod test {
 
     #[gpui::test]
     fn test_border_and_padding_inset_items(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
 
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
         let item_bounds = Rc::new(RefCell::new(Vec::new()));
@@ -4767,7 +4767,7 @@ mod test {
 
     #[gpui::test]
     fn test_scroll_to_reveal_unmeasured_item(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
         draw_variable_list(&state, cx);
         for ix in [60, 99] {
@@ -4785,7 +4785,7 @@ mod test {
 
     #[gpui::test]
     fn test_scroll_to_reveal_item_after_far_jump_keeps_minimal_scroll(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         // Use overdraw so items immediately below the viewport are measured,
         // while items above a far jump stay unmeasured.
@@ -4817,7 +4817,7 @@ mod test {
 
     #[gpui::test]
     fn test_scroll_to_reveal_already_visible_item_keeps_scroll_offset(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
         let draw = |cx: &mut VisualTestContext| {
@@ -4844,7 +4844,7 @@ mod test {
 
     #[gpui::test]
     fn test_reveal_with_vertical_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for (padding, top) in [([20., 0.], 10.), ([20., 20.], 0.)] {
             let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
             let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, padding, |_| 90., cx);
@@ -4862,7 +4862,7 @@ mod test {
 
     #[gpui::test]
     fn test_reveal_next_row_without_overdraw(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
         let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 20., cx);
         draw(cx);
@@ -4881,7 +4881,7 @@ mod test {
 
     #[gpui::test]
     fn test_reveal_pauses_tail_following(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
         let draw = |cx: &mut VisualTestContext| {
             draw_list(&state, 100., |_| div().h(px(20.)).w_full().into_any(), cx);
@@ -4910,18 +4910,18 @@ mod test {
         paddings: &[[f32; 2]],
         cx: &mut TestAppContext,
     ) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
             for &padding in paddings {
                 let state = ListState::new(count, alignment, px(200.));
                 let events = record_scroll_ranges(&state);
-                draw_painted_list(&state, padding, |_| 20., cx);
+                draw_painted_list(&state, padding, |_| 20., &mut cx);
                 state.scroll_to(list_offset(0, 0.));
-                draw_painted_list(&state, padding, |_| 20., cx);
+                draw_painted_list(&state, padding, |_| 20., &mut cx);
                 for dy in [-20., -10., -300., 10., 300.] {
-                    simulate_scroll(dy, cx);
+                    simulate_scroll(dy, &mut cx);
                     let (range, event_count) = events.take().unwrap();
-                    let painted = draw_painted_list(&state, padding, |_| 20., cx);
+                    let painted = draw_painted_list(&state, padding, |_| 20., &mut cx);
                     assert_eq!(event_count, count);
                     assert_eq!(
                         range.clone().collect::<Vec<_>>(),
@@ -4939,12 +4939,12 @@ mod test {
 
     /// Scrolls past a row that ends at `FAR_DOWN`, to 64 px rows that start there.
     fn assert_far_scroll_range(padding: [f32; 2], expected: Range<usize>, cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
             let state = ListState::new(3, alignment, px(200.));
             state.scroll_to(list_offset(0, FAR_DOWN - 64.));
             let height = |ix| if ix == 0 { FAR_DOWN } else { 64. };
-            assert_next_row_range(&state, padding, height, expected.clone(), cx);
+            assert_next_row_range(&state, padding, height, expected.clone(), &mut cx);
         }
     }
 
@@ -4989,24 +4989,24 @@ mod test {
         above: Range<usize>,
         cx: &mut TestAppContext,
     ) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
-            let state = far_uniform_list(alignment, padding, |_| 64., cx);
+            let state = far_uniform_list(alignment, padding, |_| 64., &mut cx);
             let events = record_scroll_ranges(&state);
             state.scroll_to(list_offset(start, 0.));
-            draw_painted_list(&state, padding, |_| 64., cx);
+            draw_painted_list(&state, padding, |_| 64., &mut cx);
             for (dy, expected) in [(-64., &bottom), (64., &above), (-64., &bottom)] {
-                simulate_scroll(dy, cx);
+                simulate_scroll(dy, &mut cx);
                 let (range, _) = events.take().unwrap();
                 assert_eq!(&range, expected, "{alignment:?}, delta {dy}");
             }
-            let painted = draw_painted_list(&state, padding, |_| 64., cx);
+            let painted = draw_painted_list(&state, padding, |_| 64., &mut cx);
             assert_eq!(painted_rows(&painted), bottom.clone().collect::<Vec<_>>());
             assert_eq!(painted.last().unwrap().2, px(100.));
 
-            simulate_scroll(64., cx);
+            simulate_scroll(64., &mut cx);
             assert_eq!(events.take().unwrap().0, above);
-            let painted = draw_painted_list(&state, padding, |_| 64., cx);
+            let painted = draw_painted_list(&state, padding, |_| 64., &mut cx);
             assert_eq!(painted_rows(&painted), above.clone().collect::<Vec<_>>());
         }
     }

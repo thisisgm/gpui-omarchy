@@ -1112,7 +1112,10 @@ fn check_keyboard_enter(cx: &mut gpui::TestAppContext, with_keymap: bool) {
     globals.push(seat_global(1, 9, wl_seat::Capability::Keyboard));
     let (compositor, mut event_loop, connection) = attach_mock(globals).expect("attach");
     let window = cx.add_window(|_, _| gpui::Empty);
-    let native = cx.test_window(window.into());
+    let native = cx
+        .platform()
+        .window(window.into())
+        .expect("open simulated window");
     let (platform_window, wayland_window) =
         open_mock_toplevel(&connection, window.into(), WindowKind::Normal);
     let surface = wayland_window.surface().id().protocol_id();
@@ -1154,7 +1157,7 @@ fn check_keyboard_enter(cx: &mut gpui::TestAppContext, with_keymap: bool) {
     let snapshots = Rc::new(RefCell::new(Vec::new()));
     platform_window.on_input(Box::new({
         let snapshots = snapshots.clone();
-        let mut native = native;
+        let native = native;
         let transitions = transitions.clone();
         move |input| {
             let PlatformInput::ModifiersChanged(snapshot) = &input else {
@@ -1272,7 +1275,10 @@ fn modal_parent_loses_hover_even_when_pointer_exit_is_filtered(cx: &mut gpui::Te
     let (platform_parent, wayland_parent) =
         open_mock_toplevel(&connection, parent.into(), WindowKind::Normal);
     let surface = wayland_parent.surface().id().protocol_id();
-    let native = cx.test_window(parent.into());
+    let native = cx
+        .platform()
+        .window(parent.into())
+        .expect("open simulated window");
     platform_parent.on_hover_status_change(Box::new({
         let native = native.clone();
         move |hovered| native.simulate_hover_status_change(hovered)
@@ -1280,7 +1286,7 @@ fn modal_parent_loses_hover_even_when_pointer_exit_is_filtered(cx: &mut gpui::Te
     let inputs = Rc::new(Cell::new(0));
     platform_parent.on_input(Box::new({
         let inputs = inputs.clone();
-        let mut native = native;
+        let native = native;
         move |input| {
             inputs.update(|count| count + 1);
             native.simulate_input(input);
@@ -1294,7 +1300,7 @@ fn modal_parent_loses_hover_even_when_pointer_exit_is_filtered(cx: &mut gpui::Te
     assert!(wayland_parent.is_blocked());
     let repaint = |cx: &mut gpui::TestAppContext| {
         parent.update(cx, |_, window, _| window.refresh()).unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     };
     compositor.send_device_event(
         1,

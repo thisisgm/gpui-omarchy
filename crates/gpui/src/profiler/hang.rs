@@ -10,11 +10,6 @@
 //! reports each completed activity interval containing hangs as a
 //! [`HangIncident`].
 
-use std::time::Duration;
-
-use gpui_scheduler::Instant;
-use serde::Serialize;
-
 #[cfg(not(target_family = "wasm"))]
 mod monitor;
 #[cfg(not(target_family = "wasm"))]
@@ -22,14 +17,19 @@ pub(crate) use monitor::HangMonitor;
 #[cfg(not(target_family = "wasm"))]
 pub use monitor::{HangMonitorConfig, HangMonitorError, HangMonitorPoll, HangMonitorPollReason};
 
-/// Version of the power/visibility-aware measurement rules.
-pub const MEASUREMENT_VERSION: u32 = 3;
-
 use super::SerializedLocation;
 use super::journal::{
     ForegroundEvent, ForegroundJournal, ForegroundJournalCollector, ForegroundJournalEntry,
     FrameSnapshot, IntervalBoundary, IntervalSealer,
 };
+
+use std::time::Duration;
+
+use gpui_scheduler::Instant;
+use serde::Serialize;
+
+/// Version of the power/visibility-aware measurement rules.
+pub const MEASUREMENT_VERSION: u32 = 3;
 
 /// Detects foreground hangs by polling the journal.
 ///
@@ -963,7 +963,7 @@ mod tests {
 
         // The monitor runs on a real OS thread, so shutdown has to park until it
         // finishes the flush, and its completion wakes the scheduler from that thread.
-        cx.executor().allow_parking();
+        cx.scheduler().allow_parking();
 
         let (sender, receiver) = std::sync::mpsc::channel();
         cx.update(|cx| {
@@ -991,7 +991,7 @@ mod tests {
         use super::{HangMonitorConfig, HangMonitorError};
 
         // The test harness flushes on quit and the monitor wakes it from its OS thread.
-        cx.executor().allow_parking();
+        cx.scheduler().allow_parking();
 
         let config = HangMonitorConfig {
             threshold: HANG_THRESHOLD,
@@ -1609,14 +1609,14 @@ mod tests {
         let mut detector = HangDetector::new(journal, HANG_THRESHOLD, FRAME_BUDGET);
 
         let controls = HangControls::default();
-        let (view, cx) = cx.add_window_view(|_, cx| HangyView {
+        let (view, mut cx) = cx.add_window_view(|_, cx| HangyView {
             controls: controls.clone(),
             focus_handle: cx.focus_handle(),
         });
-        view.update_in(cx, |view, window, cx| {
+        view.update_in(&mut cx, |view, window, cx| {
             window.focus(&view.focus_handle, cx);
         });
-        draw_window(cx);
+        draw_window(&mut cx);
 
         let mut injections: Vec<Injection> = Vec::new();
         for _ in 0..rng.random_range(1..=4) {
@@ -1625,8 +1625,8 @@ mod tests {
             let kind = match rng.random_range(0..4) {
                 0 => {
                     controls.render.set(Some(duration));
-                    view.update_in(cx, |_, _, cx| cx.notify());
-                    draw_window(cx);
+                    view.update_in(&mut cx, |_, _, cx| cx.notify());
+                    draw_window(&mut cx);
                     HangKind::Render
                 }
                 1 => {
@@ -1656,7 +1656,7 @@ mod tests {
 
             // Innocent interleaved activity that must not confuse detection.
             if rng.random_bool(0.5) {
-                draw_window(cx);
+                draw_window(&mut cx);
             }
             if rng.random_bool(0.5) {
                 cx.simulate_mouse_up(point(px(5.), px(5.)), MouseButton::Left, Modifiers::none());
@@ -1664,7 +1664,7 @@ mod tests {
         }
 
         // A final presentation seals whatever interval is still open.
-        draw_window(cx);
+        draw_window(&mut cx);
 
         let incidents = detector.poll();
         let contributors: Vec<ForegroundEvent> = incidents
@@ -1685,10 +1685,10 @@ mod tests {
     fn slow_views_are_journaled_with_their_own_time(cx: &mut TestAppContext) {
         let (journal, _journal_guard) = install_test_foreground_journal(1024, 16);
         let mut collector = journal.collector();
-        let (_view, cx) = cx.add_window_view(|_, cx| SlowParent {
+        let (_view, mut cx) = cx.add_window_view(|_, cx| SlowParent {
             child: cx.new(|_| SlowChild).into(),
         });
-        draw_window(cx);
+        draw_window(&mut cx);
 
         let events: Vec<ForegroundEvent> = collector
             .collect_unseen()

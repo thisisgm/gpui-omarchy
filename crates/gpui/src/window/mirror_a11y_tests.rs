@@ -98,7 +98,9 @@ fn mirrored_element_a11y_bounds_match_painted_quads(cx: &mut TestAppContext) {
 
     for scale in [1.0_f32, 1.5, 2.0] {
         let handle = cx.open_window(size(px(1000.), px(300.)), |_, _| MirroredElements);
-        cx.simulate_window_scale_factor_change(handle.into(), scale);
+        cx.platform()
+            .expect_window(handle.into())
+            .simulate_scale_factor_change(scale);
 
         let scale_f64 = scale as f64;
         for mirrored in [false, true, false] {
@@ -198,7 +200,9 @@ fn mirrored_a11y_edges_are_whole_device_pixels_at_fractional_scale(cx: &mut Test
     }
 
     let handle = cx.open_window(size(px(1000.), px(400.)), |_, _| FractionalButton);
-    cx.simulate_window_scale_factor_change(handle.into(), 2.625);
+    cx.platform()
+        .expect_window(handle.into())
+        .simulate_scale_factor_change(2.625);
     for (mirrored, x0, x1) in [(false, 786., 1572.), (true, 1053., 1839.)] {
         cx.update_window(handle.into(), |_, window, cx| {
             window.a11y.set_active_for_test(true);
@@ -297,7 +301,9 @@ fn unmirrored_region_a11y_bounds_keep_ltr_order_and_match_painted_quads(cx: &mut
             let log = log.clone();
             move |_, _| UnmirroredButtons(log)
         });
-        cx.simulate_window_scale_factor_change(handle.into(), scale);
+        cx.platform()
+            .expect_window(handle.into())
+            .simulate_scale_factor_change(scale);
 
         let scale_f64 = scale as f64;
         // Region logical x: 10..210 in 1000 px window -> shift delta = 1000 - 10 - 10 - 200 = 780.
@@ -446,7 +452,9 @@ fn synthetic_a11y_children_bounds_are_not_double_mirrored(cx: &mut TestAppContex
 
     for scale in [1.0_f32, 1.5] {
         let handle = cx.open_window(size(px(1000.), px(300.)), |_, _| SyntheticHost);
-        cx.simulate_window_scale_factor_change(handle.into(), scale);
+        cx.platform()
+            .expect_window(handle.into())
+            .simulate_scale_factor_change(scale);
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.a11y.set_active_for_test(true);
@@ -520,7 +528,9 @@ fn a11y_click_action_on_mirrored_overlay_over_unmirrored_region_hits_overlay(
             let log = log.clone();
             move |_, _| OverlayOverRegion(log)
         });
-        cx.simulate_window_scale_factor_change(handle.into(), scale);
+        cx.platform()
+            .expect_window(handle.into())
+            .simulate_scale_factor_change(scale);
 
         let scale_f64 = scale as f64;
         cx.update_window(handle.into(), |_, window, cx| {
@@ -708,7 +718,9 @@ fn custom_a11y_bounds_in_unmirrored_region_clicks_painted_element_and_preserves_
             let log = log.clone();
             move |_, _| CustomBoundsRegion(log)
         });
-        cx.simulate_window_scale_factor_change(handle.into(), scale);
+        cx.platform()
+            .expect_window(handle.into())
+            .simulate_scale_factor_change(scale);
 
         // Region logical x: 10..210 -> shifted to 790..990 (delta 780).
         // Custom A logical x: 10..60 -> painted at 790..840 (frame reflection would be 940..990,
@@ -946,7 +958,9 @@ fn unpainted_descendant_in_hidden_wrapper_has_no_a11y_click_bounds(cx: &mut Test
             let log = log.clone();
             move |_, _| HiddenDescendantInRegion(log)
         });
-        cx.simulate_window_scale_factor_change(handle.into(), scale);
+        cx.platform()
+            .expect_window(handle.into())
+            .simulate_scale_factor_change(scale);
 
         // Hidden A is prepainted at logical x=10..60 (frame reflection 940..990, overlapping
         // Nested at 950..990) but never reaches Drawable::paint because its wrapper is invisible.

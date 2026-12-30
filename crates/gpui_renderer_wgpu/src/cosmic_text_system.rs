@@ -3365,9 +3365,10 @@ mod tests {
     #[test]
     fn reports_graphemes_that_exhaust_font_fallback() -> Result<()> {
         let platform_text_system = Arc::new(text_system()?);
-        let dispatcher = gpui::TestDispatcher::new(0);
-        let cx =
-            gpui::TestAppContext::build_with_text_system(dispatcher, None, platform_text_system);
+        let cx = gpui::TestAppContext::builder()
+            .with_seed(0)
+            .with_text_system(platform_text_system)
+            .build();
         let observed = Rc::new(RefCell::new(Vec::new()));
         let _subscription = cx.update(|cx| {
             let observed = observed.clone();

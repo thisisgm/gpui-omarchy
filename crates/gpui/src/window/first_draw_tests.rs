@@ -47,25 +47,24 @@ fn open(
     on_open: impl FnOnce(&mut Window, &mut App),
     on_render: impl FnMut(usize, &mut Window, &mut Context<Root>) + 'static,
 ) -> Opened {
-    // Test mode draws dirty windows whenever effects are flushed, which would hide a missing draw.
-    cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
-    cx.test_platform().defers_first_draw.set(deferred);
+    cx.platform().defers_first_draw.set(deferred);
     let renders = Rc::new(RefCell::new(Vec::new()));
     let probes = Rc::new(Cell::new(0));
     let window = cx
-        .update(|cx| {
-            cx.open_window_sync(options(), |window, cx| {
-                on_open(window, cx);
-                cx.new(|cx| Root {
-                    focus: cx.focus_handle(),
-                    renders: renders.clone(),
-                    probes: probes.clone(),
-                    on_render: Box::new(on_render),
-                })
+        .application_handle()
+        .open_window(options(), |window, cx| {
+            on_open(window, cx);
+            cx.new(|cx| Root {
+                focus: cx.focus_handle(),
+                renders: renders.clone(),
+                probes: probes.clone(),
+                on_render: Box::new(on_render),
             })
         })
         .unwrap();
-    cx.enable_frame_feedback(window.into());
+    cx.platform()
+        .expect_window(window.into())
+        .enable_frame_feedback();
     Opened {
         window,
         renders,
@@ -91,11 +90,13 @@ impl Opened {
     }
 
     fn request_frame_with(&self, cx: &TestAppContext, options: RequestFrameOptions) {
-        cx.simulate_frame_request(self.window.into(), options);
+        cx.platform()
+            .expect_window(self.window.into())
+            .simulate_frame_request(options);
     }
 
     fn presents(&self, cx: &TestAppContext) -> u64 {
-        let native = cx.test_window(self.window.into());
+        let native = cx.platform().expect_window(self.window.into());
         native.presented_frames().unwrap().committed
     }
 
@@ -110,7 +111,9 @@ fn a_deferred_window_draws_once_at_the_size_the_compositor_chose(cx: &mut TestAp
     assert_eq!(opened.renders(), []);
     assert_eq!(opened.presents(cx), 0);
 
-    cx.simulate_window_resize(opened.window.into(), TILED);
+    cx.platform()
+        .expect_window(opened.window.into())
+        .simulate_resize(TILED);
     // Wayland forces a render when anything changed the surface, such as its scale.
     opened.request_frame_with(
         cx,
@@ -146,7 +149,9 @@ fn other_platforms_still_draw_before_open_window_returns(cx: &mut TestAppContext
     assert_eq!(opened.renders(), [REQUESTED]);
     assert_eq!(opened.presents(cx), 1);
 
-    cx.simulate_window_resize(opened.window.into(), TILED);
+    cx.platform()
+        .expect_window(opened.window.into())
+        .simulate_resize(TILED);
     opened.request_frame(cx);
     assert_eq!(opened.renders(), [REQUESTED, TILED]);
     assert_eq!(opened.presents(cx), 2);
@@ -197,7 +202,9 @@ fn a_first_draw_that_asks_for_another_is_not_presented_by_itself(cx: &mut TestAp
             }
         },
     );
-    cx.simulate_window_resize(opened.window.into(), TILED);
+    cx.platform()
+        .expect_window(opened.window.into())
+        .simulate_resize(TILED);
     opened.request_frame(cx);
     assert_eq!(opened.renders(), [TILED, TILED]);
     assert_eq!(opened.presents(cx), 1);
@@ -212,12 +219,14 @@ fn a_window_that_sizes_itself_is_first_presented_at_that_size(cx: &mut TestAppCo
         |_, _| {},
         move |_, window, _| window.resize(fitted),
     );
-    let native = cx.test_window(opened.window.into());
+    let native = cx.platform().expect_window(opened.window.into());
     opened.request_frame(cx);
     assert_eq!(opened.presents(cx), 0);
     assert!(native.frame_scheduled(), "the held frame is retried");
 
-    cx.simulate_window_resize(opened.window.into(), fitted);
+    cx.platform()
+        .expect_window(opened.window.into())
+        .simulate_resize(fitted);
     opened.request_frame(cx);
     assert_eq!(opened.renders().last(), Some(&fitted));
     assert_eq!(opened.presents(cx), 1);
@@ -239,7 +248,11 @@ fn setting_bounds_in_first_render_holds_the_first_present(cx: &mut TestAppContex
     opened.request_frame(cx);
     assert_eq!(opened.renders(), [REQUESTED]);
     assert_eq!(opened.presents(cx), 0, "the old size must not be presented");
-    assert!(cx.test_window(opened.window.into()).frame_scheduled());
+    assert!(
+        cx.platform()
+            .expect_window(opened.window.into())
+            .frame_scheduled()
+    );
 
     cx.run_until_parked();
     opened.request_frame(cx);
@@ -279,7 +292,9 @@ fn an_undrawn_window_answers_queries_and_dispatches_actions(cx: &mut TestAppCont
     assert_eq!(opened.renders(), [REQUESTED]);
 
     // The compositor's size still arrives before anything is shown.
-    cx.simulate_window_resize(opened.window.into(), TILED);
+    cx.platform()
+        .expect_window(opened.window.into())
+        .simulate_resize(TILED);
     opened.request_frame(cx);
     assert_eq!(opened.renders(), [REQUESTED, TILED]);
     assert_eq!(opened.presents(cx), 1);
@@ -288,7 +303,7 @@ fn an_undrawn_window_answers_queries_and_dispatches_actions(cx: &mut TestAppCont
 #[gpui::test]
 fn the_platform_can_ask_for_the_first_draw_early(cx: &mut TestAppContext) {
     let opened = open(cx, true, |_, _| {}, |_, _, _| {});
-    let native = cx.test_window(opened.window.into());
+    let native = cx.platform().expect_window(opened.window.into());
     native.simulate_first_draw_needed();
     native.simulate_first_draw_needed();
     assert_eq!(opened.renders(), [REQUESTED]);
@@ -327,17 +342,17 @@ fn finishing_the_open_hands_the_window_its_final_atlas(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn a_failure_to_finish_opening_is_the_result_of_open_window(cx: &mut TestAppContext) {
-    let platform = cx.test_platform();
+    let platform = cx.platform();
     platform.finish_opening_error.set(Some("no usable GPU"));
     let root = Rc::new(RefCell::new(None));
-    let result = cx.update(|cx| {
-        cx.open_window_sync(options(), |window, cx| {
+    let result = cx
+        .application_handle()
+        .open_window(options(), |window, cx| {
             window.on_next_frame(|_, _| {});
             let view = cx.new(|_| crate::Empty);
             *root.borrow_mut() = Some(view.downgrade());
             view
-        })
-    });
+        });
     assert_eq!(result.unwrap_err().to_string(), "no usable GPU");
     cx.run_until_parked();
     assert!(cx.windows().is_empty());
@@ -366,15 +381,13 @@ fn focus_next_and_focus_prev_draw_an_undrawn_window_for_tab_stops(cx: &mut TestA
     }
 
     for forward in [true, false] {
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
-        cx.test_platform().defers_first_draw.set(true);
+        cx.platform().defers_first_draw.set(true);
         let window = cx
-            .update(|cx| {
-                cx.open_window_sync(options(), |_window, cx| {
-                    cx.new(|cx| TwoStops {
-                        first: cx.focus_handle().tab_stop(true).tab_index(0),
-                        second: cx.focus_handle().tab_stop(true).tab_index(1),
-                    })
+            .application_handle()
+            .open_window(options(), |_window, cx| {
+                cx.new(|cx| TwoStops {
+                    first: cx.focus_handle().tab_stop(true).tab_index(0),
+                    second: cx.focus_handle().tab_stop(true).tab_index(1),
                 })
             })
             .unwrap();

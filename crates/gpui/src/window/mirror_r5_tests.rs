@@ -2,8 +2,8 @@ use super::*;
 use crate::window::{HitboxId, MirrorInput, MirrorUnit};
 use crate::{DispatchPhase, Hitbox, HitboxBehavior, MouseDownEvent};
 
-fn empty(cx: &mut TestAppContext) -> &mut crate::VisualTestContext {
-    let (_, cx) = cx.add_window_view(|_, _| Paint(Rc::new(|_, _| {})));
+fn empty(cx: &mut TestAppContext) -> crate::VisualTestContext {
+    let (_, mut cx) = cx.add_window_view(|_, _| Paint(Rc::new(|_, _| {})));
     cx.update(|window, _| window.set_layout_mirrored(true));
     cx.run_until_parked();
     cx
@@ -22,7 +22,7 @@ fn hit(id: u64, logical: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
 
 #[gpui::test]
 fn registered_hit_order_survives_parent_and_child_paint_scopes(cx: &mut TestAppContext) {
-    let cx = empty(cx);
+    let mut cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
         let frame = &mut window.rendered_frame.pointer;
@@ -50,7 +50,7 @@ fn registered_hit_order_survives_parent_and_child_paint_scopes(cx: &mut TestAppC
 
 #[gpui::test]
 fn an_unstamped_later_overlay_still_blocks_during_incremental_hit_testing(cx: &mut TestAppContext) {
-    let cx = empty(cx);
+    let mut cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
         let frame = &mut window.rendered_frame.pointer;
@@ -79,7 +79,7 @@ fn an_unstamped_later_overlay_still_blocks_during_incremental_hit_testing(cx: &m
 
 #[gpui::test]
 fn a_covered_descendant_does_not_supply_its_ancestors_pointer_transform(cx: &mut TestAppContext) {
-    let cx = empty(cx);
+    let mut cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
         let frame = &mut window.rendered_frame.pointer;
@@ -127,7 +127,7 @@ fn a_covered_descendant_does_not_supply_its_ancestors_pointer_transform(cx: &mut
 
 #[gpui::test]
 fn capture_prefers_a_containing_line_before_other_same_y_lines(cx: &mut TestAppContext) {
-    let cx = empty(cx);
+    let mut cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
         let frame = &mut window.rendered_frame.pointer;
@@ -299,7 +299,7 @@ fn a_foreground_painted_in_the_text_owners_element_gets_its_own_coordinates(
     let width = Rc::new(Cell::new(px(0.)));
     let log = points.clone();
     let line_width = width.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| SameScopeView {
+    let (_, mut cx) = cx.add_window_view(move |_, _| SameScopeView {
         points: log,
         width: line_width,
         border_only: false,

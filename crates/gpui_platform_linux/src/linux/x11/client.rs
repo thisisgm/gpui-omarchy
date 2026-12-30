@@ -633,7 +633,7 @@ impl X11Connection {
             None
         };
 
-        let background_executor = common.borrow().background_executor.clone();
+        let background_executor = common.borrow().foreground_executor.background_executor();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
                 this: X11ClientStatePtr(this.clone()),
@@ -925,6 +925,7 @@ impl X11Client {
             for x_window in windows_to_refresh {
                 if let Some(window) = self.get_window(x_window) {
                     window.expose(RequestFrameOptions {
+                        bypass_inactive_throttling: false,
                         require_presentation: true,
                         force_render: false,
                         signal_at: PlatformFrameSignal::capture(Instant::now),
@@ -1992,7 +1993,7 @@ impl X11Client {
 
     pub(crate) fn open_uri(&self, uri: &str) {
         open_uri_internal(
-            self.with_common(|c| c.background_executor.clone()),
+            self.with_common(|c| c.foreground_executor.background_executor()),
             uri,
             None,
             self.graphical_environment(),
@@ -2001,7 +2002,7 @@ impl X11Client {
 
     pub(crate) fn reveal_path(&self, path: PathBuf) {
         reveal_path_internal(
-            self.with_common(|c| c.background_executor.clone()),
+            self.with_common(|c| c.foreground_executor.background_executor()),
             path,
             None,
             self.graphical_environment(),
@@ -4005,6 +4006,7 @@ fn refresh_frame_options(
     now: Instant,
 ) -> RequestFrameOptions {
     RequestFrameOptions {
+        bypass_inactive_throttling: false,
         require_presentation: retry_at.is_some_and(|deadline| deadline <= now),
         force_render: false,
         signal_at: PlatformFrameSignal::capture(|| instant),
@@ -4148,7 +4150,10 @@ mod present_retry_tests {
             left: px(0.),
             painted: painted.clone(),
         });
-        let native = cx.test_window(handle.into());
+        let native = cx
+            .platform()
+            .window(handle.into())
+            .expect("open simulated window");
         native.enable_frame_feedback();
         let submitted = Rc::new(Cell::new(None));
         let _subscription = handle
@@ -4243,7 +4248,10 @@ mod present_retry_tests {
             left: px(0.),
             painted: painted.clone(),
         });
-        let native = cx.test_window(handle.into());
+        let native = cx
+            .platform()
+            .window(handle.into())
+            .expect("open simulated window");
         native.enable_frame_feedback();
         let submitted = Rc::new(Cell::new(None));
         let _subscription = handle

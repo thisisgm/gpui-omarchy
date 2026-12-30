@@ -1371,7 +1371,7 @@ mod tests {
                     x: x.clone(),
                 }
             });
-            let native = cx.test_window(handle.into());
+            let native = cx.platform().expect_window(handle.into());
             let button = cx
                 .update_window(handle.into(), |root, window, cx| {
                     let focus = root
@@ -1527,7 +1527,7 @@ mod tests {
             focus: cx.focus_handle(),
             clicks: clicks.clone(),
         });
-        let native = cx.test_window(handle.into());
+        let native = cx.platform().expect_window(handle.into());
         cx.update_window(handle.into(), |root, window, cx| {
             let focus = root
                 .downcast::<NestedA11y>()
@@ -1535,7 +1535,7 @@ mod tests {
                 .read(cx)
                 .focus
                 .clone();
-            window.simulate_mouse_move(point(px(200.), px(100.)), cx);
+            window.dispatch_mouse_move(point(px(200.), px(100.)), cx);
             focus.focus(window, cx);
             window.a11y.set_active_for_test(true);
 
@@ -1799,12 +1799,12 @@ mod tests {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             let at = point(px(20.), px(20.));
-            window.simulate_mouse_move(point(px(150.), px(100.)), cx);
+            window.dispatch_mouse_move(point(px(150.), px(100.)), cx);
             window.refresh();
             window.draw(cx);
             assert!(!has_white_quad(window, at));
             let before = sibling_builds.get();
-            window.simulate_mouse_move(at, cx);
+            window.dispatch_mouse_move(at, cx);
             window.draw(cx);
             let notified = has_white_quad(window, at);
             assert_eq!(sibling_builds.get(), before, "unrelated memo must replay");
@@ -1831,7 +1831,7 @@ mod tests {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             let at = point(px(60.), px(20.));
-            window.simulate_mouse_move(at, cx);
+            window.dispatch_mouse_move(at, cx);
             window.draw(cx);
             assert!(!has_white_quad(window, at));
             let before = sibling_builds.get();
@@ -1980,7 +1980,7 @@ mod tests {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.set_scale_factor(1.);
-            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
             window.draw(cx);
             let before = (scroll.bounds(), scroll.bounds_for_item(0).unwrap());
             let before_renders = renders.get();
@@ -2039,7 +2039,7 @@ mod tests {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.set_scale_factor(1.);
-            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
             window.draw(cx);
             let before = recorded.borrow()[0];
             window.draw(cx);

@@ -88,7 +88,7 @@ mod tests {
     fn pointer_exit_stays_clear_on_repaint(cx: &mut TestAppContext) {
         let hovered = Rc::new(Cell::new(false));
         let exits = Rc::new(Cell::new(0));
-        let (_, window) = cx.add_window_view(|_, _| HoverPad {
+        let (_, mut window) = cx.add_window_view(|_, _| HoverPad {
             hovered: hovered.clone(),
             exits: exits.clone(),
         });

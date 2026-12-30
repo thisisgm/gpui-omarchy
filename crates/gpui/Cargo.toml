@@ -30,7 +30,6 @@ test-support = [
     "proptest",
     "dep:futures-concurrency",
     "dep:postage",
-    "dep:web-time",
 ]
 bench-support = ["headless-renderer", "profiler", "dep:criterion", "dep:bench_metrics"]
 # Preserve the published feature name while consumers migrate to `bench-support`.
@@ -62,7 +61,6 @@ path = "src/gpui.rs"
 [dependencies]
 accesskit.workspace = true
 anyhow.workspace = true
-async-task.workspace = true
 backtrace.workspace = true
 bitflags.workspace = true
 
@@ -133,6 +131,7 @@ async-channel.workspace = true
 async-channel = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+blocking.workspace = true
 pollster.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies]
@@ -168,6 +167,7 @@ windows = { workspace = true, features = [
 
 
 [dev-dependencies]
+static_assertions = "1.1"
 image.workspace = true
 backtrace.workspace = true
 env_logger.workspace = true
@@ -182,6 +182,7 @@ regex = { workspace = true, default-features = true }
 gpui_scheduler = { path = "../../crates/gpui_scheduler", package = "gpui_scheduler", features = ["test-support"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+libtest-mimic = "0.8.2"
 http_client = { path = "../../crates/http_client", package = "gpui_http_client", features = ["test-support"] }
 proptest.workspace = true
 
@@ -303,3 +304,9 @@ path = "examples/view_example/view_example_main.rs"
 [[example]]
 name = "toggle_headless"
 path = "examples/toggle_headless.rs"
+
+[[test]]
+name = "test_platform"
+path = "tests/test_platform/main.rs"
+harness = false
+required-features = ["test-support"]

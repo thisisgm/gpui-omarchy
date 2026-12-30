@@ -90,10 +90,10 @@ fn layered(
     text: bool,
     blocking: bool,
     consume: bool,
-) -> (Points, &mut crate::VisualTestContext, Point<Pixels>, Pixels) {
+) -> (Points, crate::VisualTestContext, Point<Pixels>, Pixels) {
     let points = Points::default();
     let shared = points.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| Layers {
+    let (_, mut cx) = cx.add_window_view(move |_, _| Layers {
         points: shared,
         text,
         blocking,
@@ -103,7 +103,7 @@ fn layered(
         window.set_layout_mirrored(true);
         window.viewport_size().width
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let glyph_x = cx.update(|window, _| {
         window
             .rendered_frame
@@ -119,7 +119,7 @@ fn layered(
 
 #[gpui::test]
 fn normal_overlay_and_region_receive_their_own_coordinates(cx: &mut TestAppContext) {
-    let (points, cx, at, _) = layered(cx, false, false, false);
+    let (points, mut cx, at, _) = layered(cx, false, false, false);
     cx.simulate_event(MouseMoveEvent {
         position: at,
         ..Default::default()
@@ -141,7 +141,7 @@ fn normal_overlay_and_region_receive_their_own_coordinates(cx: &mut TestAppConte
 
 #[gpui::test]
 fn normal_clickable_overlay_can_consume_its_own_click(cx: &mut TestAppContext) {
-    let (points, cx, at, _) = layered(cx, false, false, true);
+    let (points, mut cx, at, _) = layered(cx, false, false, true);
     cx.simulate_click(at, Modifiers::default());
     assert_eq!(
         *points.borrow(),
@@ -152,7 +152,7 @@ fn normal_clickable_overlay_can_consume_its_own_click(cx: &mut TestAppContext) {
 #[test]
 fn normal_text_overlay_does_not_change_underlying_coordinates() {
     let mut app = super::text::text_cx();
-    let (points, cx, at, glyph_x) = layered(&mut app, true, false, false);
+    let (points, mut cx, at, glyph_x) = layered(&mut app, true, false, false);
     assert_ne!(glyph_x, px(49.));
     cx.simulate_event(MouseMoveEvent {
         position: at,
@@ -176,7 +176,7 @@ fn normal_text_overlay_does_not_change_underlying_coordinates() {
 #[test]
 fn interactive_ancestor_receives_hitless_child_glyph_coordinates() {
     let mut app = super::text::text_cx();
-    let (points, cx, at, glyph_x) = layered(&mut app, true, true, true);
+    let (points, mut cx, at, glyph_x) = layered(&mut app, true, true, true);
     assert_ne!(glyph_x, px(49.));
     cx.simulate_click(at, Modifiers::default());
     assert_eq!(
@@ -276,12 +276,12 @@ fn a_child_painted_after_parent_text_keeps_its_own_coordinates() {
     let app = &mut super::text::text_cx();
     let hits = Rc::new(RefCell::new(Vec::new()));
     let log = hits.clone();
-    let (_, cx) = app.add_window_view(move |_, _| ParentView(log));
+    let (_, mut cx) = app.add_window_view(move |_, _| ParentView(log));
     let width = cx.update(|window, _| {
         window.set_layout_mirrored(true);
         window.viewport_size().width
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.simulate_click(point(width - px(40.), px(10.)), Modifiers::default());
     assert_eq!(*hits.borrow(), [point(px(40.), px(10.))]);
 }
@@ -321,12 +321,12 @@ fn an_unrelated_owned_hitbox_does_not_give_text_the_underlying_receivers_coordin
     let app = &mut super::text::text_cx();
     let hits = Points::default();
     let log = hits.clone();
-    let (_, cx) = app.add_window_view(move |_, _| Unrelated(log));
+    let (_, mut cx) = app.add_window_view(move |_, _| Unrelated(log));
     let width = cx.update(|window, _| {
         window.set_layout_mirrored(true);
         window.viewport_size().width
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let at = point(width - px(40.), px(10.));
     cx.update(|window, _| {
         let text = window

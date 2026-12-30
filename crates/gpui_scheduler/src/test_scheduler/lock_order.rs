@@ -5,7 +5,7 @@ use crate::Scheduler;
 use parking_lot::{Condvar, Mutex};
 use std::{
     pin::pin,
-    sync::{Arc, mpsc},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -83,7 +83,7 @@ impl LockOrderProbe {
 }
 
 impl TestScheduler {
-    /// Lock-order check, foreground wake; allows parking, and a failure leaks two stuck threads.
+    /// Lock-order check for a foreground wake. Run in a child process with a watchdog.
     pub fn check_timed_wait_against_foreground_wake(self: &Arc<Self>) -> Result<(), String> {
         self.check_timed_wait_against(ExternalWake::Foreground)
     }
@@ -123,11 +123,7 @@ impl TestScheduler {
         *self.lock_order_probe.lock() = Some(probe.clone());
         let result = self.drive(&probe, sender, wake);
         *self.lock_order_probe.lock() = None;
-        if let Err(error) = result {
-            // Dropping a task can schedule it, which would wait on the stuck state lock.
-            std::mem::forget(listener);
-            return Err(error);
-        }
+        result?;
 
         self.run();
         if self.has_pending_tasks() {
@@ -143,54 +139,33 @@ impl TestScheduler {
         sender: futures::channel::oneshot::Sender<()>,
         wake: ExternalWake,
     ) -> Result<(), String> {
-        let (finished, finishes) = mpsc::channel::<&'static str>();
-        let scheduler = self.clone();
-        let timed_wait_finished = finished.clone();
-        thread::Builder::new()
-            .name("lock-order-timed-wait".into())
-            .spawn(move || {
-                // A ready future, as App::shutdown blocks on when no quit handler is pending.
-                let mut ready = pin!(async {});
-                scheduler.block(None, ready.as_mut(), Some(TIMED_WAIT_TIMEOUT));
-                timed_wait_finished.send("timed wait").ok();
-            })
-            .map_err(|error| format!("could not start the timed wait thread: {error}"))?;
-        if !probe.wait_for(|progress| progress.timed_wait_arrived) {
-            return Err(format!(
-                "the timed wait did not reach its lock boundary within {STEP_LIMIT:?}"
-            ));
-        }
-
-        thread::Builder::new()
-            .name("lock-order-wake".into())
-            .spawn(move || {
-                sender.send(()).ok();
-                finished.send("wake").ok();
-            })
-            .map_err(|error| format!("could not start the wake thread: {error}"))?;
-        if !probe.wait_for(|progress| progress.wake_arrived) {
-            probe.release_timed_wait();
-            return Err(format!(
-                "the {wake:?} wake did not schedule its listener within {STEP_LIMIT:?}"
-            ));
-        }
-
-        probe.release_timed_wait();
-        let deadline = Instant::now() + STEP_LIMIT;
-        let mut done = Vec::new();
-        while done.len() < 2 {
-            match finishes.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(name) => done.push(name),
-                Err(_) => {
-                    return Err(format!(
-                        "deadlock: {STEP_LIMIT:?} after the timed wait was released, only {done:?} \
-                         of the timed wait and the {wake:?} wake had finished; the two paths take \
-                         the scheduler's state and RNG locks in opposite orders"
-                    ));
+        thread::scope(|scope| {
+            let wake_thread = scope.spawn(move || {
+                if !probe.wait_for(|progress| progress.timed_wait_arrived) {
+                    return Err("the timed wait never reached the lock boundary".to_owned());
                 }
-            }
-        }
-        Ok(())
+                sender
+                    .send(())
+                    .map_err(|_| "the listener closed".to_owned())
+            });
+            let release = scope.spawn(move || {
+                let arrived = probe.wait_for(|progress| progress.wake_arrived);
+                probe.release_timed_wait();
+                arrived
+                    .then_some(())
+                    .ok_or_else(|| format!("the {wake:?} wake never reached the state lock"))
+            });
+
+            // The owner alone may drive local futures. Use a ready future
+            // here, as at shutdown when there is no quit handler to wait for.
+            let mut ready = pin!(async {});
+            let completed = self.block(None, ready.as_mut(), Some(TIMED_WAIT_TIMEOUT));
+            release.join().expect("release lock-order probe")?;
+            wake_thread.join().expect("wake scheduled listener")?;
+            completed
+                .then_some(())
+                .ok_or_else(|| "timed wait did not complete".to_owned())
+        })
     }
 }
 

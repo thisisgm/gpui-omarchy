@@ -82,7 +82,9 @@ fn capture_recapture_waits_for_a_successful_present(cx: &mut TestAppContext) {
         let inside = point(px(10.), px(10.));
         let outside = point(px(310.), px(220.));
         down(cx, window, inside);
-        cx.skip_next_present(window.into());
+        cx.platform()
+            .expect_window(window.into())
+            .skip_next_present();
         redraw(cx, window);
         move_pointer(cx, window, outside);
         up(cx, window, outside);
@@ -155,7 +157,9 @@ fn prepaint_capture_uses_presented_mirror_topology(cx: &mut TestAppContext) {
             Some(point(px(logical), px(10.))),
             "prepaint capture uses the successfully presented coordinates"
         );
-        cx.skip_next_present(window.into());
+        cx.platform()
+            .expect_window(window.into())
+            .skip_next_present();
         redraw(cx, window);
     }
 }
@@ -195,7 +199,9 @@ fn failed_sibling_modal_keeps_mirrored_capture(cx: &mut TestAppContext) {
     opened.set(true);
     let mut expected = Vec::new();
     for x in [310., 320.] {
-        cx.skip_next_present(window.into());
+        cx.platform()
+            .expect_window(window.into())
+            .skip_next_present();
         redraw(cx, window);
         move_pointer(cx, window, point(px(x), px(10.)));
         expected.push(point(px(300. - x), px(10.)));

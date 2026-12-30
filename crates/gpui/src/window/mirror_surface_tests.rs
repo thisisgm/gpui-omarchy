@@ -2,7 +2,7 @@ use super::*;
 
 #[gpui::test]
 fn captured_text_extrapolates_over_its_earlier_background(cx: &mut TestAppContext) {
-    let cx = empty(cx);
+    let mut cx = empty(cx);
     cx.update(|window, _| {
         let width = window.viewport_size().width;
         let frame = &mut window.rendered_frame.pointer;
@@ -52,7 +52,7 @@ fn a_captured_foreground_keeps_its_pointer_coordinates(cx: &mut TestAppContext) 
     let width = Rc::new(Cell::new(px(0.)));
     let log = points.clone();
     let line_width = width.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| SameScopeView {
+    let (_, mut cx) = cx.add_window_view(move |_, _| SameScopeView {
         points: log,
         width: line_width,
         border_only: false,
@@ -64,7 +64,7 @@ fn a_captured_foreground_keeps_its_pointer_coordinates(cx: &mut TestAppContext) 
         window.set_layout_mirrored(true);
         window.viewport_size().width
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let at = point(viewport - width.get() + px(10.), px(10.));
     cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
     cx.simulate_event(crate::MouseMoveEvent {
@@ -88,7 +88,7 @@ fn a_border_only_surface_preserves_text_in_its_transparent_interior(cx: &mut Tes
     let width = Rc::new(Cell::new(px(0.)));
     let log = points.clone();
     let line_width = width.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| SameScopeView {
+    let (_, mut cx) = cx.add_window_view(move |_, _| SameScopeView {
         points: log,
         width: line_width,
         border_only: true,
@@ -100,7 +100,7 @@ fn a_border_only_surface_preserves_text_in_its_transparent_interior(cx: &mut Tes
         window.set_layout_mirrored(true);
         window.viewport_size().width
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let at = point(viewport - width.get() + px(10.), px(10.));
     let expected_text = cx.update(|window, _| {
         let text = window

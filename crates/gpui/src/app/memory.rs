@@ -54,14 +54,16 @@ impl App {
                 if !wait.is_zero() {
                     executor.timer(wait).await;
                 }
-                let Some(app) = cx.app.upgrade() else {
-                    return;
-                };
-                wake = match app.try_borrow_mut() {
-                    Ok(mut app) => app.update(|cx| cx.trim_due_windows()),
-                    // Something runs tasks while it uses the app. That passes, so this must go on:
-                    // `wake` stays set, and no other timer would start.
-                    Err(_) => Some(executor.now() + RETRY_DELAY),
+                wake = match cx.try_update(App::trim_due_windows) {
+                    Ok(next) => next,
+                    Err(crate::AppAccessError::Released | crate::AppAccessError::Quitting) => {
+                        return;
+                    }
+                    // A task can run while the application is borrowed. The shared timer
+                    // keeps its reservation and retries instead of losing the pending trim.
+                    Err(crate::AppAccessError::Borrowed { .. }) => {
+                        Some(executor.now() + RETRY_DELAY)
+                    }
                 };
             }
         }));
@@ -69,7 +71,7 @@ impl App {
 
     /// Trims every window that is due, then once what they share. Returns when to look again.
     fn trim_due_windows(&mut self) -> Option<Instant> {
-        let now = self.background_executor.now();
+        let now = self.background_executor().now();
         let deepest = self
             .windows
             .values_mut()
@@ -102,7 +104,7 @@ impl App {
             return;
         }
         // The same time for all, so that one pass trims them together.
-        let now = self.background_executor.now();
+        let now = self.background_executor().now();
         for window in self.windows.values_mut().flatten() {
             window.memory_pressure(now);
         }
@@ -113,9 +115,9 @@ impl App {
 
     /// Returns freed memory to the system soon, from a background thread.
     fn schedule_heap_trim(&mut self) {
-        let executor = self.background_executor.clone();
+        let executor = self.background_executor().clone();
         if let Some(job) = self.heap_trim.request(executor, rest::trim_heap) {
-            self.background_executor.spawn(job).detach();
+            self.background_executor().spawn(job).detach();
         }
     }
 }

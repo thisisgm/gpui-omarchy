@@ -90,12 +90,12 @@ impl Render for Overlay {
 fn covered(cx: &mut TestAppContext, kind: OverlayKind, scroll: bool) -> Vec<String> {
     let log = Log::default();
     let shared = log.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| Overlay(shared, kind));
+    let (_, mut cx) = cx.add_window_view(move |_, _| Overlay(shared, kind));
     let width = cx.update(|window, _| {
         window.set_layout_mirrored(true);
         window.viewport_size().width
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let at = point(width - px(40.), px(10.));
     if scroll {
         cx.simulate_event(ScrollEvent {
@@ -172,12 +172,12 @@ fn a_later_sibling_in_the_same_layer_takes_clicks_over_an_unmirrored_region(
 ) {
     let log = Log::default();
     let shared = log.clone();
-    let (_, cx) = cx.add_window_view(move |_, _| InlineCard(shared, Rc::new(Cell::new(0))));
+    let (_, mut cx) = cx.add_window_view(move |_, _| InlineCard(shared, Rc::new(Cell::new(0))));
     let width = cx.update(|window, _| {
         window.set_layout_mirrored(true);
         window.viewport_size().width
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.simulate_click(point(width - px(40.), px(10.)), Modifiers::default());
     assert_eq!(*log.borrow(), ["card"]);
 }
@@ -238,7 +238,7 @@ fn a_cached_unit_tracks_its_hitbox_boundary_after_a_sibling_is_inserted(cx: &mut
     let log = Log::default();
     let renders = Rc::new(Cell::new(0));
     let child = cx.new(|_| CachedRegion(log.clone(), renders.clone()));
-    let (host, cx) = cx.add_window_view(move |_, _| CachedHost {
+    let (host, mut cx) = cx.add_window_view(move |_, _| CachedHost {
         child,
         prefix: false,
         mirrored: true,
@@ -247,16 +247,16 @@ fn a_cached_unit_tracks_its_hitbox_boundary_after_a_sibling_is_inserted(cx: &mut
         window.set_layout_mirrored(true);
         window.viewport_size().width
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     for prefix in [true, false] {
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let count = renders.get();
         log.borrow_mut().clear();
-        host.update(cx, |host, cx| {
+        host.update(&mut cx, |host, cx| {
             host.prefix = prefix;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             renders.get(),
             count,
@@ -272,19 +272,19 @@ fn a_direction_change_during_render_invalidates_cached_geometry(cx: &mut TestApp
     let log = Log::default();
     let renders = Rc::new(Cell::new(0));
     let child = cx.new(|_| CachedRegion(log.clone(), renders.clone()));
-    let (host, cx) = cx.add_window_view(move |_, _| CachedHost {
+    let (host, mut cx) = cx.add_window_view(move |_, _| CachedHost {
         child,
         prefix: false,
         mirrored: false,
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     for mirrored in [true, false] {
         let count = renders.get();
-        host.update(cx, |host, cx| {
+        host.update(&mut cx, |host, cx| {
             host.mirrored = mirrored;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             renders.get() > count,
             "direction changes invalidate cached paint"
@@ -302,6 +302,6 @@ fn a_direction_change_during_render_invalidates_cached_geometry(cx: &mut TestApp
         });
         cx.simulate_click(at, Modifiers::default());
         assert_eq!(*log.borrow(), ["a"]);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 }

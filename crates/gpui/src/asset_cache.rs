@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(cx.update(|cx| cx.fetch_asset::<TestAsset>(&source)), None);
         assert!(sender.send(Ok(1)).is_ok());
         while source.completion_count.load(Ordering::SeqCst) == 0 {
-            assert!(cx.background_executor.tick());
+            assert!(cx.tick());
         }
         assert_eq!(cx.update(|cx| cx.fetch_asset::<TestAsset>(&source)), None);
 

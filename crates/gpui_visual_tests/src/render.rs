@@ -3,9 +3,9 @@ use std::{borrow::Cow, sync::Arc};
 use anyhow::{Context as _, Result};
 use gpui::{
     AnyView, AnyWindowHandle, AppContext as _, AssetSource, Context, Entity, FontFallbacks,
-    FrameCacheStats, HeadlessAppContext, IntoElement, ParentElement as _, Pixels,
-    PlatformTextSystem, Point, Render, SharedString, StyleRefinement, Styled as _,
-    TextRenderingMode, Window, WindowHandle, div, px, size,
+    FrameCacheStats, IntoElement, ParentElement as _, Pixels, PlatformTextSystem, Point, Render,
+    SharedString, StyleRefinement, Styled as _, TestAppContext, TextRenderingMode, Window,
+    WindowHandle, div, px, size,
 };
 use gpui_renderer_wgpu::CosmicTextSystem;
 use image::RgbaImage;
@@ -143,7 +143,7 @@ impl Default for RenderOptions {
 
 /// Renders scenes with the platform's text system and headless renderer.
 pub struct SceneRenderer {
-    cx: HeadlessAppContext,
+    cx: TestAppContext,
     draws_pixels: bool,
 }
 
@@ -152,11 +152,11 @@ impl SceneRenderer {
     /// laid out and painted but not rasterized, so only [`Self::summarize`] works.
     pub fn new() -> Result<Self> {
         let draws_pixels = gpui_platform::current_headless_renderer()?.is_some();
-        let cx = HeadlessAppContext::with_platform(
-            text_system()?,
-            Arc::new(SvgFonts),
-            gpui_platform::current_headless_renderer,
-        );
+        let cx = TestAppContext::builder()
+            .with_text_system(text_system()?)
+            .with_assets(Arc::new(SvgFonts))
+            .with_renderer_factory(gpui_platform::current_headless_renderer)
+            .build();
         Ok(Self { cx, draws_pixels })
     }
 
@@ -181,7 +181,9 @@ impl SceneRenderer {
             Ok(RenderedImage {
                 frame: frame.name,
                 file_stem: variant.file_stem(scene, frame),
-                image: crate::compare::screenshot_rgba(cx.capture_screenshot(window)?)?,
+                image: crate::compare::screenshot_rgba(
+                    cx.update_window(window, |_, window, _| window.render_to_image())??,
+                )?,
             })
         })
     }
@@ -241,7 +243,7 @@ impl SceneRenderer {
             )
         });
         let first = scenes.first().context("no scenes to render")?;
-        let window = self.cx.open_window(window_size, |window, cx| {
+        let window = self.cx.open_headless_window(window_size, |window, cx| {
             let view = first.build(&palette, window, cx);
             cx.new(|_| Host {
                 view,
@@ -251,7 +253,10 @@ impl SceneRenderer {
             })
         })?;
         self.draw_and_close(window, |cx, window, host| {
-            cx.simulate_window_scale_factor_change(window, variant.scale.0);
+            cx.platform()
+                .window(window)
+                .expect("open simulated window")
+                .simulate_scale_factor_change(variant.scale.0);
 
             let mut images = Vec::with_capacity(scenes.len());
             for (index, scene) in scenes.iter().enumerate() {
@@ -266,7 +271,7 @@ impl SceneRenderer {
                 }
                 settle(cx, window)?;
                 images.push(crate::compare::screenshot_rgba(
-                    cx.capture_screenshot(window)?,
+                    cx.update_window(window, |_, window, _| window.render_to_image())??,
                 )?);
             }
             Ok(images)
@@ -284,15 +289,11 @@ impl SceneRenderer {
         scene: &SceneSpec,
         variant: Variant,
         RenderOptions { offset, caching }: RenderOptions,
-        mut capture: impl FnMut(
-            &mut HeadlessAppContext,
-            AnyWindowHandle,
-            &crate::scene::Frame,
-        ) -> Result<T>,
+        mut capture: impl FnMut(&mut TestAppContext, AnyWindowHandle, &crate::scene::Frame) -> Result<T>,
     ) -> Result<Vec<T>> {
         let palette = variant.backdrop.palette();
         let window_size = size(scene.size.width + offset.x, scene.size.height + offset.y);
-        let window = self.cx.open_window(window_size, |window, cx| {
+        let window = self.cx.open_headless_window(window_size, |window, cx| {
             let view = scene.build(&palette, window, cx);
             cx.new(|_| Host {
                 view,
@@ -303,7 +304,10 @@ impl SceneRenderer {
         })?;
         self.draw_and_close(window, |cx, window, host| {
             let view = cx.read_entity(&host, |host, _| host.view.clone());
-            cx.simulate_window_scale_factor_change(window, variant.scale.0);
+            cx.platform()
+                .window(window)
+                .expect("open simulated window")
+                .simulate_scale_factor_change(variant.scale.0);
             settle(cx, window)?;
 
             let mut captures = Vec::with_capacity(scene.frames.len());
@@ -314,7 +318,7 @@ impl SceneRenderer {
                 if caching == ViewCaching::Cached {
                     // Only the root draws again, so the scene's view reuses its last paint.
                     cx.update(|cx| host.update(cx, |_, cx| cx.notify()));
-                    cx.run_until_parked();
+                    cx.update_window(window, |_, window, cx| window.draw(cx))?;
                 }
                 captures.push(capture(cx, window, frame)?);
             }
@@ -326,7 +330,7 @@ impl SceneRenderer {
     fn draw_and_close<T>(
         &mut self,
         window: WindowHandle<Host>,
-        draw: impl FnOnce(&mut HeadlessAppContext, AnyWindowHandle, Entity<Host>) -> Result<T>,
+        draw: impl FnOnce(&mut TestAppContext, AnyWindowHandle, Entity<Host>) -> Result<T>,
     ) -> Result<T> {
         let drawn = window
             .entity(&self.cx)
@@ -344,21 +348,21 @@ impl SceneRenderer {
             cx.set_text_rendering_mode(TextRenderingMode::PlatformDefault);
             window.remove_window();
         })?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 }
 
 /// Draws until loading images and other tasks the first draw started have finished.
-fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Result<()> {
+fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) -> Result<()> {
     redraw(cx, window)?;
     redraw(cx, window)
 }
 
 /// Redraws the whole window. The app draws a refreshed window when the update ends.
-fn redraw(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Result<()> {
+fn redraw(cx: &mut TestAppContext, window: AnyWindowHandle) -> Result<()> {
     cx.update_window(window, |_, window, _| window.refresh())?;
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     Ok(())
 }
 
