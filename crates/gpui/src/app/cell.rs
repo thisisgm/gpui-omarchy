@@ -141,7 +141,14 @@ impl AppCell {
     #[cfg(any(test, feature = "test-support"))]
     fn finish_deferred_shutdown(&self) {
         if let Some(_runtime) = self.deferred_shutdown.take() {
-            self.try_shutdown();
+            if std::thread::panicking() {
+                // Never replace an active unwind with a second panic.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.try_shutdown();
+                }));
+            } else {
+                self.try_shutdown();
+            }
         }
     }
 

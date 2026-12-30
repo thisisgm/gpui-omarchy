@@ -3608,8 +3608,13 @@ impl App {
         update: &mut dyn FnMut(&mut dyn Any, &mut App),
     ) {
         let mut lease = self.entities.lease_erased(handle, entity_type);
-        update(lease.entity.as_deref_mut().unwrap(), self);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            update(lease.entity.as_deref_mut().unwrap(), self);
+        }));
         self.entities.end_lease_erased(handle.entity_id, lease);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     #[inline(never)]

@@ -511,7 +511,11 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::Cell,
+        panic::{AssertUnwindSafe, catch_unwind},
+        rc::Rc,
+    };
 
     use gpui::{
         Context, InteractiveElement as _, IntoElement, Role, SharedString,
@@ -636,6 +640,106 @@ mod tests {
             assert_eq!(calls.get(), (0, 0));
         })?;
         assert_eq!(calls.get(), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test thread waits for a child process proving an unwind cannot abort"
+    )]
+    fn deferred_shutdown_preserves_the_original_panic() -> Result<()> {
+        const CHILD: &str = "GPUI_DEVTOOLS_SHUTDOWN_UNWIND_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // A double panic in Drop would abort the test binary.
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "host::tests::deferred_shutdown_preserves_the_original_panic",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "shutdown child exited with {}\n{}\n{}",
+                output.status,
+                stdout,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(stdout.contains("primary preserved"));
+            print!("{stdout}");
+            return Ok(());
+        }
+
+        let mut h = host();
+        let scheduler = Arc::downgrade(h.cx.scheduler());
+        let handle = h.cx.application_handle().clone();
+        let snapshot = h.read(App::leak_detector_snapshot);
+        let observed = Rc::new(Cell::new(None));
+        let entity = h.update(|cx| {
+            let observed = observed.clone();
+            cx.new(|cx| {
+                cx.on_app_quit(move |value, _| {
+                    observed.set(Some(*value));
+                    async {}
+                })
+                .detach();
+                0
+            })
+        })?;
+        let calls = observe_host_shutdown(&mut h)?;
+        let app = h.read(App::to_async);
+        let retained = &entity;
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            app.try_update(|cx| {
+                retained.update(cx, |value, _| {
+                    *value = 7;
+                    drop(h);
+                    panic!("primary");
+                });
+            })
+        }))
+        .expect_err("the entity update panicked");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"primary"));
+        assert_eq!(observed.get(), Some(7));
+        assert_eq!(calls.get(), (1, 1));
+        drop(entity);
+        handle.read(|app| app.assert_no_new_leaks(&snapshot));
+        drop(app);
+        drop(handle);
+        assert!(scheduler.upgrade().is_none());
+        println!("primary preserved; entity restored; cleanup completed once; runtime released");
+
+        let mut h = host();
+        h.update(|cx| {
+            cx.on_app_quit(|_| async { panic!("secondary") }).detach();
+        })?;
+        let app = h.read(App::to_async);
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            app.try_update(|_| {
+                drop(h);
+                panic!("primary");
+            })
+        }))
+        .expect_err("the app update panicked");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"primary"));
+        println!("primary preserved after a quit observer panicked");
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_shutdown_propagates_observer_panic_on_normal_return() -> Result<()> {
+        let mut h = host();
+        h.update(|cx| {
+            cx.on_app_quit(|_| async { panic!("observer") }).detach();
+        })?;
+        let app = h.read(App::to_async);
+        let panic = catch_unwind(AssertUnwindSafe(|| app.try_update(|_| drop(h))))
+            .expect_err("the quit observer panic must propagate");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"observer"));
         Ok(())
     }
 
