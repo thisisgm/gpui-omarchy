@@ -221,15 +221,13 @@ impl TestAppContext {
         self.platform().quit();
     }
 
-    /// Runs the application's one-shot shutdown callback between app updates.
+    /// Shuts down the application once. If it is borrowed, shutdown runs
+    /// after the outermost borrow ends and keeps the owned runtime alive until then.
     ///
     /// Standalone app owners can call this before dropping their context. Cloned
     /// contexts do not shut down the app when dropped.
     pub fn shutdown(&self) {
-        assert!(
-            self.platform().shutdown(),
-            "cannot shut down a borrowed app"
-        );
+        self.app.cell.shutdown_when_available(self.runtime.clone());
     }
 
     /// Registers a test cleanup callback that runs before requesting shutdown.

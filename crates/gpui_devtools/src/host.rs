@@ -589,6 +589,82 @@ mod tests {
         Ok(())
     }
 
+    fn observe_host_shutdown(host: &mut Host) -> Result<Rc<Cell<(usize, usize)>>> {
+        let calls = Rc::new(Cell::new((0, 0)));
+        host.update(|cx| {
+            let calls = calls.clone();
+            cx.on_app_quit(move |cx| {
+                let (started, finished) = calls.get();
+                calls.set((started + 1, finished));
+                let calls = calls.clone();
+                let timer = cx.background_executor().timer(Duration::from_millis(1));
+                async move {
+                    timer.await;
+                    let (started, finished) = calls.get();
+                    calls.set((started, finished + 1));
+                }
+            })
+            .detach();
+        })?;
+        Ok(calls)
+    }
+
+    #[test]
+    fn dropping_the_host_during_read_defers_shutdown() -> Result<()> {
+        let mut host = host();
+        let calls = observe_host_shutdown(&mut host)?;
+        let app = host.read(App::to_async);
+        app.try_read(|_| {
+            app.try_read(|_| {
+                drop(host);
+                assert_eq!(calls.get(), (0, 0));
+            })
+            .unwrap();
+            assert_eq!(calls.get(), (0, 0));
+        })?;
+        assert_eq!(calls.get(), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_host_during_update_defers_shutdown() -> Result<()> {
+        let mut host = host();
+        let calls = observe_host_shutdown(&mut host)?;
+        let app = host.read(App::to_async);
+        app.try_update(|_| {
+            drop(host);
+            assert_eq!(calls.get(), (0, 0));
+        })?;
+        assert_eq!(calls.get(), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_host_after_direct_shutdown_preserves_reopened_windows() -> Result<()> {
+        let mut host = host();
+        host.open(size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| Label("Main".into()))
+        })?;
+        let calls = observe_host_shutdown(&mut host)?;
+        host.update(App::shutdown)?;
+        assert_eq!(calls.get(), (1, 1));
+
+        let reopened = host
+            .cx
+            .open_headless_window(size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| Label("Reopened".into()))
+            })?;
+        let clone = host.cx.clone();
+        drop(host);
+        assert!(clone.platform().window(reopened.into()).is_some());
+
+        clone.update(|cx| cx.quit());
+        clone.run_until_parked();
+        assert!(clone.platform().window(reopened.into()).is_some());
+        assert_eq!(calls.get(), (1, 1));
+        Ok(())
+    }
+
     #[test]
     fn only_open_windows_count_as_inspected() -> Result<()> {
         let mut host = host();

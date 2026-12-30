@@ -225,11 +225,6 @@ impl TestPlatform {
             .map(TestWindow::from_state)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn shutdown(&self) -> bool {
-        self.quit_callback.run()
-    }
-
     #[cfg(feature = "bench-support")]
     pub(crate) fn windows(&self) -> Vec<TestWindow> {
         self.windows

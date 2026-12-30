@@ -9,11 +9,17 @@ use std::{
 
 use super::AppResources;
 
+#[cfg(any(test, feature = "test-support"))]
+use gpui_scheduler::TestRuntime;
+
 /// External access to the application. Only shutdown manages its own effects.
 pub(crate) struct AppCell {
     app: RefCell<App>,
     pub(super) resources: AppResources,
     borrow_origin: Cell<Option<BorrowOrigin>>,
+    // A deferred shutdown can belong to a context with an externally owned runtime.
+    #[cfg(any(test, feature = "test-support"))]
+    deferred_shutdown: Cell<Option<Option<Rc<TestRuntime>>>>,
 }
 
 type BorrowOrigin = (&'static Location<'static>, &'static str);
@@ -69,6 +75,8 @@ impl AppCell {
             resources: app.resources.clone(),
             app: RefCell::new(app),
             borrow_origin: Cell::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            deferred_shutdown: Cell::new(None),
         }
     }
 
@@ -82,6 +90,9 @@ impl AppCell {
         self.check_available()?;
         let attempted = (Location::caller(), "shared");
         let starts_borrow_group = self.app.try_borrow_mut().is_ok();
+        // Declare the guard first so it runs after the outermost borrow is released.
+        #[cfg(any(test, feature = "test-support"))]
+        let _shutdown;
         let app = self
             .app
             .try_borrow()
@@ -91,6 +102,11 @@ impl AppCell {
             })?;
         if starts_borrow_group {
             self.borrow_origin.set(Some(attempted));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            _shutdown =
+                starts_borrow_group.then(|| DropGuard::new(self, Self::finish_deferred_shutdown));
         }
         let _trace = trace_borrow();
         Ok(read(&app))
@@ -112,6 +128,21 @@ impl AppCell {
     #[track_caller]
     pub(super) fn try_shutdown(&self) -> bool {
         self.try_with_mut(App::shutdown).is_ok()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn shutdown_when_available(&self, runtime: Option<Rc<TestRuntime>>) {
+        if !self.try_shutdown() {
+            let runtime = self.deferred_shutdown.take().flatten().or(runtime);
+            self.deferred_shutdown.set(Some(runtime));
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn finish_deferred_shutdown(&self) {
+        if let Some(_runtime) = self.deferred_shutdown.take() {
+            self.try_shutdown();
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -147,6 +178,8 @@ impl AppCell {
     fn try_with_mut<R>(&self, f: impl FnOnce(&mut App) -> R) -> Result<R, AppAccessError> {
         self.check_available()?;
         let attempted = (Location::caller(), "mutable");
+        #[cfg(any(test, feature = "test-support"))]
+        let _shutdown;
         let mut app = self
             .app
             .try_borrow_mut()
@@ -155,6 +188,10 @@ impl AppCell {
                 origin: self.borrow_origin.get(),
             })?;
         self.borrow_origin.set(Some(attempted));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            _shutdown = DropGuard::new(self, Self::finish_deferred_shutdown);
+        }
         let _trace = trace_borrow();
         Ok(f(&mut app))
     }

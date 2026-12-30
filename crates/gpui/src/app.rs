@@ -940,6 +940,7 @@ pub struct App {
     pub(crate) this: Weak<AppCell>,
     resources: AppResources,
     pub(crate) platform: Rc<dyn Platform>,
+    shutdown_started: bool,
 
     pub(crate) actions: Rc<ActionRegistry>,
     pub(crate) active_drag: Option<AnyDrag>,
@@ -1103,6 +1104,7 @@ impl App {
                 dev_state: Default::default(),
                 this: this.clone(),
                 platform: platform.clone(),
+                shutdown_started: false,
                 resources,
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 actions: Rc::new(ActionRegistry::default()),
@@ -1325,12 +1327,16 @@ impl App {
     #[cfg(all(feature = "test-support", not(any(test, gpui_leak_detection))))]
     pub fn assert_no_new_leaks(&self, _snapshot: &LeakDetectorSnapshot) {}
 
-    /// Quit the application gracefully.
+    /// Quit the application gracefully. Repeated calls have no effect.
     ///
     /// Native applications give handlers registered with [`Context::on_app_quit`]
     /// [`SHUTDOWN_TIMEOUT`] to complete. WebAssembly runs them asynchronously as best-effort cleanup
     /// because its event-loop thread cannot block.
     pub fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.shutdown_started, true) {
+            return;
+        }
+
         // Requested first so the final hang poll overlaps with the quit
         // handlers. It's awaited alongside them, within `SHUTDOWN_TIMEOUT`.
         #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
