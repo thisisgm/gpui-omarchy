@@ -1152,3 +1152,36 @@ one-shot failures. The test macro still cleans up sibling apps after a panic.
 Devtools and the visual catalog use the same headless test builder and keep
 the fork's text system, renderer selection, frame feedback, and memory
 reclamation hooks.
+
+## Wave 5C-7 validation
+
+The final Wave 5C upstream base is `20a819b73d`. The fork's `gpui` package
+omits `links = "gpui"`, allowing Cargo to resolve Kit's optional GPUI Fast
+alongside the official GPUI family in the lockfile. The empty
+`gpui_scheduler/wasm-threads` feature lets Cargo resolve the web backend's
+feature request on Linux without adding `wasm_thread`.
+
+With `longbridge/gpui-kit` at `1f2938c2a321dfd5de0bdfd0c8f8d88200d35048`
+and the crates.io GPUI family patched to this fork, all three Linux profiles
+resolved one active `gpui` core with zero resolver errors. The range setter
+`set_selected_text_range(Range<usize>)` and defaulted
+`set_selected_text_range_with_direction(UTF16Selection)` cleared `E0053`
+with Kit's selection handler unchanged.
+
+Pristine Kit reached rustc in every profile. Its base crate reported
+`E0061` for the missing scroll viewport and `E0004` for `ScrollDelta::Pages`.
+Default and Wayland-only also reported `E0599` for the test scheduler query.
+After adapting the base crate, compilation exposed `E0063` for missing
+`Keystroke` fields, `E0423` for the private `FontFeatures` constructor and
+`E0061` for a carousel scroll viewport. Kit's test helper also needed to
+call `Window::draw` directly because the fork clears the arena internally.
+
+| Linux profile with scratch Kit adaptations | `cargo check --all-targets` | `cargo test` smoke tests |
+| --- | --- | --- |
+| Default Kit features | Passed | 1 passed |
+| Wayland-only (`gpui-pre,component`) | Passed | 1 passed |
+| Default plus Kit `test-support` and `gpui_semantic`, `gpui_motion`, `gpui_devtools` | Passed | 2 passed |
+
+The smoke consumer tests Kit's exports and action macro. The add-on profile
+also initializes Kit and draws a simulated window with the devtools text
+system, routes a semantic field key, and exercises a motion primitive.

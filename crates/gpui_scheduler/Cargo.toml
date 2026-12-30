@@ -24,6 +24,8 @@ features = ["test-support"]
 [features]
 # `TestScheduler`, `TestRuntime` and `TestClock`.
 test-support = ["dep:backtrace", "dep:blocking", "dep:rand"]
+# Keeps cross-platform dependents resolvable on Linux without pulling in wasm_thread.
+wasm-threads = []
 
 [dependencies]
 async-task.workspace = true

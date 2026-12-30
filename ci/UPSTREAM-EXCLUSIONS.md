@@ -18,18 +18,21 @@ are absent from the 0.3.0 import:
   filter script and its expected list are removed.
 - Logging target-name assertion: passes on the 0.3.0 `gpui_util`.
 
-One test helper allows `clippy::disallowed_methods`:
-`gpui_scheduler::test_scheduler::lock_order::tests::run_child` starts the test
-binary as a child process with piped standard streams, which the smol
-replacement named by `clippy.toml` cannot preserve. The child-process tests in
-`gpui_platform_linux` carry the same allowance.
+Scoped `clippy::disallowed_methods` exceptions cover synchronous child-process
+tests in `gpui_scheduler`, `gpui_platform_linux`, `gpui_platform`,
+`gpui_devtools`, `gpui_visual_tests`, `gpui_renderer_wgpu`, and `gpui`.
+The scheduler lock-order test needs piped standard streams. The Linux platform
+also has exceptions for application restart and `xdg-open` on a background
+thread. `gpui` separately exempts its build script.
 
 ## Gates
 
 `ci/check.sh` runs, in order: `cargo fmt --check`; workspace Clippy with all
 targets; Clippy on `gpui_platform` with `--no-default-features` and
-`wayland,x11,font-kit,multithreaded`; a check that this slim build does not
-resolve `zbus` 6.x; the fixed item size integration test; the workspace tests;
+`wayland,x11,font-kit,multithreaded`; a normal and build dependency check that
+rejects `zbus` 6.x, `ashpd`, `oo7`, `notify-rust`, `smol`, `zed-scap`, `scap`,
+`jiff`, `icu_segmenter`, and `regex` in that slim build; the fixed item size
+integration test; the workspace tests;
 the `gpui_platform_linux` library tests with `--no-default-features` and
 `wayland,x11,font-kit`; and the workspace doctests. Test gates export
 `GPUI_LEAK_DETECTION=1`, which `crates/gpui/build.rs` turns into
@@ -39,16 +42,11 @@ the `gpui_platform_linux` library tests with `--no-default-features` and
 
 When `cargo-deny` is installed, `ci/check.sh` runs the license and advisory checks.
 
-`cargo deny check licenses` rejects 15 crates under `Unicode-3.0` that the 0.3.0
-import brings in through `icu_segmenter`: `icu_collections`, `icu_locale_core`,
-`icu_locale_fallback`, `icu_locale_fallback_data`, `icu_normalizer`,
-`icu_normalizer_data`, `icu_properties`, `icu_properties_data`, `icu_provider`,
-`icu_segmenter`, `icu_segmenter_data`, `tinystr`, `yoke`, `zerovec` and
-`zerovec-derive`. No fork change adds them. Since `gpui` stopped depending on
-`icu_segmenter`, the `icu_locale_fallback`, `icu_locale_fallback_data`,
-`icu_segmenter` and `icu_segmenter_data` crates have left the graph; the rest
-remain through `url`. `deny.toml` allows `Unicode-3.0` globally, as
-[the license baseline](LICENSE-BASELINE.md) records.
+`cargo deny check licenses` includes development dependencies. `deny.toml`
+allows Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, Unicode-3.0, and Zlib
+globally. `Unicode-3.0` covers ICU dependencies still present through `url`.
+The six inherited crate-specific license exceptions are pinned to exact
+versions in [the license baseline](LICENSE-BASELINE.md).
 
 ## Removal policy
 
