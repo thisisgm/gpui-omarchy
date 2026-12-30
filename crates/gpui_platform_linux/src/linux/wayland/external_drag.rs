@@ -389,6 +389,13 @@ impl<Source: DragDataSource, Icon, Window: Clone, TimerToken>
         effects
     }
 
+    /// Cancels an active drag and retires idle finishing sources belonging to the matching window.
+    ///
+    /// Finishing sources with an actively draining `wl_data_source::Event::Send` are kept alive
+    /// under their existing finish timer and write deadline so cancelling a follow-up drag cannot
+    /// truncate an earlier in-flight transfer. If this cancel emits `FileDropEvent::Ended`, any
+    /// deferred `pending_ended` on retained finishing entries for that window is cleared so they
+    /// cannot emit a duplicate `Ended` upon completion.
     pub fn cancel_for_window(
         &mut self,
         matches_window: impl Fn(&Window) -> bool,
@@ -410,7 +417,7 @@ impl<Source: DragDataSource, Icon, Window: Clone, TimerToken>
 
         let mut remaining = VecDeque::with_capacity(self.finishing.len());
         while let Some(entry) = self.finishing.pop_front() {
-            if matches_window(&entry.window) {
+            if matches_window(&entry.window) && !entry.source.has_active_sends() {
                 let send_ended = !pushed_ended && entry.pending_ended;
                 Self::terminate_finishing_entry(
                     entry,
@@ -424,6 +431,13 @@ impl<Source: DragDataSource, Icon, Window: Clone, TimerToken>
                 cancelled = true;
             } else {
                 remaining.push_back(entry);
+            }
+        }
+        if pushed_ended {
+            for entry in &mut remaining {
+                if matches_window(&entry.window) {
+                    entry.pending_ended = false;
+                }
             }
         }
         self.finishing = remaining;
@@ -1026,11 +1040,160 @@ mod tests {
     }
 
     #[test]
+    fn cancel_for_window_preserves_actively_sending_finishing_source() {
+        let mut mgr: ExternalDragManager<FakeSource, u32, u32, u64> =
+            ExternalDragManager::default();
+
+        // Drag A dropped on window 10 and is actively draining a send.
+        let drag_a = FakeSource::new(1);
+        mgr.set_active(active_drag(
+            drag_a.clone(),
+            10,
+            101,
+            1,
+            vec![NativeDragAction::Copy],
+        ));
+        let drop_a = mgr.on_source_event(&1, DragSourceEvent::DropPerformed, true);
+        let finish_a = drop_a.schedule_finish_timer.unwrap();
+        assert!(mgr.set_finish_timer(finish_a, 1001).is_none());
+        drag_a.set_active_sends(1);
+
+        // An earlier finishing source on window 10 that was sending when Drag B started
+        // and has since gone idle while waiting for DndFinished.
+        let idle_c = FakeSource::new(2);
+        mgr.set_active(active_drag(
+            idle_c.clone(),
+            10,
+            102,
+            2,
+            vec![NativeDragAction::Copy],
+        ));
+        let drop_c = mgr.on_source_event(&2, DragSourceEvent::DropPerformed, false);
+        let finish_c = drop_c.schedule_finish_timer.unwrap();
+        assert!(mgr.set_finish_timer(finish_c, 1002).is_none());
+        idle_c.set_active_sends(1);
+
+        // Drag B starts on window 10; both actively sending sources survive retire_finishing.
+        let retire_fx = mgr.retire_finishing_for_new_drag();
+        assert!(retire_fx.events.is_empty());
+        assert_eq!(mgr.finishing_len(), 2);
+
+        let drag_b = FakeSource::new(3);
+        mgr.set_active(active_drag(
+            drag_b.clone(),
+            10,
+            103,
+            3,
+            vec![NativeDragAction::Copy],
+        ));
+        // Source C's write finishes (now idle), while Drag A is still actively sending.
+        idle_c.set_active_sends(0);
+
+        // Cancelling window 10 cancels Drag B and retires idle C, but keeps Drag A draining.
+        let (cancelled, fx) = mgr.cancel_for_window(|w| *w == 10);
+        assert!(cancelled);
+        assert!(!mgr.is_active());
+        assert_eq!(drag_b.cancel_count(), 1);
+        assert_eq!(drag_b.destroy_count(), 1);
+        assert_eq!(idle_c.cancel_count(), 1);
+        assert_eq!(idle_c.destroy_count(), 1);
+        assert_eq!(mgr.finishing_len(), 1);
+        assert_eq!(drag_a.cancel_count(), 0);
+        assert_eq!(drag_a.destroy_count(), 0);
+        assert_eq!(fx.retired_icons, vec![1000]);
+        assert_eq!(fx.cancel_timers, vec![1002]);
+        assert_eq!(fx.ended_windows, vec![10]);
+        assert!(fx.flush_connection);
+        assert_eq!(
+            fx.events,
+            vec![
+                NativeDragEvent {
+                    source_id: 103,
+                    action: None,
+                    phase: NativeDragPhase::Cancelled,
+                },
+                NativeDragEvent {
+                    source_id: 102,
+                    action: Some(NativeDragAction::Copy),
+                    phase: NativeDragPhase::Cancelled,
+                },
+            ]
+        );
+
+        // A repeat cancel while Drag A is still sending leaves Drag A untouched.
+        let (cancelled_again, repeat_fx) = mgr.cancel_for_window(|w| *w == 10);
+        assert!(!cancelled_again);
+        assert!(repeat_fx.events.is_empty());
+        assert_eq!(mgr.finishing_len(), 1);
+        assert_eq!(drag_a.cancel_count(), 0);
+        assert_eq!(drag_a.destroy_count(), 0);
+
+        // When Drag A completes, it finishes cleanly without emitting a duplicate Ended.
+        drag_a.set_active_sends(0);
+        let finish_fx = mgr.on_source_event(&1, DragSourceEvent::Finished, false);
+        assert_eq!(mgr.finishing_len(), 0);
+        assert_eq!(drag_a.cancel_count(), 1);
+        assert_eq!(drag_a.destroy_count(), 1);
+        assert_eq!(finish_fx.cancel_timers, vec![1001]);
+        assert!(finish_fx.ended_windows.is_empty());
+        assert_eq!(
+            finish_fx.events,
+            vec![NativeDragEvent {
+                source_id: 101,
+                action: Some(NativeDragAction::Copy),
+                phase: NativeDragPhase::Finished,
+            }]
+        );
+
+        // Also verify pending_ended is cleared on a retained actively-sending entry when
+        // cancel_for_window emits Ended via another entry on the same window.
+        let drag_d = FakeSource::new(4);
+        mgr.set_active(active_drag(
+            drag_d.clone(),
+            20,
+            201,
+            4,
+            vec![NativeDragAction::Copy],
+        ));
+        let drop_d = mgr.on_source_event(&4, DragSourceEvent::DropPerformed, true);
+        let finish_d = drop_d.schedule_finish_timer.unwrap();
+        assert!(mgr.set_finish_timer(finish_d, 2001).is_none());
+        drag_d.set_active_sends(1);
+
+        let idle_e = FakeSource::new(5);
+        mgr.set_active(active_drag(
+            idle_e.clone(),
+            20,
+            202,
+            5,
+            vec![NativeDragAction::Copy],
+        ));
+        let drop_e = mgr.on_source_event(&5, DragSourceEvent::DropPerformed, true);
+        let finish_e = drop_e.schedule_finish_timer.unwrap();
+        assert!(mgr.set_finish_timer(finish_e, 2002).is_none());
+
+        let (cancelled_w20, fx_w20) = mgr.cancel_for_window(|w| *w == 20);
+        assert!(cancelled_w20);
+        assert_eq!(idle_e.destroy_count(), 1);
+        assert_eq!(drag_d.destroy_count(), 0);
+        assert_eq!(fx_w20.ended_windows, vec![20]);
+
+        drag_d.set_active_sends(0);
+        let finish_d_fx = mgr.on_source_event(&4, DragSourceEvent::Finished, false);
+        assert!(finish_d_fx.ended_windows.is_empty());
+        assert_eq!(drag_d.destroy_count(), 1);
+    }
+
+    #[test]
     fn timeout_expiry_cancels_in_flight_transfer_write_immediately() {
         use crate::linux::transfer;
         use std::{
             fs::File,
-            os::{fd::OwnedFd, unix::net::UnixStream},
+            io::Read as _,
+            os::{
+                fd::{AsRawFd as _, OwnedFd},
+                unix::net::UnixStream,
+            },
             sync::Arc,
             time::Instant,
         };
@@ -1083,9 +1246,38 @@ mod tests {
         let drop_fx = mgr.on_source_event(&7, DragSourceEvent::DropPerformed, false);
         let finish_id = drop_fx.schedule_finish_timer.unwrap();
 
-        // Spawn a stalled write larger than the socket buffer whose reader never drains.
-        let (_reader, writer) = UnixStream::pair().unwrap();
-        let start = Instant::now();
+        // Spawn a stalled write larger than the shrunk socket buffer, wait until the writer
+        // has sent a prefix, and then stop draining so the remaining write stalls in-flight.
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        let buf_size: libc::c_int = 4096;
+        unsafe {
+            assert_eq!(
+                libc::setsockopt(
+                    writer.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    &buf_size as *const _ as *const libc::c_void,
+                    std::mem::size_of_val(&buf_size) as libc::socklen_t,
+                ),
+                0,
+                "shrink SO_SNDBUF"
+            );
+            assert_eq!(
+                libc::setsockopt(
+                    reader.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    &buf_size as *const _ as *const libc::c_void,
+                    std::mem::size_of_val(&buf_size) as libc::socklen_t,
+                ),
+                0,
+                "shrink SO_RCVBUF"
+            );
+        }
+        reader
+            .set_read_timeout(Some(transfer::TRANSFER_TIMEOUT))
+            .unwrap();
+
         let writer_thread = std::thread::spawn(move || {
             transfer::write(
                 File::from(OwnedFd::from(writer)),
@@ -1095,6 +1287,13 @@ mod tests {
             )
         });
 
+        let mut prefix = [0u8; 4096];
+        reader
+            .read_exact(&mut prefix)
+            .expect("writer thread must emit payload prefix before timeout expiry");
+        assert_eq!(prefix, [b'x'; 4096]);
+
+        let cancel_start = Instant::now();
         let timeout_fx = mgr.expire_finishing(finish_id);
         assert_eq!(destroyed.get(), 1);
         assert_eq!(
@@ -1109,8 +1308,9 @@ mod tests {
         let write_result = writer_thread.join().unwrap();
         assert_eq!(write_result, Err(gpui::ClipboardReadError::Cancelled));
         assert!(
-            start.elapsed() < transfer::TRANSFER_TIMEOUT,
+            cancel_start.elapsed() < transfer::TRANSFER_TIMEOUT,
             "stalled write must abort promptly on cancel rather than waiting for TRANSFER_TIMEOUT"
         );
+        drop(reader);
     }
 }
