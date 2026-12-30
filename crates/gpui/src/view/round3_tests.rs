@@ -485,6 +485,125 @@ fn round3_memo_external_group_active(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+struct NestedGroup {
+    stamp: Rc<Cell<u8>>,
+    active: bool,
+}
+
+impl Render for NestedGroup {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let active = self.active;
+        div().relative().size_full().child(
+            div()
+                .absolute()
+                .left(px(120.))
+                .size(px(40.))
+                .group("row")
+                .child(
+                    memo("group", self.stamp.get(), move |_, _| {
+                        div()
+                            .size_full()
+                            .group("row")
+                            .child(
+                                memo("target", (), move |_, _| {
+                                    let target = div().id("target").size_full().bg(black());
+                                    if active {
+                                        target.group_active("row", |style| style.bg(white()))
+                                    } else {
+                                        target.group_hover("row", |style| style.bg(white()))
+                                    }
+                                    .into_any_element()
+                                })
+                                .size(px(40.)),
+                            )
+                            .into_any_element()
+                    })
+                    .absolute()
+                    .left(px(-120.))
+                    .w(px(100.))
+                    .h(px(40.)),
+                ),
+        )
+    }
+}
+
+fn nested_memo_group(cx: &mut TestAppContext, active: bool) {
+    for refreshing in [true, false] {
+        let stamp = Rc::new(Cell::new(0));
+        let handle = cx.add_window(|_, _| NestedGroup {
+            stamp: stamp.clone(),
+            active,
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.simulate_mouse_move(point(px(170.), px(100.)), cx);
+            window.refresh();
+            window.draw(cx);
+            assert_eq!(window.frame_cache_stats().misses, 2);
+
+            stamp.set(1);
+            if refreshing {
+                window.refresh();
+            }
+            window.draw(cx);
+            if !refreshing {
+                assert_eq!(
+                    window.frame_cache_stats().hits,
+                    1,
+                    "only the target replays"
+                );
+                assert_eq!(window.frame_cache_stats().misses, 1);
+            }
+
+            if refreshing {
+                window.refresh();
+            }
+            window.draw(cx);
+            if !refreshing {
+                assert_eq!(
+                    window.frame_cache_stats().hits,
+                    1,
+                    "the whole group replays"
+                );
+                assert_eq!(window.frame_cache_stats().misses, 0);
+            }
+            assert!(!white_at(window, 20.));
+
+            let position = point(px(70.), px(20.));
+            if active {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            } else {
+                window.simulate_mouse_move(position, cx);
+            }
+            if refreshing {
+                window.refresh();
+            }
+            window.draw(cx);
+            assert!(
+                white_at(window, 20.),
+                "row styling after rebuild and replay (refreshing: {refreshing})"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui::test]
+fn nested_memo_group_hover_survives_parent_rebuild(cx: &mut TestAppContext) {
+    nested_memo_group(cx, false);
+}
+
+#[gpui::test]
+fn nested_memo_group_active_survives_parent_rebuild(cx: &mut TestAppContext) {
+    nested_memo_group(cx, true);
+}
+
 #[gpui::test]
 fn round3_memo_stationary_hover_then_leave(cx: &mut TestAppContext) {
     let (handle, sibling, x) = open_memo(

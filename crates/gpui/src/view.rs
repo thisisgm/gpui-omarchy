@@ -1457,6 +1457,160 @@ mod tests {
         }
     }
 
+    struct NestedA11y {
+        depth: usize,
+        x: Rc<Cell<Pixels>>,
+        inner_x: Rc<Cell<Pixels>>,
+        focus: FocusHandle,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for NestedA11y {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let inner_x = self.inner_x.get();
+            let depth = self.depth;
+            let focus = self.focus.clone();
+            let clicks = self.clicks.clone();
+            div().relative().size_full().child(
+                memo("outer", inner_x, move |_, _| {
+                    div()
+                        .id("outer-group")
+                        .role(Role::Group)
+                        .relative()
+                        .size_full()
+                        .child(
+                            div()
+                                .absolute()
+                                .left(inner_x)
+                                .size(px(32.))
+                                .child(nested_a11y_child(depth - 1, focus, clicks)),
+                        )
+                        .into_any_element()
+                })
+                .absolute()
+                .left(self.x.get())
+                .top(px(24.))
+                .size(px(48.)),
+            )
+        }
+    }
+
+    fn nested_a11y_child(
+        depth: usize,
+        focus: FocusHandle,
+        clicks: Rc<Cell<usize>>,
+    ) -> impl IntoElement {
+        memo("inner", (), move |_, _| {
+            let node = div().id("node").size_full();
+            if depth == 1 {
+                node.role(Role::Button)
+                    .track_focus(&focus)
+                    .on_a11y_action(Action::Click, move |_, _, _| clicks.set(clicks.get() + 1))
+                    .into_any_element()
+            } else {
+                node.role(Role::Group)
+                    .child(nested_a11y_child(depth - 1, focus, clicks))
+                    .into_any_element()
+            }
+        })
+        .size_full()
+    }
+
+    fn nested_a11y_recording_is_linear(cx: &mut TestAppContext, depth: usize) {
+        let x = Rc::new(Cell::new(px(16.)));
+        let inner_x = Rc::new(Cell::new(px(0.)));
+        let clicks = Rc::new(Cell::new(0));
+        let handle = cx.add_window(|_, cx| NestedA11y {
+            depth,
+            x: x.clone(),
+            inner_x: inner_x.clone(),
+            focus: cx.focus_handle(),
+            clicks: clicks.clone(),
+        });
+        let native = cx.test_window(handle.into());
+        cx.update_window(handle.into(), |root, window, cx| {
+            let focus = root
+                .downcast::<NestedA11y>()
+                .unwrap()
+                .read(cx)
+                .focus
+                .clone();
+            window.simulate_mouse_move(point(px(200.), px(100.)), cx);
+            focus.focus(window, cx);
+            window.a11y.set_active_for_test(true);
+
+            let mut history = |refreshing| {
+                x.set(px(16.));
+                inner_x.set(px(0.));
+                window.refresh();
+                window.draw(cx);
+                assert_eq!(window.frame_records.retained_a11y_counts(), (depth, 1));
+
+                let initial = window.last_a11y_update().unwrap().tree;
+                let button = initial.focus;
+                assert!(
+                    initial
+                        .nodes
+                        .iter()
+                        .any(|(id, node)| *id == button && node.role() == Role::Button)
+                );
+                let initial_bounds = window.a11y.node_bounds[&button];
+                let mut stages = Vec::new();
+                for (outer, inner) in [(16., 8.), (96., 8.)] {
+                    x.set(px(outer));
+                    inner_x.set(px(inner));
+                    if refreshing {
+                        window.refresh();
+                    }
+                    let updates = native.a11y_tree_updates();
+                    window.draw(cx);
+                    if !refreshing {
+                        assert_eq!(
+                            window.frame_cache_stats().hits,
+                            1,
+                            "outer {outer}, inner {inner}"
+                        );
+                        assert_eq!(window.frame_cache_stats().misses, usize::from(outer == 16.));
+                    }
+                    assert_eq!(window.frame_records.retained_a11y_counts(), (depth, 1));
+                    assert_eq!(native.a11y_tree_updates(), updates + 1);
+                    let delta = native.last_a11y_tree_update().unwrap();
+                    assert!(delta.tree.is_none());
+                    assert!(!delta.nodes.is_empty());
+                    assert_eq!(delta.focus, button);
+
+                    let tree = window.last_a11y_update().unwrap().tree.clone();
+                    assert_eq!(tree.focus, button);
+                    let bounds = window.a11y.node_bounds[&button];
+                    assert_eq!(
+                        bounds,
+                        initial_bounds + point(px(outer + inner - 16.), px(0.))
+                    );
+                    let previous_clicks = clicks.get();
+                    click_button(button, window, cx);
+                    assert_eq!(clicks.get(), previous_clicks + 1);
+                    stages.push((tree.nodes, bounds, delta.nodes, delta.focus));
+                }
+                let updates = native.a11y_tree_updates();
+                window.draw(cx);
+                assert_eq!(native.a11y_tree_updates(), updates);
+                stages
+            };
+            assert_eq!(history(false), history(true));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn nested_a11y_recording_is_linear_at_32(cx: &mut TestAppContext) {
+        nested_a11y_recording_is_linear(cx, 32);
+    }
+
+    #[gpui::test]
+    fn nested_a11y_recording_is_linear_at_64(cx: &mut TestAppContext) {
+        nested_a11y_recording_is_linear(cx, 64);
+    }
+
     struct MemoRoot {
         builds: Rc<Cell<usize>>,
         action: Rc<Cell<u32>>,
@@ -1563,13 +1717,9 @@ mod tests {
             visible.set(false);
             window.draw(cx);
             for frame in [&window.rendered_frame, &window.next_frame] {
-                assert!(
-                    !frame
-                        .element_states
-                        .keys()
-                        .any(|(_, ty)| *ty == TypeId::of::<Option<CachedSubtree<u32>>>()
-                            || *ty == TypeId::of::<Entity<MemoNotifier>>())
-                );
+                assert!(!frame.element_states.keys().any(|(_, ty)| *ty
+                    == TypeId::of::<Option<Box<CachedSubtree<u32>>>>()
+                    || *ty == TypeId::of::<Entity<MemoNotifier>>()));
             }
             assert!(hitboxes(window, b).is_empty());
             action.set(u32::MAX);

@@ -2457,7 +2457,7 @@ impl Interactivity {
                                                     for (action, listener) in
                                                         self.a11y_action_listeners.drain(..)
                                                     {
-                                                        window.a11y.record_action(
+                                                        window.record_a11y_action(
                                                             node_id, action, listener,
                                                         );
                                                     }

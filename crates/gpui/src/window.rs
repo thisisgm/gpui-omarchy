@@ -136,9 +136,9 @@ use native_view::NativeViewState;
 pub use style::DebugBelow;
 use tab_stop::{TabStopMap, TabStopOperation};
 
-use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
+use self::a11y::{A11y, PrepaintIndex, PrepaintSpan, RecordedPaint};
 use self::mirror::{Mirror, MirrorUnit, PresentedRawMask};
 use self::mirror_coordinates::MirrorCapture;
 use self::mirror_input::MirrorInput;
@@ -552,11 +552,11 @@ impl GroupMouseBinding {
         Self { name, hitbox }
     }
 
-    fn reuse(&mut self, record: FrameRecordId, records: &FrameRecords, cx: &mut App) {
+    fn reuse(&mut self, is_internal: impl FnOnce(FrameRecordId) -> bool, cx: &mut App) {
         let internal = self
             .hitbox
             .and_then(|hitbox| hitbox.owner)
-            .is_some_and(|owner| records.in_paint_subtree(record, owner));
+            .is_some_and(is_internal);
         if !internal {
             self.hitbox = GroupHitboxes::binding(&self.name, cx);
         }
@@ -1112,7 +1112,6 @@ pub(crate) struct PrepaintStateIndex {
     dispatch_parent: Option<DispatchNodeId>,
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
-    a11y: a11y::PrepaintIndex,
 }
 
 #[derive(Clone, Default)]
@@ -1127,7 +1126,6 @@ pub(crate) struct PaintIndex {
     mirror_scope: Option<usize>,
     mirror_scopes_index: usize,
     line_layout_index: LineLayoutIndex,
-    a11y: usize,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     painted_texts_index: usize,
 }
@@ -6036,6 +6034,7 @@ impl Window {
                         self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
                     let scope = self.next_frame.deferred_draws[deferred_draw_ix].present_scope;
                     let record = self.frame_records.allocate();
+                    let a11y_start = self.a11y.prepaint_index();
                     let previous = self.frame_records.enter_prepaint(record);
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_present_scope(scope, |window| {
@@ -6055,7 +6054,7 @@ impl Window {
                             });
                         });
                     });
-                    self.frame_records.leave(previous);
+                    self.finish_prepaint_record(record, previous, a11y_start);
                     self.next_frame.deferred_draws[deferred_draw_ix].paint_record = Some(record);
                     self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
                         accessed_entities;
@@ -6074,7 +6073,7 @@ impl Window {
                         record,
                         shift: None,
                     };
-                    self.reuse_prepaint(prepaint_range, ReplayOffset::default(), link);
+                    self.reuse_prepaint(prepaint_range, Point::default(), link);
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -6178,11 +6177,6 @@ impl Window {
             self.mirror.scope = previous_scope;
             (self.mirror.hitbox_start, self.mirror.hitbox_end) = previous_end;
             deferred_draw.paint_range = paint_start..paint_end;
-            self.capture_a11y_recording(
-                deferred_draw.paint_record.unwrap(),
-                &deferred_draw.prepaint_range,
-                &deferred_draw.paint_range,
-            );
         }
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
@@ -6200,7 +6194,6 @@ impl Window {
             dispatch_parent: self.next_frame.dispatch_tree.active_node_id(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
-            a11y: self.a11y.prepaint_index(),
         }
     }
 
@@ -6237,15 +6230,17 @@ impl Window {
     fn reuse_prepaint(
         &mut self,
         range: Range<PrepaintStateIndex>,
-        offset: ReplayOffset,
+        device_delta: Point<ScaledPixels>,
         link: PrepaintLink,
     ) {
         self.frame_records.attach_prepaint(link);
         // Same-origin replay must carry the marker into enclosing cache ranges.
         self.next_frame.non_translatable_prepaint_count +=
             range.end.non_translatable_prepaint_count - range.start.non_translatable_prepaint_count;
-        if let Some(recording) = self.frame_records.a11y(link.record) {
-            self.a11y.replay_prepaint(recording, offset.device);
+        if let Some(start) = self.a11y.prepaint_index() {
+            self.frame_records
+                .replay_a11y(link.record, &mut self.a11y, start, device_delta);
+            self.note_prepaint_a11y(link.record, start, device_delta);
         }
         let pointer = &mut self.next_frame.pointer;
         self.frame_records
@@ -6342,7 +6337,6 @@ impl Window {
             mirror_scope: self.mirror.scope,
             mirror_scopes_index: self.next_frame.pointer.mirror_input.scopes.len(),
             line_layout_index: self.text_system.layout_index(),
-            a11y: self.a11y.paint_index(),
             #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             painted_texts_index: self.next_frame.painted_texts.len(),
         }
@@ -6448,17 +6442,37 @@ impl Window {
         }
     }
 
-    fn capture_a11y_recording(
+    fn finish_prepaint_record(
         &mut self,
         record: FrameRecordId,
-        prepaint: &Range<PrepaintStateIndex>,
-        paint: &Range<PaintIndex>,
+        parent: Option<FrameRecordId>,
+        start: Option<PrepaintIndex>,
     ) {
-        let recording = self.a11y.capture_recording(
-            prepaint.start.a11y..prepaint.end.a11y,
-            paint.start.a11y..paint.end.a11y,
-        );
-        self.frame_records.set_a11y(record, recording);
+        self.frame_records.leave(parent);
+        if let Some(start) = start
+            && let Some(end) = self.a11y.prepaint_index()
+        {
+            self.frame_records
+                .capture_prepaint_a11y(record, start..end, &self.a11y);
+            self.note_prepaint_a11y(record, start, Point::default());
+        }
+    }
+
+    fn note_prepaint_a11y(
+        &mut self,
+        record: FrameRecordId,
+        start: PrepaintIndex,
+        delta: Point<ScaledPixels>,
+    ) {
+        if let Some(end) = self.a11y.prepaint_index() {
+            self.frame_records.note_prepaint_a11y(
+                record,
+                PrepaintSpan {
+                    range: start..end,
+                    delta,
+                },
+            );
+        }
     }
 
     fn reuse_paint(
@@ -6470,9 +6484,6 @@ impl Window {
     ) {
         #[cfg(any(test, feature = "test-support", feature = "devtools"))]
         let mask = self.content_mask();
-        if let Some(recording) = self.frame_records.a11y(link.record) {
-            self.a11y.replay_paint(recording, offset.physical);
-        }
         #[cfg(any(test, feature = "test-support", feature = "devtools"))]
         self.next_frame.painted_texts.extend(
             self.rendered_frame.painted_texts
@@ -6499,7 +6510,8 @@ impl Window {
         self.reuse_mirror_input(&range, offset);
 
         let mut effects = mem::take(&mut self.replayed_paint_effects);
-        self.frame_records.paint_effects(link, &mut effects);
+        self.frame_records
+            .paint_effects(link, self.mirror.enabled, cx, &mut effects);
         for effect in effects.drain(..) {
             match effect {
                 PaintEffect::Mouse(mut listener) => {
@@ -6514,16 +6526,10 @@ impl Window {
                             }
                         }
                         AnyMouseListener::GroupHover(listener) => {
-                            listener.group.reuse(link.record, &self.frame_records, cx);
                             let hovered = listener.is_hovered(self);
                             listener.was_hovered = hovered;
                             if hovered != listener.painted_hover {
                                 self.hover_repaints.push(listener.view);
-                            }
-                        }
-                        AnyMouseListener::Active(listener) => {
-                            if let Some(group) = &mut listener.group {
-                                group.reuse(link.record, &self.frame_records, cx);
                             }
                         }
                         _ => {}
@@ -6539,6 +6545,11 @@ impl Window {
                 }
                 PaintEffect::Image(tile) => self.next_frame.painted_images.push(tile),
                 PaintEffect::Tab(op) => self.next_frame.tab_stops.apply(&op),
+                PaintEffect::A11y(operation) => {
+                    if self.a11y.is_active() {
+                        self.a11y.apply_paint(operation);
+                    }
+                }
                 #[cfg(any(test, feature = "test-support", feature = "devtools"))]
                 PaintEffect::DebugBounds(selector, bounds) => {
                     self.next_frame.record_debug_bounds(selector, bounds);
@@ -10718,7 +10729,6 @@ impl Window {
     /// mirror unit (`with_unmirrored`) overrides the default frame reflection.
     pub(crate) fn update_a11y_bounds_for_mirror_unit(
         &mut self,
-        index: usize,
         id: accesskit::NodeId,
         bounds: Bounds<Pixels>,
     ) {
@@ -10726,7 +10736,7 @@ impl Window {
             return;
         }
         let rect = self.a11y_rect(bounds);
-        self.a11y.nodes.set_node_bounds(index, id, rect);
+        self.record_a11y_paint(RecordedPaint::MirrorRect(id, rect));
     }
 
     /// Debug representation of the last frame's accessibility information.
@@ -10748,8 +10758,32 @@ impl Window {
         if self.modal_inert() {
             return;
         }
-        self.a11y
-            .record_action(node_id, action, Rc::new(RefCell::new(listener)));
+        self.record_a11y_action(node_id, action, Rc::new(RefCell::new(listener)));
+    }
+
+    pub(crate) fn record_a11y_action(
+        &mut self,
+        id: accesskit::NodeId,
+        action: accesskit::Action,
+        listener: a11y::A11yActionListener,
+    ) {
+        self.record_a11y_paint(RecordedPaint::Action(id, action, listener));
+    }
+
+    pub(crate) fn record_a11y_painted_bounds(
+        &mut self,
+        id: accesskit::NodeId,
+        bounds: Bounds<Pixels>,
+    ) {
+        self.record_a11y_paint(RecordedPaint::Bounds(id, self.painted_bounds(bounds)));
+    }
+
+    fn record_a11y_paint(&mut self, operation: RecordedPaint) {
+        if self.a11y.is_active() {
+            self.frame_records
+                .add_effect(PaintEffect::A11y(operation.clone()));
+        }
+        self.a11y.apply_paint(operation);
     }
 
     #[cfg(not(target_family = "wasm"))]

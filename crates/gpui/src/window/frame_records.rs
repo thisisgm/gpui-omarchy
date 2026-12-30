@@ -3,14 +3,15 @@
 use super::{
     AnyMouseListener, CursorStyleRequest, Hitbox, HitboxId, PaintIndex, PaintedImageTile,
     PlatformInputHandler, PrepaintStateIndex, TooltipRequest, WindowControlArea,
-    a11y::A11yRecording, tab_stop::TabStopOperation,
+    a11y::{A11y, A11yChild, A11yRecording, PrepaintIndex, PrepaintSpan, RecordedPaint},
+    tab_stop::TabStopOperation,
 };
 #[cfg(any(test, feature = "test-support", feature = "devtools"))]
 use crate::Bounds;
 #[cfg(any(test, feature = "test-support"))]
 use crate::Quad;
 use crate::{
-    ContentMask, GlobalElementId, Pixels, Point, ScaledPixels, Scene,
+    App, ContentMask, GlobalElementId, Pixels, Point, ScaledPixels, Scene, point,
     rest::{BufferMarks, TrimLevel},
     scene::{Primitive, SpriteAnimation, shifted_mask},
 };
@@ -47,6 +48,7 @@ pub(super) struct PrepaintLink {
 struct PrepaintChild {
     link: PrepaintLink,
     hitbox_offset: usize,
+    a11y_span: Option<Box<PrepaintSpan>>,
 }
 
 struct RecordedHitbox {
@@ -82,6 +84,7 @@ pub(super) enum PaintEffect {
     Control(WindowControlArea, Hitbox),
     Image(PaintedImageTile),
     Tab(TabStopOperation),
+    A11y(RecordedPaint),
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     DebugBounds(String, Bounds<Pixels>),
 }
@@ -216,6 +219,7 @@ impl FrameRecords {
             parent.prepaint_children.push(PrepaintChild {
                 link,
                 hitbox_offset: parent.hitboxes.len(),
+                a11y_span: None,
             });
         }
     }
@@ -250,22 +254,15 @@ impl FrameRecords {
     }
 
     pub(super) fn replay_hitboxes(&self, link: PrepaintLink, mut visit: impl FnMut(Hitbox, bool)) {
-        self.walk_hitboxes(link, &mut SmallVec::new(), &mut visit);
-    }
-
-    fn walk_hitboxes(
-        &self,
-        link: PrepaintLink,
-        shifts: &mut SmallVec<[HitboxShift; 4]>,
-        visit: &mut impl FnMut(Hitbox, bool),
-    ) {
-        if let Some(shift) = link.shift {
-            shifts.push(shift);
-        }
-        let record = &self.records[link.record];
-        let mut start = 0;
-        for child in &record.prepaint_children {
-            for entry in &record.hitboxes[start..child.hitbox_offset] {
+        let mut stack = SmallVec::<[_; 4]>::new();
+        let mut shifts = SmallVec::<[HitboxShift; 4]>::new();
+        stack.push((link, 0, 0));
+        shifts.extend(link.shift);
+        while let Some((link, child_index, start)) = stack.last_mut() {
+            let record = &self.records[link.record];
+            let child = record.prepaint_children.get(*child_index);
+            let end = child.map_or(record.hitboxes.len(), |child| child.hitbox_offset);
+            for entry in &record.hitboxes[*start..end] {
                 let hitbox = shifts
                     .iter()
                     .rev()
@@ -274,20 +271,17 @@ impl FrameRecords {
                     });
                 visit(hitbox, entry.text_tooltip);
             }
-            self.walk_hitboxes(child.link, shifts, visit);
-            start = child.hitbox_offset;
-        }
-        for entry in &record.hitboxes[start..] {
-            let hitbox = shifts
-                .iter()
-                .rev()
-                .fold(entry.hitbox.clone(), |hitbox, shift| {
-                    hitbox.shifted(shift.delta, shift.mask)
-                });
-            visit(hitbox, entry.text_tooltip);
-        }
-        if link.shift.is_some() {
-            shifts.pop();
+            if let Some(child) = child {
+                *child_index += 1;
+                *start = end;
+                stack.push((child.link, 0, 0));
+                shifts.extend(child.link.shift);
+            } else {
+                if link.shift.is_some() {
+                    shifts.pop();
+                }
+                stack.pop();
+            }
         }
     }
 
@@ -295,14 +289,23 @@ impl FrameRecords {
         if self.tooltips.is_empty() {
             return;
         }
-        let mut tooltips = self.tooltips.get(id).into_iter().flatten().peekable();
-        for (index, child) in self.records[id].prepaint_children.iter().enumerate() {
-            while tooltips.peek().is_some_and(|(offset, _)| *offset == index) {
-                out.push(Some(tooltips.next().unwrap().1.clone()));
+        let mut stack = SmallVec::<[_; 4]>::new();
+        stack.push((id, 0, 0));
+        while let Some((id, child_index, start)) = stack.last_mut() {
+            let tooltips = self.tooltips.get(*id).map_or(&[][..], SmallVec::as_slice);
+            while let Some((offset, tooltip)) = tooltips.get(*start)
+                && *offset == *child_index
+            {
+                out.push(Some(tooltip.clone()));
+                *start += 1;
             }
-            self.replay_tooltips(child.link.record, out);
+            if let Some(child) = self.records[*id].prepaint_children.get(*child_index) {
+                *child_index += 1;
+                stack.push((child.link.record, 0, 0));
+            } else {
+                stack.pop();
+            }
         }
-        out.extend(tooltips.map(|(_, tooltip)| Some(tooltip.clone())));
     }
 
     pub(super) fn checkpoint(&self) -> Option<PrepaintCheckpoint> {
@@ -340,18 +343,28 @@ impl FrameRecords {
     }
 
     pub(super) fn replay_prepaint_states(&self, id: FrameRecordId, out: &mut Vec<ElementStateKey>) {
-        let record = &self.records[id];
-        out.extend(record.prepaint_states.iter().cloned());
-        for child in &record.prepaint_children {
-            self.replay_prepaint_states(child.link.record, out);
+        let mut stack = SmallVec::<[_; 4]>::new();
+        stack.push(id);
+        while let Some(id) = stack.pop() {
+            let record = &self.records[id];
+            out.extend(record.prepaint_states.iter().cloned());
+            stack.extend(
+                record
+                    .prepaint_children
+                    .iter()
+                    .rev()
+                    .map(|child| child.link.record),
+            );
         }
     }
 
     pub(super) fn replay_paint_states(&self, id: FrameRecordId, out: &mut Vec<ElementStateKey>) {
-        let record = &self.records[id];
-        out.extend(record.paint_states.iter().cloned());
-        for child in &record.paint_children {
-            self.replay_paint_states(child.record, out);
+        let mut stack = SmallVec::<[_; 4]>::new();
+        stack.push(id);
+        while let Some(id) = stack.pop() {
+            let record = &self.records[id];
+            out.extend(record.paint_states.iter().cloned());
+            stack.extend(record.paint_children.iter().rev().map(|child| child.record));
         }
     }
 
@@ -366,72 +379,106 @@ impl FrameRecords {
         }
     }
 
-    pub(super) fn in_paint_subtree(&self, id: FrameRecordId, mut node: FrameRecordId) -> bool {
+    fn in_paint_subtree(
+        records: &SlotMap<FrameRecordId, FrameRecord>,
+        id: FrameRecordId,
+        mut node: FrameRecordId,
+    ) -> bool {
         loop {
             if id == node {
                 return true;
             }
-            let Some(parent) = self
-                .records
-                .get(node)
-                .and_then(|record| record.paint_parent)
-            else {
+            let Some(parent) = records.get(node).and_then(|record| record.paint_parent) else {
                 return false;
             };
             node = parent;
         }
     }
 
-    pub(super) fn paint_effects(&self, link: PaintLink, out: &mut Vec<PaintEffect>) {
-        if !self.effects.is_empty() {
-            self.walk_effects(link, &mut SmallVec::new(), out);
-        }
-    }
-
-    fn walk_effects(
-        &self,
-        link: PaintLink,
-        shifts: &mut SmallVec<[HitboxShift; 4]>,
+    pub(super) fn paint_effects(
+        &mut self,
+        root: PaintLink,
+        mirrored: bool,
+        cx: &mut App,
         out: &mut Vec<PaintEffect>,
     ) {
-        if let Some(shift) = link.hitbox_shift {
-            shifts.push(shift);
+        if self.effects.is_empty() {
+            return;
         }
-        let mut effects = self
-            .effects
-            .get(link.record)
-            .into_iter()
-            .flatten()
-            .peekable();
-        let push = |effect: &PaintEffect, shifts: &[HitboxShift], out: &mut Vec<PaintEffect>| {
-            let mut effect = effect.clone();
-            if let PaintEffect::Mouse(AnyMouseListener::Element { hitbox, .. })
-            | PaintEffect::Control(_, hitbox) = &mut effect
-                && !shifts.is_empty()
-            {
-                *hitbox = shifts.iter().rev().fold(hitbox.clone(), |hitbox, shift| {
-                    hitbox.shifted(shift.delta, shift.mask)
-                });
-            }
-            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-            if let PaintEffect::DebugBounds(_, bounds) = &mut effect {
-                for shift in shifts {
-                    *bounds = *bounds + shift.delta;
+
+        let records = &self.records;
+        let mut stack = SmallVec::<[_; 4]>::new();
+        let mut shifts = SmallVec::<[HitboxShift; 4]>::new();
+        let logical_delta = |link: PaintLink| {
+            link.hitbox_shift
+                .map_or(Point::default(), |shift| shift.delta)
+        };
+        let device_delta =
+            |link: PaintLink| link.shift.map_or(Point::default(), |shift| shift.delta);
+        stack.push((root, 0, 0, logical_delta(root), device_delta(root)));
+        shifts.extend(root.hitbox_shift);
+        while let Some((link, child_index, start, logical, device)) = stack.last_mut() {
+            if let Some(effects) = self.effects.get_mut(link.record) {
+                while let Some((offset, effect)) = effects.get_mut(*start)
+                    && *offset == *child_index
+                {
+                    let binding = match effect {
+                        PaintEffect::Mouse(AnyMouseListener::GroupHover(listener)) => {
+                            Some(&mut listener.group)
+                        }
+                        PaintEffect::Mouse(AnyMouseListener::Active(listener)) => {
+                            listener.group.as_mut()
+                        }
+                        _ => None,
+                    };
+                    if let Some(binding) = binding {
+                        // Keep the resolved owner for later ancestor hits. Presented listeners
+                        // have their own bindings, which can outlive this record.
+                        binding.reuse(
+                            |owner| Self::in_paint_subtree(records, root.record, owner),
+                            cx,
+                        );
+                    }
+                    let mut effect = effect.clone();
+                    if !shifts.is_empty() {
+                        match &mut effect {
+                            PaintEffect::Mouse(AnyMouseListener::Element { hitbox, .. })
+                            | PaintEffect::Control(_, hitbox) => {
+                                *hitbox =
+                                    shifts.iter().rev().fold(hitbox.clone(), |hitbox, shift| {
+                                        hitbox.shifted(shift.delta, shift.mask)
+                                    });
+                            }
+                            PaintEffect::A11y(operation) => {
+                                let physical =
+                                    point(if mirrored { -logical.x } else { logical.x }, logical.y);
+                                operation.shift(physical, *device);
+                            }
+                            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+                            PaintEffect::DebugBounds(_, bounds) => {
+                                for shift in &shifts {
+                                    *bounds = *bounds + shift.delta;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.push(effect);
+                    *start += 1;
                 }
             }
-            out.push(effect);
-        };
-        for (index, child) in self.records[link.record].paint_children.iter().enumerate() {
-            while effects.peek().is_some_and(|(offset, _)| *offset == index) {
-                push(&effects.next().unwrap().1, shifts, out);
+            if let Some(child) = records[link.record].paint_children.get(*child_index) {
+                *child_index += 1;
+                let logical = *logical + logical_delta(*child);
+                let device = *device + device_delta(*child);
+                stack.push((*child, 0, 0, logical, device));
+                shifts.extend(child.hitbox_shift);
+            } else {
+                if link.hitbox_shift.is_some() {
+                    shifts.pop();
+                }
+                stack.pop();
             }
-            self.walk_effects(*child, shifts, out);
-        }
-        for (_, effect) in effects {
-            push(effect, shifts, out);
-        }
-        if link.hitbox_shift.is_some() {
-            shifts.pop();
         }
     }
 
@@ -476,16 +523,102 @@ impl FrameRecords {
         self.input_handlers[input.record][input.index].is_none()
     }
 
-    pub(super) fn a11y(&self, id: FrameRecordId) -> Option<&A11yRecording> {
-        self.a11y.get(id)
+    pub(super) fn capture_prepaint_a11y(
+        &mut self,
+        id: FrameRecordId,
+        range: Range<PrepaintIndex>,
+        a11y: &A11y,
+    ) {
+        let mut children = Vec::new();
+        let mut start = range.start;
+        // Child spans already have their own recordings. Copy only the gaps between them.
+        for child in &mut self.records[id].prepaint_children {
+            if let Some(span) = child.a11y_span.take() {
+                children.push(A11yChild {
+                    before: a11y.capture_section(start..span.range.start),
+                    record: child.link.record,
+                    parent: span.range.start.parent,
+                    delta: span.delta,
+                });
+                start = span.range.end;
+            }
+        }
+        let tail = a11y.capture_section(start..range.end);
+        if !children.is_empty() || !tail.is_empty() {
+            self.a11y.insert(
+                id,
+                A11yRecording {
+                    parent: range.start.parent,
+                    children,
+                    tail,
+                },
+            );
+        }
     }
 
-    pub(super) fn set_a11y(&mut self, id: FrameRecordId, recording: Option<A11yRecording>) {
-        if let Some(recording) = recording {
-            self.a11y.insert(id, recording);
-        } else {
-            self.a11y.remove(id);
+    pub(super) fn note_prepaint_a11y(&mut self, id: FrameRecordId, span: PrepaintSpan) {
+        if self.a11y.contains_key(id)
+            && let Some(parent) = self.current
+        {
+            let child = self.records[parent].prepaint_children.last_mut().unwrap();
+            debug_assert_eq!(child.link.record, id);
+            child.a11y_span = Some(Box::new(span));
         }
+    }
+
+    pub(super) fn replay_a11y(
+        &self,
+        id: FrameRecordId,
+        a11y: &mut A11y,
+        start: PrepaintIndex,
+        delta: Point<ScaledPixels>,
+    ) {
+        let Some(root) = self.a11y.get(id) else {
+            return;
+        };
+        let mut stack = SmallVec::<[_; 4]>::new();
+        stack.push((root, start.parent, delta, 0));
+        while let Some((record, parent, delta, index)) = stack.last_mut() {
+            if let Some(child) = record.children.get(*index) {
+                a11y.replay_section(&child.before, record.parent, *parent, *delta);
+                let child_parent = if child.parent == record.parent {
+                    *parent
+                } else {
+                    child.parent
+                };
+                let child_delta = *delta + child.delta;
+                *index += 1;
+                stack.push((&self.a11y[child.record], child_parent, child_delta, 0));
+            } else {
+                a11y.replay_section(&record.tail, record.parent, *parent, *delta);
+                stack.pop();
+            }
+        }
+        // Focus and active-descendant requests need all node parent links in place.
+        a11y.finish_prepaint_replay(start);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_a11y_counts(&self) -> (usize, usize) {
+        let nodes = self
+            .a11y
+            .values()
+            .map(|record| {
+                record.tail.node_count()
+                    + record
+                        .children
+                        .iter()
+                        .map(|child| child.before.node_count())
+                        .sum::<usize>()
+            })
+            .sum();
+        let actions = self
+            .effects
+            .values()
+            .flatten()
+            .filter(|(_, effect)| matches!(effect, PaintEffect::A11y(RecordedPaint::Action(..))))
+            .count();
+        (nodes, actions)
     }
 
     pub(super) fn projection(&self, id: FrameRecordId) -> Option<&FrameProjection> {
@@ -573,27 +706,26 @@ impl FrameRecords {
     }
 
     fn visit(&self, link: PaintLink, visit: &mut impl FnMut(PaintOperation)) {
-        for operation in &self.records[link.record].operations {
+        let mut stack = SmallVec::<[_; 4]>::new();
+        stack.push((self.records[link.record].operations.iter(), link.shift));
+        while let Some((operations, shift)) = stack.last_mut() {
+            let Some(operation) = operations.next() else {
+                stack.pop();
+                continue;
+            };
             if let PaintOperation::Child(child) = operation {
-                let shift = match (child.shift, link.shift) {
+                let shift = match (child.shift, *shift) {
                     (Some(child), Some(parent)) => Some(PaintShift {
                         delta: child.delta + parent.delta,
                         mask: shifted_mask(child.mask, parent.delta, &parent.mask),
                     }),
                     (child, parent) => child.or(parent),
                 };
-                self.visit(
-                    PaintLink {
-                        record: child.record,
-                        shift,
-                        hitbox_shift: None,
-                    },
-                    visit,
-                );
+                stack.push((self.records[child.record].operations.iter(), shift));
                 continue;
             }
             let mut operation = operation.clone();
-            if let Some(shift) = link.shift {
+            if let Some(shift) = shift {
                 match &mut operation {
                     PaintOperation::Primitive(primitive) => {
                         primitive.shift(shift.delta, &shift.mask);
@@ -644,13 +776,7 @@ impl FrameRecords {
                     .map(|child| child.link.record),
             );
             self.sweep_stack
-                .extend(record.operations.iter().filter_map(|op| {
-                    if let PaintOperation::Child(child) = op {
-                        Some(child.record)
-                    } else {
-                        None
-                    }
-                }));
+                .extend(record.paint_children.iter().map(|child| child.record));
         }
         self.records.retain(|id, record| {
             if record.generation == generation {

@@ -14,7 +14,7 @@ use gpui_util::collections::FxHashSet;
 #[doc(hidden)]
 pub struct CachedPrepaint<S> {
     pub(crate) element: Option<AnyElement>,
-    state: Option<CachedSubtree<S>>,
+    state: Option<Box<CachedSubtree<S>>>,
 }
 
 impl<S> CachedPrepaint<S> {
@@ -126,7 +126,7 @@ pub(crate) fn prepaint_cached<S: PartialEq + 'static>(
     cx: &mut App,
     render: impl FnOnce(&mut Window, &mut App) -> AnyElement,
 ) -> CachedPrepaint<S> {
-    window.with_element_state::<Option<CachedSubtree<S>>, _>(id, |state, window| {
+    window.with_element_state::<Option<Box<CachedSubtree<S>>>, _>(id, |state, window| {
         let mut cache_key = SubtreeCacheKey::new(bounds, window, cx);
         if let Some(mut state) = state.flatten()
             && let Some(projected) = window.frame_records.projection(state.record)
@@ -164,9 +164,13 @@ pub(crate) fn prepaint_cached<S: PartialEq + 'static>(
                     mask: window.content_mask(),
                 });
             }
+            // The accessibility recording stays in the original frame's coordinates.
+            let device_delta = state
+                .shift
+                .map_or(offset.device, |shift| shift.delta + offset.device);
             window.reuse_prepaint(
                 prepaint,
-                offset,
+                device_delta,
                 PrepaintLink {
                     record: state.record,
                     shift: state.hitbox_shift,
@@ -195,6 +199,7 @@ pub(crate) fn prepaint_cached<S: PartialEq + 'static>(
         }
         let start = window.prepaint_index();
         let record = window.frame_records.allocate();
+        let a11y_start = window.a11y.prepaint_index();
         let parent = window.frame_records.enter_prepaint(record);
         let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
             let mut element = render(window, cx);
@@ -202,11 +207,11 @@ pub(crate) fn prepaint_cached<S: PartialEq + 'static>(
             element.prepaint_at(bounds.origin, window, cx);
             element
         });
-        window.frame_records.leave(parent);
+        window.finish_prepaint_record(record, parent, a11y_start);
         (
             CachedPrepaint {
                 element: Some(element),
-                state: Some(CachedSubtree {
+                state: Some(Box::new(CachedSubtree {
                     stamp,
                     record,
                     accessed_entities,
@@ -217,7 +222,7 @@ pub(crate) fn prepaint_cached<S: PartialEq + 'static>(
                     cache_key,
                     offset: ReplayOffset::default(),
                     coverage: Bounds::default(),
-                }),
+                })),
             },
             None,
         )
@@ -230,7 +235,7 @@ pub(crate) fn paint_cached<S: 'static>(
     window: &mut Window,
     cx: &mut App,
 ) {
-    window.with_element_state::<Option<CachedSubtree<S>>, _>(id, |_, window| {
+    window.with_element_state::<Option<Box<CachedSubtree<S>>>, _>(id, |_, window| {
         // The same entity can appear twice under anonymous parents.
         let mut state = prepared.state.take().unwrap();
         let start = window.paint_index();
@@ -291,7 +296,6 @@ pub(crate) fn paint_cached<S: 'static>(
             prepaint: state.prepaint_start.clone()..state.prepaint_end.clone(),
             paint: start..window.paint_index(),
         };
-        window.capture_a11y_recording(state.record, &projection.prepaint, &projection.paint);
         window
             .frame_records
             .set_projection(state.record, projection);

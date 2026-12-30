@@ -367,7 +367,7 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
         mirror_hitbox_end: usize,
         mirror_mask_depth: usize,
         a11y_node_id: Option<accesskit::NodeId>,
-        a11y_node_index: Option<usize>,
+        use_layout_rect: bool,
         global_id: Option<GlobalElementId>,
         inspector_id: Option<InspectorElementId>,
         bounds: Bounds<Pixels>,
@@ -515,7 +515,7 @@ impl<E: Element> Drawable<E> {
                     })
                 });
 
-                let a11y_node_index = if let Some((a11y_node_id, initial_rect)) = pushed_a11y_node {
+                let use_layout_rect = if let Some((a11y_node_id, initial_rect)) = pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
                         #[cfg(any(
                             test,
@@ -552,9 +552,10 @@ impl<E: Element> Drawable<E> {
                         .current_node_mut()
                         .and_then(|node| node.bounds())
                         != Some(initial_rect);
-                    window.a11y.nodes.pop().filter(|_| !custom_bounds)
+                    window.a11y.nodes.pop();
+                    !custom_bounds
                 } else {
-                    None
+                    false
                 };
 
                 if global_id.is_some() {
@@ -567,7 +568,7 @@ impl<E: Element> Drawable<E> {
                     mirror_hitbox_end: window.next_frame.pointer.hitboxes.len(),
                     mirror_mask_depth,
                     a11y_node_id,
-                    a11y_node_index,
+                    use_layout_rect,
                     global_id,
                     inspector_id,
                     bounds,
@@ -591,7 +592,7 @@ impl<E: Element> Drawable<E> {
                 mirror_hitbox_end,
                 mirror_mask_depth,
                 a11y_node_id,
-                a11y_node_index,
+                use_layout_rect,
                 global_id,
                 inspector_id,
                 bounds,
@@ -605,11 +606,9 @@ impl<E: Element> Drawable<E> {
                 }
 
                 if let Some(a11y_node_id) = a11y_node_id {
-                    window
-                        .a11y
-                        .record_painted_bounds(a11y_node_id, window.painted_bounds(bounds));
-                    if let Some(a11y_index) = a11y_node_index {
-                        window.update_a11y_bounds_for_mirror_unit(a11y_index, a11y_node_id, bounds);
+                    window.record_a11y_painted_bounds(a11y_node_id, bounds);
+                    if use_layout_rect {
+                        window.update_a11y_bounds_for_mirror_unit(a11y_node_id, bounds);
                     }
                 }
 

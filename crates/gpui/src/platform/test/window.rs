@@ -23,6 +23,8 @@ pub(crate) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
     #[cfg(test)]
     a11y_tree_updates: usize,
+    #[cfg(test)]
+    last_a11y_tree_update: Option<accesskit::TreeUpdate>,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -153,6 +155,8 @@ impl TestWindow {
             a11y_callbacks: None,
             #[cfg(test)]
             a11y_tree_updates: 0,
+            #[cfg(test)]
+            last_a11y_tree_update: None,
             bounds: params.window_bounds.get_bounds(),
             display,
             platform,
@@ -617,6 +621,11 @@ impl TestWindow {
     pub(crate) fn a11y_tree_updates(&self) -> usize {
         self.0.lock().a11y_tree_updates
     }
+
+    #[cfg(test)]
+    pub(crate) fn last_a11y_tree_update(&self) -> Option<accesskit::TreeUpdate> {
+        self.0.lock().last_a11y_tree_update.clone()
+    }
 }
 
 impl PlatformWindow for TestWindow {
@@ -625,8 +634,10 @@ impl PlatformWindow for TestWindow {
     }
 
     #[cfg(test)]
-    fn a11y_tree_update(&self, _tree_update: accesskit::TreeUpdate) {
-        self.0.lock().a11y_tree_updates += 1;
+    fn a11y_tree_update(&self, update: accesskit::TreeUpdate) {
+        let mut state = self.0.lock();
+        state.a11y_tree_updates += 1;
+        state.last_a11y_tree_update = Some(update);
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
