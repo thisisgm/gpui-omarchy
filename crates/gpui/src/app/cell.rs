@@ -132,7 +132,7 @@ impl AppCell {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn shutdown_when_available(&self, runtime: Option<Rc<TestRuntime>>) {
-        if !self.try_shutdown() {
+        if !self.try_owner_shutdown() {
             let runtime = self.deferred_shutdown.take().flatten().or(runtime);
             self.deferred_shutdown.set(Some(runtime));
         }
@@ -140,15 +140,19 @@ impl AppCell {
 
     #[cfg(any(test, feature = "test-support"))]
     fn finish_deferred_shutdown(&self) {
-        if let Some(_runtime) = self.deferred_shutdown.take() {
-            if std::thread::panicking() {
-                // Never replace an active unwind with a second panic.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.try_shutdown();
-                }));
-            } else {
-                self.try_shutdown();
-            }
+        if let Some(runtime) = self.deferred_shutdown.take() {
+            self.shutdown_when_available(runtime);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn try_owner_shutdown(&self) -> bool {
+        if std::thread::panicking() {
+            // An observer panic means shutdown started. Preserve the active unwind.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.try_shutdown()))
+                .unwrap_or(true)
+        } else {
+            self.try_shutdown()
         }
     }
 

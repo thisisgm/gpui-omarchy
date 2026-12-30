@@ -643,34 +643,41 @@ mod tests {
         Ok(())
     }
 
-    #[test]
     #[allow(
         clippy::disallowed_methods,
         reason = "the test thread waits for a child process proving an unwind cannot abort"
     )]
-    fn deferred_shutdown_preserves_the_original_panic() -> Result<()> {
+    fn is_shutdown_unwind_child(test: &str, marker: &str) -> Result<bool> {
         const CHILD: &str = "GPUI_DEVTOOLS_SHUTDOWN_UNWIND_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            // A double panic in Drop would abort the test binary.
-            let output = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "host::tests::deferred_shutdown_preserves_the_original_panic",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert_eq!(
-                output.status.code(),
-                Some(0),
-                "shutdown child exited with {}\n{}\n{}",
-                output.status,
-                stdout,
-                String::from_utf8_lossy(&output.stderr),
-            );
-            assert!(stdout.contains("primary preserved"));
-            print!("{stdout}");
+        if std::env::var_os(CHILD).is_some() {
+            return Ok(true);
+        }
+
+        // A double panic in Drop would abort the test binary.
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "shutdown child exited with {}\n{}\n{}",
+            output.status,
+            stdout,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(stdout.contains(marker));
+        print!("{stdout}");
+        Ok(false)
+    }
+
+    #[test]
+    fn deferred_shutdown_preserves_the_original_panic() -> Result<()> {
+        if !is_shutdown_unwind_child(
+            "host::tests::deferred_shutdown_preserves_the_original_panic",
+            "primary preserved",
+        )? {
             return Ok(());
         }
 
@@ -740,6 +747,54 @@ mod tests {
         let panic = catch_unwind(AssertUnwindSafe(|| app.try_update(|_| drop(h))))
             .expect_err("the quit observer panic must propagate");
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"observer"));
+        Ok(())
+    }
+
+    fn host_with_panicking_quit_observer() -> Result<(Host, Rc<Cell<bool>>)> {
+        let mut host = host();
+        let called = Rc::new(Cell::new(false));
+        let observed = called.clone();
+        host.update(|cx| {
+            cx.on_app_quit(move |_| -> std::future::Ready<()> {
+                observed.set(true);
+                panic!("secondary");
+            })
+            .detach();
+        })?;
+        Ok((host, called))
+    }
+
+    #[test]
+    fn immediate_shutdown_preserves_the_original_panic() -> Result<()> {
+        let marker = "primary preserved after immediate shutdown observer panicked";
+        if !is_shutdown_unwind_child(
+            "host::tests::immediate_shutdown_preserves_the_original_panic",
+            marker,
+        )? {
+            return Ok(());
+        }
+
+        let (host, observer_called) = host_with_panicking_quit_observer()?;
+        let scheduler = Arc::downgrade(host.cx.scheduler());
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _host = host;
+            panic!("primary");
+        }))
+        .expect_err("the host scope panicked");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"primary"));
+        assert!(observer_called.get());
+        assert!(scheduler.upgrade().is_none());
+        println!("{marker}");
+        Ok(())
+    }
+
+    #[test]
+    fn immediate_shutdown_propagates_observer_panic_on_normal_return() -> Result<()> {
+        let (host, observer_called) = host_with_panicking_quit_observer()?;
+        let panic = catch_unwind(AssertUnwindSafe(|| drop(host)))
+            .expect_err("the quit observer panic must propagate");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"secondary"));
+        assert!(observer_called.get());
         Ok(())
     }
 
