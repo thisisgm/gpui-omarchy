@@ -832,9 +832,29 @@ impl WaylandClientStatePtr {
         if !ended_windows.is_empty() {
             let loop_handle = state.loop_handle.clone();
             let pending_drag_end = state.pending_drag_end.clone();
+            let client_weak = self.clone();
+            let ended_targets: Vec<_> = ended_windows
+                .into_iter()
+                .map(|window| (window.surface().id(), window.weak_state()))
+                .collect();
             drop(state);
             dispatch_drag_ended(&loop_handle, pending_drag_end, move |input| {
-                for window in ended_windows {
+                let Some(client) = client_weak.try_get_client() else {
+                    return;
+                };
+                let live_windows: Vec<_> = {
+                    let state = client.borrow();
+                    ended_targets
+                        .into_iter()
+                        .filter_map(|(surface_id, weak_state)| {
+                            let registered = state.windows.get(&surface_id)?;
+                            registered
+                                .matches_weak(&weak_state)
+                                .then(|| registered.clone())
+                        })
+                        .collect()
+                };
+                for window in live_windows {
                     window.handle_input(input.clone());
                 }
             });
@@ -937,12 +957,12 @@ impl WaylandClientStatePtr {
         }
         let source = data_device_manager.create_data_source(
             &state.globals.qh,
-            SourceData {
-                kind: DataSourceKind::Drag,
-                generation: source_id,
-                payload: payload.clone(),
-                cancel: crate::linux::transfer::cancelled(),
-            },
+            SourceData::new(
+                DataSourceKind::Drag,
+                source_id,
+                payload.clone(),
+                crate::linux::transfer::cancelled(),
+            ),
         );
         for representation in payload.representations() {
             source.offer(representation.mime_type().to_owned());
@@ -1897,12 +1917,12 @@ impl WaylandConnection {
         let generation = state.clipboard.primary.set(item);
         let source = manager.create_source(
             &state.globals.qh,
-            SourceData {
-                kind: DataSourceKind::Primary,
+            SourceData::new(
+                DataSourceKind::Primary,
                 generation,
-                payload: payload.clone(),
-                cancel: transfer::cancelled(),
-            },
+                payload.clone(),
+                transfer::cancelled(),
+            ),
         );
         for representation in payload.representations() {
             source.offer(representation.mime_type().to_owned());
@@ -1948,12 +1968,12 @@ impl WaylandConnection {
         let generation = state.clipboard.selection.set(item);
         let source = manager.create_data_source(
             &state.globals.qh,
-            SourceData {
-                kind: DataSourceKind::Clipboard,
+            SourceData::new(
+                DataSourceKind::Clipboard,
                 generation,
-                payload: payload.clone(),
-                cancel: transfer::cancelled(),
-            },
+                payload.clone(),
+                transfer::cancelled(),
+            ),
         );
         for representation in payload.representations() {
             source.offer(representation.mime_type().to_owned());

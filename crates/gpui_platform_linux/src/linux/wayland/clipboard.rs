@@ -419,20 +419,49 @@ pub(crate) enum DataSourceKind {
     Drag,
 }
 
+struct ActiveSendGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveSendGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub(crate) struct SourceData {
     pub kind: DataSourceKind,
     pub generation: u64,
     pub payload: MimePayload,
     pub cancel: Cancel,
+    pub active_sends: Arc<AtomicUsize>,
 }
 impl SourceData {
+    pub fn new(
+        kind: DataSourceKind,
+        generation: u64,
+        payload: MimePayload,
+        cancel: Cancel,
+    ) -> Self {
+        Self {
+            kind,
+            generation,
+            payload,
+            cancel,
+            active_sends: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn has_active_sends(&self) -> bool {
+        self.active_sends.load(Ordering::Acquire) > 0
+    }
+
     pub fn send(&self, mime: &str, fd: OwnedFd, executor: &gpui::BackgroundExecutor) {
-        let Some((bytes, cancel, permit)) = self.prepare_send(mime) else {
+        let Some((bytes, cancel, permit, active_send)) = self.prepare_send(mime) else {
             return;
         };
         executor
             .spawn(async move {
                 let _permit = permit;
+                let _active_send = active_send;
                 if let Err(error) = transfer::write(
                     File::from(fd),
                     bytes,
@@ -444,14 +473,21 @@ impl SourceData {
             })
             .detach();
     }
-    fn prepare_send(&self, mime: &str) -> Option<(Arc<[u8]>, Cancel, transfer::TransferPermit)> {
+    fn prepare_send(
+        &self,
+        mime: &str,
+    ) -> Option<(Arc<[u8]>, Cancel, transfer::TransferPermit, ActiveSendGuard)> {
         if self.cancel.load(Ordering::Acquire) {
             return None;
         }
+        let bytes = self.payload.get(mime)?;
+        let permit = transfer::TransferPermit::acquire().ok()?;
+        self.active_sends.fetch_add(1, Ordering::AcqRel);
         Some((
-            self.payload.get(mime)?,
+            bytes,
             self.cancel.clone(),
-            transfer::TransferPermit::acquire().ok()?,
+            permit,
+            ActiveSendGuard(self.active_sends.clone()),
         ))
     }
 }
@@ -649,12 +685,12 @@ mod source_identity_tests {
             let payload = transfer::snapshot(&item).unwrap();
             let generation = selection.set(item);
             (
-                make(SourceData {
+                make(SourceData::new(
                     kind,
                     generation,
                     payload,
-                    cancel: transfer::cancelled(),
-                }),
+                    transfer::cancelled(),
+                )),
                 selection.marker.clone(),
             )
         };

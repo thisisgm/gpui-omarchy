@@ -24,6 +24,7 @@ pub(crate) trait DragDataSource {
     type Id: Eq;
 
     fn source_id(&self) -> Self::Id;
+    fn has_active_sends(&self) -> bool;
     fn cancel_sends(&self);
     fn destroy_source(&self);
 }
@@ -33,6 +34,11 @@ impl DragDataSource for wl_data_source::WlDataSource {
 
     fn source_id(&self) -> ObjectId {
         self.id()
+    }
+
+    fn has_active_sends(&self) -> bool {
+        self.data::<SourceData>()
+            .is_some_and(SourceData::has_active_sends)
     }
 
     fn cancel_sends(&self) {
@@ -173,15 +179,32 @@ impl<Source, Icon, Window, TimerToken> ExternalDragManager<Source, Icon, Window,
 impl<Source: DragDataSource, Icon, Window: Clone, TimerToken>
     ExternalDragManager<Source, Icon, Window, TimerToken>
 {
-    /// Retires and destroys all post-drop finishing sources before starting a new native drag.
+    /// Retires and destroys idle post-drop finishing sources before starting a new native drag.
+    ///
+    /// Finishing sources with an actively draining `wl_data_source::Event::Send` are kept alive
+    /// under their existing finish timer and write deadline so a quick follow-up drag cannot
+    /// truncate a compliant transfer mid-stream. Any deferred `pending_ended` on a kept entry is
+    /// cleared so it can never emit a stale `FileDropEvent::Ended` onto the replacement drag.
     ///
     /// Does not emit `FileDropEvent::Ended`: the new drag's `begin_drag` already cleared
     /// `platform_owned_drag`, and dispatching a stale `Ended` would cancel the new drag.
     pub fn retire_finishing_for_new_drag(&mut self) -> DragEffects<Icon, Window, TimerToken> {
         let mut effects = DragEffects::default();
-        while let Some(entry) = self.finishing.pop_front() {
-            Self::terminate_finishing_entry(entry, NativeDragPhase::Cancelled, false, &mut effects);
+        let mut remaining = VecDeque::with_capacity(self.finishing.len());
+        while let Some(mut entry) = self.finishing.pop_front() {
+            if entry.source.has_active_sends() {
+                entry.pending_ended = false;
+                remaining.push_back(entry);
+            } else {
+                Self::terminate_finishing_entry(
+                    entry,
+                    NativeDragPhase::Cancelled,
+                    false,
+                    &mut effects,
+                );
+            }
         }
+        self.finishing = remaining;
         effects
     }
 
@@ -522,6 +545,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeSource {
         id: u32,
+        active_sends: Rc<Cell<usize>>,
         cancelled: Rc<Cell<usize>>,
         destroyed: Rc<Cell<usize>>,
     }
@@ -530,9 +554,14 @@ mod tests {
         fn new(id: u32) -> Self {
             Self {
                 id,
+                active_sends: Rc::new(Cell::new(0)),
                 cancelled: Rc::new(Cell::new(0)),
                 destroyed: Rc::new(Cell::new(0)),
             }
+        }
+
+        fn set_active_sends(&self, count: usize) {
+            self.active_sends.set(count);
         }
 
         fn cancel_count(&self) -> usize {
@@ -549,6 +578,10 @@ mod tests {
 
         fn source_id(&self) -> u32 {
             self.id
+        }
+
+        fn has_active_sends(&self) -> bool {
+            self.active_sends.get() > 0
         }
 
         fn cancel_sends(&self) {
@@ -734,6 +767,75 @@ mod tests {
         let second = FakeSource::new(2);
         mgr.set_active(active_drag(second, 10, 2, 4, vec![NativeDragAction::Copy]));
         assert!(mgr.is_active());
+    }
+
+    #[test]
+    fn retire_finishing_keeps_actively_sending_source_and_retires_idle_ones() {
+        let mut mgr: ExternalDragManager<FakeSource, u32, u32, u64> =
+            ExternalDragManager::default();
+
+        // Source 1: actively sending with deferred pending_ended.
+        let active_transfer = FakeSource::new(1);
+        mgr.set_active(active_drag(
+            active_transfer.clone(),
+            10,
+            1,
+            3,
+            vec![NativeDragAction::Copy],
+        ));
+        let drop1 = mgr.on_source_event(&1, DragSourceEvent::DropPerformed, true);
+        let finish1 = drop1.schedule_finish_timer.unwrap();
+        assert!(mgr.set_finish_timer(finish1, 101).is_none());
+        active_transfer.set_active_sends(1);
+
+        // Source 2: idle/silent (e.g. VLC never read).
+        let idle_source = FakeSource::new(2);
+        mgr.set_active(active_drag(
+            idle_source.clone(),
+            10,
+            2,
+            4,
+            vec![NativeDragAction::Copy],
+        ));
+        let drop2 = mgr.on_source_event(&2, DragSourceEvent::DropPerformed, false);
+        let finish2 = drop2.schedule_finish_timer.unwrap();
+        assert!(mgr.set_finish_timer(finish2, 102).is_none());
+
+        // Starting a new drag must retire idle_source immediately while preserving active_transfer.
+        let retire_fx = mgr.retire_finishing_for_new_drag();
+        assert_eq!(mgr.finishing_len(), 1);
+        assert_eq!(idle_source.cancel_count(), 1);
+        assert_eq!(idle_source.destroy_count(), 1);
+        assert_eq!(retire_fx.cancel_timers, vec![102]);
+        assert!(retire_fx.flush_connection);
+        assert_eq!(
+            retire_fx.events,
+            vec![NativeDragEvent {
+                source_id: 2,
+                action: Some(NativeDragAction::Copy),
+                phase: NativeDragPhase::Cancelled,
+            }]
+        );
+        assert_eq!(active_transfer.cancel_count(), 0);
+        assert_eq!(active_transfer.destroy_count(), 0);
+
+        // Even after no active drag remains, finishing source 1 must not emit a stale Ended
+        // because pending_ended was cleared when the replacement drag started.
+        active_transfer.set_active_sends(0);
+        let finish_fx = mgr.on_source_event(&1, DragSourceEvent::Finished, false);
+        assert_eq!(mgr.finishing_len(), 0);
+        assert_eq!(active_transfer.cancel_count(), 1);
+        assert_eq!(active_transfer.destroy_count(), 1);
+        assert_eq!(finish_fx.cancel_timers, vec![101]);
+        assert!(finish_fx.ended_windows.is_empty());
+        assert_eq!(
+            finish_fx.events,
+            vec![NativeDragEvent {
+                source_id: 1,
+                action: Some(NativeDragAction::Copy),
+                phase: NativeDragPhase::Finished,
+            }]
+        );
     }
 
     #[test]
@@ -944,6 +1046,10 @@ mod tests {
 
             fn source_id(&self) -> u32 {
                 self.id
+            }
+
+            fn has_active_sends(&self) -> bool {
+                false
             }
 
             fn cancel_sends(&self) {

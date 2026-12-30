@@ -43,7 +43,7 @@ use crate::linux::{
     Globals, Output, PendingActivation, WaylandClientStatePtr, get_window, update_visibility,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, ExternalDragPayload,
+    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, ExternalDragPayload, FileDropEvent,
     FrameRequestSource, FrameSubmission, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas,
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PresentedFrames, PromptButton, PromptLevel,
@@ -2484,6 +2484,15 @@ impl WaylandWindowStatePtr {
         Rc::ptr_eq(&self.state, &other.state)
     }
 
+    pub(super) fn weak_state(&self) -> std::rc::Weak<RefCell<WaylandWindowState>> {
+        Rc::downgrade(&self.state)
+    }
+
+    pub(super) fn matches_weak(&self, weak: &std::rc::Weak<RefCell<WaylandWindowState>>) -> bool {
+        weak.upgrade()
+            .is_some_and(|expected| Rc::ptr_eq(&self.state, &expected))
+    }
+
     pub fn add_child(&self, child: ObjectId, blocking: bool) {
         let mut state = self.state.borrow_mut();
         state.children.insert(child, blocking);
@@ -3358,7 +3367,9 @@ impl WaylandWindowStatePtr {
     ) -> gpui::DispatchEventResult {
         self.restart_failed_present(RetryWake::Demand);
         let mut result = gpui::DispatchEventResult::default();
-        if self.is_blocked() {
+        // `FileDropEvent::Ended` is outbound drag lifecycle cleanup, not user interaction;
+        // dropping it while a modal child blocks the source window would leak GPUI's platform drag.
+        if self.is_blocked() && !matches!(input, PlatformInput::FileDrop(FileDropEvent::Ended)) {
             return result;
         }
         let callback = self.callbacks.borrow_mut().input.take();
