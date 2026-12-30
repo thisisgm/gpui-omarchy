@@ -8,7 +8,7 @@ pub use window::TestWindow;
 pub(crate) use display::TestDisplay;
 use std::{cell::Cell, rc::Rc};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct QuitCallback(Rc<Cell<Option<Box<dyn FnMut() -> bool>>>>);
 
 impl QuitCallback {
@@ -17,15 +17,21 @@ impl QuitCallback {
     }
 
     pub(super) fn request(&self, executor: &crate::ForegroundExecutor) {
-        let callback = self.0.clone();
+        let callback = self.clone();
         executor
             .spawn(async move {
-                if let Some(mut quit) = callback.take()
-                    && !quit()
-                {
-                    callback.set(Some(quit));
-                }
+                callback.run();
             })
             .detach();
+    }
+
+    pub(super) fn run(&self) -> bool {
+        if let Some(mut quit) = self.0.take()
+            && !quit()
+        {
+            self.0.set(Some(quit));
+            return false;
+        }
+        true
     }
 }

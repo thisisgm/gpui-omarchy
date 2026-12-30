@@ -114,6 +114,32 @@ fn ticks_are_scoped_to_one_window_or_one_app_not_the_shared_scheduler() {
 }
 
 #[test]
+fn a_frame_callback_can_close_another_window_before_its_tick() {
+    let mut cx = TestAppContext::single();
+    let first = cx.add_window(|_, _| Empty);
+    let second = cx.add_window(|_, _| Empty);
+    let delivered = Rc::new(Cell::new(0));
+    for (window, other) in [(first, second), (second, first)] {
+        let delivered = delivered.clone();
+        window
+            .update(&mut cx, |_, window, _| {
+                window.on_next_frame(move |_, cx| {
+                    delivered.set(delivered.get() + 1);
+                    cx.defer(move |cx| {
+                        other
+                            .update(cx, |_, window, _| window.remove_window())
+                            .unwrap();
+                    });
+                });
+            })
+            .unwrap();
+    }
+    assert!(cx.run_frame());
+    assert_eq!(delivered.get(), 1);
+    assert_eq!(cx.read(|app| app.windows().len()), 1);
+}
+
+#[test]
 fn combined_pump_drains_tasks_around_one_tick() {
     let mut cx = TestAppContext::single();
     let step = Rc::new(Cell::new(0));
@@ -375,12 +401,32 @@ fn mouse_move_hovers_the_window_until_the_pointer_exits() {
     let (_, mut visual) = cx.add_window_view(|_, _| PointerCursor);
     let position = point(px(10.), px(10.));
     assert!(!visual.update(|window, _| window.is_window_hovered()));
+    assert!(!visual.platform_window().is_hovered());
     assert_eq!(visual.platform().cursor_style(), CursorStyle::Arrow);
 
     visual.simulate_mouse_move(position, None, Modifiers::none());
     assert!(visual.update(|window, _| window.is_window_hovered()));
     assert!(visual.platform_window().is_hovered());
     assert_eq!(visual.platform().cursor_style(), CursorStyle::PointingHand);
+
+    visual.platform_window().simulate_hover_status_change(false);
+    let left = (
+        visual.update(|window, _| window.is_window_hovered()),
+        visual.platform_window().is_hovered(),
+    );
+    // The desktop can set its own cursor while the pointer is outside the window.
+    visual.platform().set_cursor_style(CursorStyle::Arrow);
+
+    visual.simulate_mouse_move(position, None, Modifiers::none());
+    let reentered = (
+        visual.update(|window, _| window.is_window_hovered()),
+        visual.platform_window().is_hovered(),
+        visual.platform().cursor_style(),
+    );
+    assert_eq!(
+        (left, reentered),
+        ((false, false), (true, true, CursorStyle::PointingHand))
+    );
 
     visual.simulate_event(MouseExitEvent {
         position,

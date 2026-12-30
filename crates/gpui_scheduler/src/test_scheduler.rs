@@ -1,6 +1,7 @@
 use crate::{
     BackgroundExecutor, Clock, Instant, LocalDispatch, LocalExecutor, Priority, RunnableMeta,
-    Scheduler, SessionId, TestClock, Timer, executor::discard_local,
+    Scheduler, SessionId, TestClock, Timer,
+    executor::{LocalTaskKind, discard_local},
 };
 use async_task::{Runnable, WeakWaker};
 use backtrace::{Backtrace, BacktraceFrame};
@@ -44,8 +45,8 @@ const PENDING_TRACES_VAR_NAME: &str = "PENDING_TRACES";
 /// to.
 ///
 /// Executors and scheduler handles may outlive the runtime. They can still read
-/// the clock, but new tasks are cancelled without being polled. Session tasks
-/// submitted from another thread are leaked instead, so awaiting them hangs.
+/// the clock, but new tasks are cancelled without being polled. A late wake of a
+/// thread-bound task on a foreign thread cannot safely drop that task and leaks it.
 pub struct TestRuntime {
     scheduler: Arc<TestScheduler>,
     not_send: PhantomData<Rc<()>>,
@@ -613,22 +614,40 @@ impl TestScheduler {
         );
     }
 
+    pub(crate) fn schedule_send_local(
+        &self,
+        session_id: SessionId,
+        runnable: Runnable<RunnableMeta>,
+    ) {
+        self.schedule(
+            Some(session_id),
+            Priority::default(),
+            runnable,
+            LocalTaskKind::Send,
+        );
+    }
+
     fn schedule(
         &self,
         session_id: Option<SessionId>,
         priority: Priority,
         runnable: Runnable<RunnableMeta>,
+        kind: LocalTaskKind,
     ) {
         let mut state = self.state.lock();
         match state.phase {
             Phase::Running | Phase::Closing => {}
             Phase::Closed | Phase::Finished => {
                 drop(state);
-                match session_id {
-                    Some(_) => discard_local(runnable, self.thread.id()),
-                    None => drop(runnable),
+                if kind == LocalTaskKind::ThreadBound {
+                    discard_local(runnable, self.thread.id());
+                } else {
+                    drop(runnable);
                 }
-                assert_correct_thread(&self.thread, &mut self.state.lock());
+                // A send-capable session handle may submit after the runtime ends.
+                if session_id.is_none() || kind == LocalTaskKind::ThreadBound {
+                    assert_correct_thread(&self.thread, &mut self.state.lock());
+                }
                 return;
             }
         }
@@ -853,7 +872,12 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         _policy: LocalDispatch,
     ) {
-        self.schedule(Some(session_id), Priority::default(), runnable);
+        self.schedule(
+            Some(session_id),
+            Priority::default(),
+            runnable,
+            LocalTaskKind::ThreadBound,
+        );
     }
 
     fn schedule_background_with_priority(
@@ -861,7 +885,7 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         priority: Priority,
     ) {
-        self.schedule(None, priority, runnable);
+        self.schedule(None, priority, runnable, LocalTaskKind::Send);
     }
 
     fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>) {

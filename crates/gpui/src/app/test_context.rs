@@ -221,6 +221,17 @@ impl TestAppContext {
         self.platform().quit();
     }
 
+    /// Runs the application's one-shot shutdown callback between app updates.
+    ///
+    /// Standalone app owners can call this before dropping their context. Cloned
+    /// contexts do not shut down the app when dropped.
+    pub fn shutdown(&self) {
+        assert!(
+            self.platform().shutdown(),
+            "cannot shut down a borrowed app"
+        );
+    }
+
     /// Registers a test cleanup callback that runs before requesting shutdown.
     pub fn on_quit(&mut self, hook: impl FnOnce() + 'static) {
         self.quit_hooks.borrow_mut().push(Box::new(hook));
@@ -394,8 +405,14 @@ impl TestAppContext {
     /// time. Follow-up frames wait for another tick. To target just one window,
     /// use [`TestWindow::simulate_scheduled_frame`].
     pub fn run_frame(&self) -> bool {
-        self.platform()
-            .dispatch_pending_frames(|| true, TestWindow::simulate_scheduled_frame)
+        let platform = self.platform();
+        let frames = platform.pending_frames();
+        if frames.is_empty() {
+            return false;
+        }
+        self.app.cell.batch_window_maintenance(|| {
+            platform.dispatch_pending_frames(frames, || true, TestWindow::simulate_scheduled_frame)
+        })
     }
 
     /// Drain ready tasks, deliver one display tick, then drain tasks started by it.

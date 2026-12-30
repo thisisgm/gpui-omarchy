@@ -257,13 +257,20 @@ fn the_harness_closes_every_window() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let run = |options: CliOptions| {
         let closed = Rc::new(Cell::new(0));
+        let quit = Rc::new(Cell::new(0));
         let count = closed.clone();
+        let quit_count = quit.clone();
         let result = Harness::new()
             .text_system(even_text())
             .backend(HeadlessBackend::Noop)
             .run(&options, move |cx: &mut App| {
                 cx.on_window_closed(move |_, _| count.set(count.get() + 1))
                     .detach();
+                cx.on_app_quit(move |_| {
+                    let quit = quit_count.clone();
+                    async move { quit.set(quit.get() + 1) }
+                })
+                .detach();
                 for _ in 0..2 {
                     cx.open_window(WindowOptions::default(), |_, cx| {
                         cx.new(|_| Fixture::new(|| div().child("Text")))
@@ -271,30 +278,24 @@ fn the_harness_closes_every_window() -> Result<()> {
                     .detach();
                 }
             });
-        (result.is_ok(), closed.get())
+        (result.is_ok(), closed.get(), quit.get())
     };
     let tree = Some(directory.path().join("tree.json"));
-    assert_eq!(
+    let results = [
         run(CliOptions {
             tree: tree.clone(),
             ..CliOptions::default()
         }),
-        (true, 2)
-    );
-    // There are no pixels to write, and no such script.
-    assert_eq!(
+        // There are no pixels to write, and no such script.
         run(CliOptions {
             snap: tree,
             ..CliOptions::default()
         }),
-        (false, 2)
-    );
-    assert_eq!(
         run(CliOptions {
             script: Some("/nonexistent".into()),
             ..CliOptions::default()
         }),
-        (false, 2)
-    );
+    ];
+    assert_eq!(results, [(true, 2, 1), (false, 2, 1), (false, 2, 1)]);
     Ok(())
 }

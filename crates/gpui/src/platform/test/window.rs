@@ -480,7 +480,14 @@ impl TestWindow {
 
     /// Delivers a native hover transition independently of the input callback.
     pub fn simulate_hover_status_change(&self, hovered: bool) {
-        let callback = self.0.lock().hover_status_change_callback.take();
+        let callback = {
+            let mut state = self.0.lock();
+            if state.hovered == hovered {
+                return;
+            }
+            state.hovered = hovered;
+            state.hover_status_change_callback.take()
+        };
         if let Some(mut callback) = callback {
             callback(hovered);
             self.0.lock().hover_status_change_callback = Some(callback);

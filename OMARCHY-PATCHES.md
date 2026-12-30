@@ -719,8 +719,8 @@ without either has neither the methods nor the state behind them.
   `App::reserve_all_window_frame_statistics` does so for all open windows in one
   pass that runs no effects. Without the `profiler` feature both do nothing.
 - `Window::perform_a11y_action` acts on a node as assistive technology would.
-- `HeadlessAppContext::test_window`, with `test-support` only, returns the test
-  window behind a handle, to resize it or change its appearance.
+- With `test-support`, `TestAppContext::platform().window(handle)` returns the
+  test window behind a handle, to resize it or change its appearance.
 
 ### What the crate does
 

@@ -1946,6 +1946,41 @@ fn work_submitted_after_the_runtime_is_cancelled_without_running() {
 }
 
 #[test]
+fn send_local_submissions_after_teardown_cancel_on_the_submitting_thread() {
+    // Run both phases even if the assertions fail for the first one.
+    let mut outcomes = Vec::new();
+    for finish in [false, true] {
+        let runtime = TestRuntime::new(TestSchedulerConfig::default());
+        let executor = runtime.scheduler().foreground().to_send();
+        if finish {
+            runtime.finish();
+        } else {
+            drop(runtime);
+        }
+        let sentinel = Arc::new(());
+        let weak = Arc::downgrade(&sentinel);
+        let completed = std::thread::spawn(move || {
+            executor
+                .spawn(async move {
+                    drop(sentinel);
+                    unreachable!("a closed scheduler must not poll the task");
+                })
+                .fallible()
+                .now_or_never()
+        })
+        .join();
+        outcomes.push((finish, completed.ok(), weak.upgrade().is_none()));
+    }
+    assert_eq!(
+        outcomes,
+        [
+            (false, Some(Some(None::<()>)), true),
+            (true, Some(Some(None)), true)
+        ]
+    );
+}
+
+#[test]
 fn tasks_spawned_by_destructors_during_teardown_never_run() {
     for outer in OuterTask::ALL {
         for use_blocking_threads in [false, true] {

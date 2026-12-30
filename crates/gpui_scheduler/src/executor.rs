@@ -17,7 +17,13 @@ use std::{
     time::Duration,
 };
 
-type LocalDestination = dyn Fn(Runnable<RunnableMeta>, LocalDispatch) + Send + Sync;
+type LocalDestination = dyn Fn(Runnable<RunnableMeta>, LocalDispatch, LocalTaskKind) + Send + Sync;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalTaskKind {
+    ThreadBound,
+    Send,
+}
 
 /// A `!Send` executor pinned to a single session. Tasks spawned on it run in
 /// order on whichever thread drains the dispatch destination supplied at
@@ -50,9 +56,21 @@ impl LocalExecutor {
         Self {
             session_id,
             scheduler,
-            dispatch: Arc::new(move |runnable, policy| match weak.upgrade() {
-                Some(scheduler) => scheduler.schedule_local(session_id, runnable, policy),
-                None => discard_local(runnable, thread),
+            dispatch: Arc::new(move |runnable, policy, kind| {
+                if let Some(scheduler) = weak.upgrade() {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if kind == LocalTaskKind::Send
+                        && let Some(test) = scheduler.as_test()
+                    {
+                        test.schedule_send_local(session_id, runnable);
+                        return;
+                    }
+                    scheduler.schedule_local(session_id, runnable, policy);
+                } else if kind == LocalTaskKind::Send {
+                    drop(runnable);
+                } else {
+                    discard_local(runnable, thread);
+                }
             }),
             not_send: PhantomData,
         }
@@ -72,7 +90,7 @@ impl LocalExecutor {
         Self {
             session_id,
             scheduler,
-            dispatch: Arc::new(move |runnable, _policy| dispatch(runnable)),
+            dispatch: Arc::new(move |runnable, _policy, _kind| dispatch(runnable)),
             not_send: PhantomData,
         }
     }
@@ -106,7 +124,7 @@ impl LocalExecutor {
     {
         let dispatch = self.dispatch.clone();
         self.spawn_with_dispatch(future, move |runnable| {
-            dispatch(runnable, LocalDispatch::Normal)
+            dispatch(runnable, LocalDispatch::Normal, LocalTaskKind::ThreadBound)
         })
     }
 
@@ -120,7 +138,11 @@ impl LocalExecutor {
     {
         let dispatch = self.dispatch.clone();
         self.spawn_with_dispatch(future, move |runnable| {
-            dispatch(runnable, LocalDispatch::WhenIdle { timeout })
+            dispatch(
+                runnable,
+                LocalDispatch::WhenIdle { timeout },
+                LocalTaskKind::ThreadBound,
+            )
         })
     }
 
@@ -258,7 +280,7 @@ impl SendLocalExecutor {
             })
             .spawn(
                 move |_| future,
-                move |runnable| dispatch(runnable, LocalDispatch::Normal),
+                move |runnable| dispatch(runnable, LocalDispatch::Normal, LocalTaskKind::Send),
             );
         runnable.schedule();
         Task(TaskState::Spawned(task))

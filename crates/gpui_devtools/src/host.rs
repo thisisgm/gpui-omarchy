@@ -1,13 +1,14 @@
-use std::{collections::HashSet, rc::Rc, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use accesskit::ActionRequest;
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::BgraImage;
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, AssetSource, DevicePixels, Entity, Pixels,
-    PlatformAtlas, PlatformHeadlessRenderer, PlatformTextSystem, Point, Render, Scene, Size,
-    TestAppContext, TrimLevel, Window, WindowAppearance, WindowId, WindowVisibility, point, px,
+    AnyWindowHandle, App, AppContext as _, AssetSource, Entity, Pixels, PlatformHeadlessRenderer,
+    PlatformTextSystem, Point, Render, Size, TestAppContext, Window, WindowAppearance, WindowId,
+    WindowVisibility, point, px,
 };
+use gpui_platform::ReadbackRenderer;
 use gpui_renderer_wgpu::{HeadlessBackend, WgpuHeadlessRenderer};
 use serde::{Deserialize, Serialize};
 
@@ -60,31 +61,6 @@ pub enum LintScope {
     FrameAndHover,
 }
 
-// Display ticks update the scene. The host rasterizes only when it reads pixels.
-struct ReadbackRenderer(WgpuHeadlessRenderer);
-
-impl PlatformHeadlessRenderer for ReadbackRenderer {
-    fn render_scene_to_image(
-        &mut self,
-        scene: &Scene,
-        size: Size<DevicePixels>,
-    ) -> Result<BgraImage> {
-        self.0.render_scene_to_image(scene, size)
-    }
-
-    fn render_scene(&mut self, _scene: &Scene, _size: Size<DevicePixels>) -> Result<()> {
-        Ok(())
-    }
-
-    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
-        self.0.sprite_atlas()
-    }
-
-    fn trim_memory(&mut self, level: TrimLevel) {
-        self.0.trim_memory(level);
-    }
-}
-
 /// Runs an app without a display, on a clock that only moves when asked to.
 ///
 /// Everything happens on the calling thread. Dropping a host closes its windows.
@@ -95,6 +71,12 @@ pub struct Host {
     /// a user without assistive technology.
     inspected: Option<HashSet<WindowId>>,
     elapsed: Duration,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.cx.shutdown();
+    }
 }
 
 impl Host {
@@ -108,9 +90,9 @@ impl Host {
                 .with_renderer_factory(move || {
                     Ok(match backend {
                         HeadlessBackend::Noop => None,
-                        backend => Some(Box::new(ReadbackRenderer(
+                        backend => Some(Box::new(ReadbackRenderer(Box::new(
                             WgpuHeadlessRenderer::with_backend(backend)?,
-                        ))
+                        )))
                             as Box<dyn PlatformHeadlessRenderer>),
                     })
                 })
@@ -529,6 +511,8 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, rc::Rc};
+
     use gpui::{
         Context, InteractiveElement as _, IntoElement, Role, SharedString,
         StatefulInteractiveElement as _, div, size,
@@ -554,6 +538,55 @@ mod tests {
             assets: Arc::new(()),
             backend: HeadlessBackend::Noop,
         })
+    }
+
+    #[test]
+    fn dropping_the_host_awaits_app_shutdown_once() -> Result<()> {
+        let mut completions = Vec::new();
+        for (close_all, quit_first) in [(false, false), (true, false), (false, true)] {
+            let mut host = host();
+            host.open(size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| Label("Main".into()))
+            })?;
+            let finished = Rc::new(Cell::new(0));
+            host.update(|cx| {
+                let finished = finished.clone();
+                cx.on_app_quit(move |cx| {
+                    let timer = cx.background_executor().timer(Duration::from_millis(1));
+                    let finished = finished.clone();
+                    async move {
+                        timer.await;
+                        finished.set(finished.get() + 1);
+                    }
+                })
+                .detach();
+            })?;
+            if close_all {
+                host.close_all()?;
+            }
+            if quit_first {
+                host.update(|cx| cx.quit())?;
+                assert_eq!(finished.get(), 1);
+                // A second shutdown would also close windows opened since the first.
+                let reopened = host
+                    .cx
+                    .open_headless_window(size(px(100.), px(100.)), |_, cx| {
+                        cx.new(|_| Label("Reopened".into()))
+                    })?;
+                let clone = host.cx.clone();
+                drop(host);
+                assert!(clone.platform().window(reopened.into()).is_some());
+            } else {
+                drop(host);
+            }
+            completions.push(finished.get());
+        }
+        assert_eq!(
+            completions,
+            [1, 1, 1],
+            "direct, after close_all, after quit"
+        );
+        Ok(())
     }
 
     #[test]

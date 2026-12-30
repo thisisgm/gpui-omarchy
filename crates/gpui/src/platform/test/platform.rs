@@ -225,6 +225,11 @@ impl TestPlatform {
             .map(TestWindow::from_state)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn shutdown(&self) -> bool {
+        self.quit_callback.run()
+    }
+
     #[cfg(feature = "bench-support")]
     pub(crate) fn windows(&self) -> Vec<TestWindow> {
         self.windows
@@ -235,7 +240,7 @@ impl TestPlatform {
             .collect()
     }
 
-    fn pending_frames(&self) -> smallvec::SmallVec<[WindowId; 8]> {
+    pub(crate) fn pending_frames(&self) -> smallvec::SmallVec<[WindowId; 8]> {
         self.windows
             .borrow()
             .iter()
@@ -251,11 +256,12 @@ impl TestPlatform {
     /// another window, and leave frames requested during this tick for the next one.
     pub(crate) fn dispatch_pending_frames(
         &self,
+        frames: impl IntoIterator<Item = WindowId>,
         mut should_continue: impl FnMut() -> bool,
         deliver: impl Fn(&TestWindow) -> bool,
     ) -> bool {
         let mut dispatched = false;
-        for id in self.pending_frames() {
+        for id in frames {
             if !should_continue() {
                 break;
             }

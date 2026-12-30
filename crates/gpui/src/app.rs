@@ -1000,6 +1000,10 @@ pub struct App {
     heap_trim: HeapTrim,
     #[cfg(any(test, feature = "test-support"))]
     effect_flushes: usize,
+    #[cfg(any(test, feature = "test-support"))]
+    defer_window_maintenance: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    window_maintenance_visits: usize,
 
     // Drop globals last. We need to ensure all tasks owned by entities and
     // callbacks are marked cancelled at this point as this will also shutdown
@@ -1181,6 +1185,10 @@ impl App {
                 heap_trim: HeapTrim::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 effect_flushes: 0,
+                #[cfg(any(test, feature = "test-support"))]
+                defer_window_maintenance: false,
+                #[cfg(any(test, feature = "test-support"))]
+                window_maintenance_visits: 0,
 
                 #[cfg(any(test, gpui_leak_detection))]
                 _ref_counts,
@@ -1678,10 +1686,16 @@ impl App {
         }
     }
 
-    /// How often an update has ended and run its effects, which visits every window.
+    /// How often an update has ended and run its effects.
     #[cfg(any(test, feature = "test-support"))]
     pub fn effect_flushes(&self) -> usize {
         self.effect_flushes
+    }
+
+    /// How many windows have been visited for image cleanup and frame scheduling.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn window_maintenance_visits(&self) -> usize {
+        self.window_maintenance_visits
     }
 
     /// Turns the trims of idle, hidden, and pressured windows on or off, as
@@ -2535,25 +2549,35 @@ impl App {
                         }
                     }
                 } else {
-                    if this.pending_effects.is_empty() {
-                        for window in this.windows.values_mut().flatten() {
-                            window.reap_dropped_images();
-                            // The platform already paces retries for a deferred scene.
-                            if window.invalidator.is_dirty()
-                                || window.needs_present.get()
-                                    == crate::window::PendingPresentation::Ready
-                                || !window.next_frame_callbacks.borrow().is_empty()
-                            {
-                                window.platform_window.schedule_frame();
-                            }
-                        }
-
+                    // Simulated display ticks flush callback effects immediately, then
+                    // do window-wide maintenance once for the whole tick.
+                    #[cfg(any(test, feature = "test-support"))]
+                    if this.defer_window_maintenance {
                         break;
                     }
+                    this.maintain_windows();
+                    break;
                 }
             }
         }
         self.event_arena.clear();
+    }
+
+    fn maintain_windows(&mut self) {
+        for window in self.windows.values_mut().flatten() {
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                self.window_maintenance_visits += 1;
+            }
+            window.reap_dropped_images();
+            // The platform already paces retries for a deferred scene.
+            if window.invalidator.is_dirty()
+                || window.needs_present.get() == crate::window::PendingPresentation::Ready
+                || !window.next_frame_callbacks.borrow().is_empty()
+            {
+                window.platform_window.schedule_frame();
+            }
+        }
     }
 
     /// Repeatedly called during `flush_effects` to release any entities whose

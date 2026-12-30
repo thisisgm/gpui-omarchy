@@ -176,35 +176,19 @@ impl TestWindow {
         self.0.lock().window_menu_position
     }
 
-    /// Reports a hover transition to the application. Does nothing if the state is unchanged.
-    fn set_hovered(&self, hovered: bool) {
-        let callback = {
-            let mut state = self.0.lock();
-            if state.hovered == hovered {
-                return;
-            }
-            state.hovered = hovered;
-            state.hover_status_change_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback(hovered);
-            self.0.lock().hover_status_change_callback = Some(callback);
-        }
-    }
-
     /// Reports that the pointer entered at `position`, without the mouse move
     /// that usually follows.
     #[cfg(test)]
     pub(crate) fn simulate_mouse_enter(&self, position: Point<Pixels>) {
         self.0.lock().mouse_position = position;
-        self.set_hovered(true);
+        self.simulate_hover_status_change(true);
     }
 
     /// Updates the window's hover state from mouse moves and exits, then delivers the event.
     pub fn simulate_input(&self, event: PlatformInput) -> bool {
         let exited = matches!(event, PlatformInput::MouseExited(_));
         if matches!(event, PlatformInput::MouseMove(_)) {
-            self.set_hovered(true);
+            self.simulate_hover_status_change(true);
         }
         let mut lock = self.0.lock();
         if let PlatformInput::MouseMove(_) = &event
@@ -220,7 +204,7 @@ impl TestWindow {
         let result = callback(event);
         self.0.lock().input_callback = Some(callback);
         if exited {
-            self.set_hovered(false);
+            self.simulate_hover_status_change(false);
         }
         !result.propagate
     }

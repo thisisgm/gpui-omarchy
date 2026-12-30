@@ -3,9 +3,9 @@ use std::{borrow::Cow, sync::Arc};
 use anyhow::{Context as _, Result};
 use gpui::{
     AnyView, AnyWindowHandle, AppContext as _, AssetSource, Context, Entity, FontFallbacks,
-    FrameCacheStats, IntoElement, ParentElement as _, Pixels, PlatformTextSystem, Point, Render,
-    SharedString, StyleRefinement, Styled as _, TestAppContext, TextRenderingMode, Window,
-    WindowHandle, div, px, size,
+    FrameCacheStats, IntoElement, ParentElement as _, Pixels, PlatformHeadlessRenderer,
+    PlatformTextSystem, Point, Render, SharedString, StyleRefinement, Styled as _, TestAppContext,
+    TextRenderingMode, Window, WindowHandle, div, px, size,
 };
 use gpui_renderer_wgpu::CosmicTextSystem;
 use image::RgbaImage;
@@ -147,15 +147,32 @@ pub struct SceneRenderer {
     draws_pixels: bool,
 }
 
+impl Drop for SceneRenderer {
+    fn drop(&mut self) {
+        self.cx.shutdown();
+    }
+}
+
 impl SceneRenderer {
     /// Creates a renderer on the backend `GPUI_HEADLESS_BACKEND` names. With `noop`, scenes are
     /// laid out and painted but not rasterized, so only [`Self::summarize`] works.
     pub fn new() -> Result<Self> {
-        let draws_pixels = gpui_platform::current_headless_renderer()?.is_some();
+        Self::with_renderer_factory(gpui_platform::current_headless_renderer)
+    }
+
+    fn with_renderer_factory(
+        factory: impl Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>> + 'static,
+    ) -> Result<Self> {
+        let draws_pixels = factory()?.is_some();
         let cx = TestAppContext::builder()
             .with_text_system(text_system()?)
             .with_assets(Arc::new(SvgFonts))
-            .with_renderer_factory(gpui_platform::current_headless_renderer)
+            .with_renderer_factory(move || {
+                Ok(factory()?.map(|renderer| {
+                    Box::new(gpui_platform::ReadbackRenderer(renderer))
+                        as Box<dyn PlatformHeadlessRenderer>
+                }))
+            })
             .build();
         Ok(Self { cx, draws_pixels })
     }
@@ -359,11 +376,138 @@ fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) -> Result<()> {
     redraw(cx, window)
 }
 
-/// Redraws the whole window. The app draws a refreshed window when the update ends.
+/// Refreshes the whole window and delivers its display tick before capture.
 fn redraw(cx: &mut TestAppContext, window: AnyWindowHandle) -> Result<()> {
     cx.update_window(window, |_, window, _| window.refresh())?;
     cx.run_until_parked_with_frame();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    use gpui::{BgraImage, DevicePixels, Empty, HeadlessAtlas, PlatformAtlas, Scene, Size};
+
+    use super::*;
+    use crate::{Backdrop, Frame, ScaleFactor};
+
+    const VARIANT: Variant = Variant {
+        scale: ScaleFactor(1.0),
+        backdrop: Backdrop::Light,
+    };
+
+    fn static_scene() -> SceneSpec {
+        SceneSpec::new(
+            "static",
+            "An empty scene",
+            size(px(32.), px(24.)),
+            |_, _, cx| cx.new(|_| Empty).into(),
+        )
+    }
+
+    #[test]
+    fn scene_renderer_awaits_shutdown_on_drop_and_error() {
+        let mut completions = Vec::new();
+        for fail in [false, true] {
+            let completed = Rc::new(Cell::new(0));
+            let render = || -> Result<()> {
+                let mut renderer = SceneRenderer::with_renderer_factory(|| Ok(None))?;
+                renderer.cx.update(|cx| {
+                    let completed = completed.clone();
+                    cx.on_app_quit(move |cx| {
+                        let timer = cx.background_executor().timer(Duration::from_millis(1));
+                        let completed = completed.clone();
+                        async move {
+                            timer.await;
+                            completed.set(completed.get() + 1);
+                        }
+                    })
+                    .detach();
+                });
+                drop(renderer.cx.clone());
+                assert_eq!(completed.get(), 0);
+                let mut scene = static_scene();
+                if fail {
+                    scene =
+                        scene.with_frames(vec![Frame::new("bad", |_| anyhow::bail!("bad frame"))]);
+                }
+                renderer.summarize(&scene, VARIANT, RenderOptions::default())?;
+                Ok(())
+            };
+            let result = render();
+            if fail {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    format!("{error:#}"),
+                    "preparing frame bad of static: bad frame"
+                );
+            } else {
+                result.unwrap();
+            }
+            completions.push(completed.get());
+        }
+        assert_eq!(completions, [1, 1], "success and error");
+    }
+
+    #[derive(Default)]
+    struct Submissions {
+        presents: Cell<usize>,
+        readbacks: Cell<usize>,
+    }
+
+    struct CountingRenderer {
+        submissions: Rc<Submissions>,
+        atlas: Rc<HeadlessAtlas>,
+    }
+
+    impl PlatformHeadlessRenderer for CountingRenderer {
+        fn render_scene_to_image(
+            &mut self,
+            _: &Scene,
+            size: Size<DevicePixels>,
+        ) -> Result<BgraImage> {
+            self.submissions
+                .readbacks
+                .set(self.submissions.readbacks.get() + 1);
+            BgraImage::from_bgra(
+                size.width.into(),
+                size.height.into(),
+                vec![0; usize::from(size.width) * usize::from(size.height) * 4],
+            )
+        }
+
+        fn render_scene(&mut self, _: &Scene, _: Size<DevicePixels>) -> Result<()> {
+            self.submissions
+                .presents
+                .set(self.submissions.presents.get() + 1);
+            Ok(())
+        }
+
+        fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
+            self.atlas.clone()
+        }
+    }
+
+    #[test]
+    fn static_capture_only_submits_the_readback() -> Result<()> {
+        let submissions = Rc::new(Submissions::default());
+        let mut renderer = SceneRenderer::with_renderer_factory({
+            let submissions = submissions.clone();
+            move || {
+                Ok(Some(Box::new(CountingRenderer {
+                    submissions: submissions.clone(),
+                    atlas: Rc::new(HeadlessAtlas::default()),
+                })))
+            }
+        })?;
+        assert_eq!(renderer.render(&static_scene(), VARIANT)?.len(), 1);
+        assert_eq!(
+            (submissions.presents.get(), submissions.readbacks.get()),
+            (0, 1)
+        );
+        Ok(())
+    }
 }
 
 /// The root view of a scene's window: the scene's view on the backdrop, in the UI font.

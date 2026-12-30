@@ -13,7 +13,6 @@ workspace = true
 
 [lib]
 path = "src/gpui_visual_tests.rs"
-test = false
 doctest = false
 
 [features]

@@ -114,6 +114,23 @@ impl AppCell {
         self.try_with_mut(App::shutdown).is_ok()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn batch_window_maintenance<R>(&self, tick: impl FnOnce() -> R) -> R {
+        let already_deferred = self
+            .try_with_mut(|app| std::mem::replace(&mut app.defer_window_maintenance, true))
+            .unwrap();
+        let _maintenance = DropGuard::new(self, |cell| {
+            if !already_deferred {
+                cell.try_with_mut(|app| {
+                    app.defer_window_maintenance = false;
+                    app.maintain_windows();
+                })
+                .unwrap();
+            }
+        });
+        tick()
+    }
+
     pub(crate) fn callback(
         self: &Rc<Self>,
         mut update: impl FnMut(&mut App) + 'static,
