@@ -1067,7 +1067,7 @@ Linux and shared changes were selected from upstream
 | #366 | Use optional sample time for touch velocity and dispatch time for other gesture timers. Keep Wayland's touch-to-pointer and phased scroll path. Skip iOS and browser clock conversion. |
 | #435 | Keep the device-pixel stroke width and use unrounded scaled thickness for the wave geometry. Keep the instance stride and pass the wave thickness from vertex to fragment in both wgpu instance transports. Skip Apple and Windows shaders. |
 | #449 | Read keymap bytes before the first NUL. Keep the previous keyboard state when a keymap fails to load and keep the existing missing-keymap guards. The Wayland feature uses the existing memmap2 dependency version. |
-| #541 | Cancel modifier taps on other inputs, caps-lock transitions, and activation changes. Keep keypad and physical-key metadata on real events and use keyboard modality on a synthesized tap. |
+| #541 | Cancel modifier taps on other inputs, caps-lock transitions, and activation changes. Keep keypad and physical-key metadata on real events and use keyboard modality on a synthesized tap. Wayland activates the focused window on keyboard enter even when the seat has no keymap. |
 | #551 | Port shared bounds and display updates and X11 placement. Keep the existing renderer sizing and ConfigureNotify synchronization. Skip macOS display wake and native Apple and Windows setters. |
 | #553 | Move menu ownership to App and put the keyboard mapper on the active layout. Keep the XKB mapper, layout generation, and existing fork optional capabilities. Skip upstream release workflow instructions. |
 | #645 | Set Wayland title and app ID at toplevel creation while keeping the first empty commit ahead of renderer creation. |
@@ -1085,9 +1085,39 @@ Linux and shared changes were selected from upstream
 | #1160 | Guard both XKB reads, retaining the old state on a failed refresh. Keep X11 keyboard repeat and event processing. |
 | #1195 | The fork already reads the entire drop property up to its bounded transfer size and rejects truncated replies. Keep that bound and the XDND replies, and test a URI list over 4 KiB. |
 | #1216 | Clamp Wayland drawable size while preserving compositor-assigned layer-shell protocol sizes, deferred configure handling, and presentation feedback. |
-| #1238 | Track whether the pointer is inside while retaining its last position. Keep the fork's successfully presented hitbox selection, mirrored captures, and native drag exit ordering. Skip web and Windows pointer-enter changes. |
+| #1238 | Track whether the pointer is inside while retaining its last position. Keep the fork's successfully presented hitbox selection, mirrored captures, and native drag exit ordering. Skip web and Windows pointer-enter changes. The pointer hover callback exposes PointerHoverChange with separate enter, exit, and pending-exit events. |
 
 Range-only input handlers receive selection offsets through the default
 `set_selected_text_range_with_direction` method. Direction-aware handlers
 receive both offsets and the active end from Wayland text-input-v3.
 `Keystroke` retains its defaulted `is_keypad` and `us_key` fields.
+
+## Wave 5C-5 frame records and core UI
+
+Linux and shared changes were selected from upstream
+`20a819b73dec78cdbbe7cdf08584f929d6a16b77`. Foreign backends, upstream
+release-note fragments and shader workflow edits are outside this port.
+
+| Upstream | Port and fork adaptations |
+| --- | --- |
+| #648, #609 | Own paint operations, ordered hitboxes, tooltips, input handler checkout, pointer and tab effects, touched element states, and sparse accessibility captures in a persistent FrameRecord tree. Preserve cumulative device-pixel shifts, cache identity for memo, completed-paint eligibility, and flattened scene snapshots. The fork retains frame-local dispatch, deferred draw, text layout and mirror/present projections, including per-mask transforms and the last successfully presented pointer state. Cache reuse remains available with AccessKit active. Adapt the four cached-tree oracles to the fork test context and retain the existing renderer damage and devtools tests. |
+| #309, #310 | Reuse glyph paint preparation by font and color with the fork's placed visual rows, clipping, fade, and RTL shaping. Replay paint from records directly into the scene, with the existing reusable layer buffers and ordering scratch. |
+| #333, #436 | Cache the raw layout origin beside its absolute snapped bounds and clamp painted radii against the snapped quad. Retain the fork's absolute-edge rounding and shader clipping. |
+| #434 | Supply intrinsic text baselines to Taffy for flex alignment. Preserve the fork's text trimming and measurement setup. Baseline-aligned text moves vertically in the text baseline and shaping catalog scenes. |
+| #411, #534 | Keep stable hitbox slots for mirroring while ordering nested deferred hits by paint priority. Retain fork present deferral and platform-control hitboxes, replaying the latter in paint order. |
+| #423, #559 | The fork already rolls back accessibility capture and requires a completed paint. Keep those checks, rewind the active record on transactional prepaint rollback, and invalidate a reused projection until its paint completes. |
+| #464, #518, #594, #933 | Register interactive text listeners every draw and report hover re-entry and exit. Install active and group-drag feedback on elements without other pointer handlers; preserve fork hover events and replay group binding across records. |
+| #556, #563 | Release cancelled subscription callbacks outside registry borrows and restore the previous task profiler timing when nested polling exits. |
+| #560, #756, #845, #1126 | Keep existing list scroll intent through intrinsic measurement and visible range clamping. Apply the uniform height to new and invalidated rows and retain measured row bounds and the fork's sticky header summaries. |
+| #590, #846, #924 | Add named styles and explicit angle constructors. Keep deprecated percentage rotations for callers and preserve fractional display formatting. Round color channels while retaining the fork's BGRA unpremultiplication behavior. The application and scheduler API changes near #924 belong to the next wave. |
+| #604, #608, #617 | Extract reusable assets, geometry, paths, easing, and transformation types. Limit visibility where Linux and shared callers permit it and retain public fork inspection, profiler, headless and compatibility types. Skip Apple and Metal build-script paths and the upstream shader-publish workflow. |
+| #610, #611, #612 | Move drag transitions into App, tab registration into Window and reusable interactivity out of Div. Retain native drag exit timing, the compact arena-backed Div state, and fork scroll, tooltip and hover behavior. |
+| #621, #622 | Move style painting into Window, preserving backdrop blur. Decouple atlas and scene data from Window and platform implementations. Keep fork native-view and image lifetime hooks. Skip Metal paths and shader-publish workflow updates. |
+| #623, #624 | Separate focus handle lifetime and dispatch from window policy. Keep modal focus restore, the window dispatch profiler and existing action propagation. |
+| #759, #799, #810 | Ignore held activation after focus transfer, avoid installing an empty invalidator on notify, and add in-place drawing state access for the image, text, animation and interactivity paths. State checkout still supports the fork's cached view and text layout lifetimes. |
+| #948, #950, #980, #981, #982 | Clear hover in keyboard modality, preserve key context grouping, reject malformed predicates and keystrokes, and apply overlapping highlights in order. |
+| #1125, #1133, #1157, #1163, #1201 | Keep oversized tooltips at the far edge, report scrolled child positions, skip invalid proxy values using existing HTTP client features, avoid a re-entrant example focus update, and guard degenerate object-fit sizes. |
+
+The memory pressure path trims pooled record buffers with the same
+high-water policy as the frame projections. Full trim drops the spare pool.
+The scheduler and test context stay on the pre-5C-6 APIs.

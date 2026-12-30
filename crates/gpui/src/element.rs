@@ -34,9 +34,9 @@
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementPath;
 use crate::{
-    A11ySubtreeBuilder, App, ArenaBox, AvailableSpace, Bounds, Context, DispatchNodeId, ElementId,
-    FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
-    util::FluentBuilder, window::with_element_arena,
+    A11ySubtreeBuilder, App, AvailableSpace, Bounds, Context, ElementId, FocusHandle,
+    InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window, arena::ArenaBox,
+    key_dispatch::DispatchNodeId, util::FluentBuilder, window::with_element_arena,
 };
 use gpui_util::collections::FxHasher;
 use std::{
@@ -497,23 +497,23 @@ impl<E: Element> Drawable<E> {
                     }
                 }
 
-                let node_id = window.next_frame.dispatch_tree.push_node();
                 let mirror_hitbox_start = window.next_frame.pointer.hitboxes.len();
                 let mirror_mask_depth = window.mirror_mask_depth();
                 if !self.element.is_translation_safe() {
                     window.record_non_translatable_prepaint();
                 }
-                let mut prepaint = window.with_prepaint_layout(layout_id, |window| {
-                    self.element.prepaint(
-                        global_id.as_ref(),
-                        inspector_id.as_ref(),
-                        bounds,
-                        &mut request_layout,
-                        window,
-                        cx,
-                    )
+                let (node_id, mut prepaint) = window.prepaint_dispatch_node(|window| {
+                    window.with_prepaint_layout(layout_id, |window| {
+                        self.element.prepaint(
+                            global_id.as_ref(),
+                            inspector_id.as_ref(),
+                            bounds,
+                            &mut request_layout,
+                            window,
+                            cx,
+                        )
+                    })
                 });
-                window.next_frame.dispatch_tree.pop_node();
 
                 let a11y_node_index = if let Some((a11y_node_id, initial_rect)) = pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
@@ -613,22 +613,23 @@ impl<E: Element> Drawable<E> {
                     }
                 }
 
-                window.next_frame.dispatch_tree.set_active_node(node_id);
-                window.with_mirror_hitbox_range(
-                    mirror_hitbox_start..mirror_hitbox_end,
-                    mirror_mask_depth,
-                    |window| {
-                        self.element.paint(
-                            global_id.as_ref(),
-                            inspector_id.as_ref(),
-                            bounds,
-                            &mut request_layout,
-                            &mut prepaint,
-                            window,
-                            cx,
-                        );
-                    },
-                );
+                window.paint_dispatch_node(node_id, |window| {
+                    window.with_mirror_hitbox_range(
+                        mirror_hitbox_start..mirror_hitbox_end,
+                        mirror_mask_depth,
+                        |window| {
+                            self.element.paint(
+                                global_id.as_ref(),
+                                inspector_id.as_ref(),
+                                bounds,
+                                &mut request_layout,
+                                &mut prepaint,
+                                window,
+                                cx,
+                            );
+                        },
+                    );
+                });
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();
@@ -827,15 +828,7 @@ impl AnyElement {
     /// Prepares the element to be painted by storing its bounds, giving it a chance to draw hitboxes and
     /// request autoscroll before the final paint pass is confirmed.
     pub fn prepaint(&mut self, window: &mut Window, cx: &mut App) -> Option<FocusHandle> {
-        let focus_assigned = window.next_frame.focus.is_some();
-
-        self.0.prepaint(window, cx);
-
-        if !focus_assigned && let Some(focus_id) = window.next_frame.focus {
-            return FocusHandle::for_id(focus_id, &cx.focus_handles);
-        }
-
-        None
+        window.prepaint_and_find_focus(cx, |window, cx| self.0.prepaint(window, cx))
     }
 
     /// Paints the element stored in this `AnyElement`.

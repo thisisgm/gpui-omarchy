@@ -1,137 +1,19 @@
+use super::{Stateful, StatefulInteractiveElement};
 use crate::{
-    AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
-    Entity, GlobalElementId, Hitbox, Image, ImageCache, ImageDecodeLimits, InspectorElementId,
-    InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource,
-    SharedString, SharedUri, StyleRefinement, Styled, Task, Window, element::ElementBox, px,
+    AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Element, ElementId, Entity,
+    GlobalElementId, Hitbox, ImageCache, ImageSource, InspectorElementId, InteractiveElement,
+    Interactivity, LayoutId, Length, ObjectFit, Pixels, StyleRefinement, Styled, Task, Window,
+    element::ElementBox, px,
 };
-use anyhow::{Result, anyhow};
-
-use futures::{AsyncReadExt as _, Future};
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
-use http_client::{
-    AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request,
-    http::header::CONTENT_LENGTH,
-};
 use std::{
-    io,
     ops::{Deref, DerefMut},
-    path::{Path, PathBuf},
-    str::FromStr,
-    sync::Arc,
     time::Duration,
 };
-use thiserror::Error;
-
-use super::{Stateful, StatefulInteractiveElement};
 
 /// The delay before showing the loading state.
 pub const LOADING_DELAY: Duration = Duration::from_millis(200);
-
-const MAX_REMOTE_IMAGE_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
-
-/// Covers the whole request, from sending it to reading the last byte of the body.
-/// The app's `HttpClient` enforces it.
-const REMOTE_IMAGE_TIMEOUT: Duration = Duration::from_secs(60);
-
-const MAX_LOCAL_IMAGE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
-
-/// The error only keeps the first line of a failure response body.
-const MAX_ERROR_BODY_BYTES: u64 = 1024; // 1 KiB
-
-/// A type alias to the resource loader that the `img()` element uses.
-///
-/// Note: that this is only for Resources, like URLs or file paths.
-/// Custom loaders, or external images will not use this asset loader
-pub type ImgResourceLoader = AssetLogger<ImageAssetLoader>;
-
-/// A source of image content.
-#[derive(Clone)]
-pub enum ImageSource {
-    /// The image content will be loaded from some resource location
-    Resource(Resource),
-    /// Cached image data
-    Render(Arc<RenderImage>),
-    /// Cached image data
-    Image(Arc<Image>),
-    /// A custom loading function to use
-    Custom(Arc<dyn Fn(&mut Window, &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>>>),
-}
-
-fn is_uri(uri: &str) -> bool {
-    url::Url::from_str(uri).is_ok()
-}
-
-impl From<SharedUri> for ImageSource {
-    fn from(value: SharedUri) -> Self {
-        Self::Resource(Resource::Uri(value))
-    }
-}
-
-impl<'a> From<&'a str> for ImageSource {
-    fn from(s: &'a str) -> Self {
-        if is_uri(s) {
-            Self::Resource(Resource::Uri(s.to_string().into()))
-        } else {
-            Self::Resource(Resource::Embedded(s.to_string().into()))
-        }
-    }
-}
-
-impl From<String> for ImageSource {
-    fn from(s: String) -> Self {
-        if is_uri(&s) {
-            Self::Resource(Resource::Uri(s.into()))
-        } else {
-            Self::Resource(Resource::Embedded(s.into()))
-        }
-    }
-}
-
-impl From<SharedString> for ImageSource {
-    fn from(s: SharedString) -> Self {
-        s.as_ref().into()
-    }
-}
-
-impl From<&Path> for ImageSource {
-    fn from(value: &Path) -> Self {
-        Self::Resource(value.to_path_buf().into())
-    }
-}
-
-impl From<Arc<Path>> for ImageSource {
-    fn from(value: Arc<Path>) -> Self {
-        Self::Resource(value.into())
-    }
-}
-
-impl From<PathBuf> for ImageSource {
-    fn from(value: PathBuf) -> Self {
-        Self::Resource(value.into())
-    }
-}
-
-impl From<Arc<RenderImage>> for ImageSource {
-    fn from(value: Arc<RenderImage>) -> Self {
-        Self::Render(value)
-    }
-}
-
-impl From<Arc<Image>> for ImageSource {
-    fn from(value: Arc<Image>) -> Self {
-        Self::Image(value)
-    }
-}
-
-impl<F> From<F> for ImageSource
-where
-    F: Fn(&mut Window, &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> + 'static,
-{
-    fn from(value: F) -> Self {
-        Self::Custom(Arc::new(value))
-    }
-}
 
 /// The style of an image element.
 pub struct ImageStyle {
@@ -270,6 +152,7 @@ impl DerefMut for Stateful<Img> {
 }
 
 /// The image state between frames
+#[derive(Default)]
 struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
@@ -312,15 +195,7 @@ impl Element for Img {
             replacement: None,
         };
 
-        window.with_optional_element_state(global_id, |state, window| {
-            let mut state = state.map(|state| {
-                state.unwrap_or(ImgState {
-                    frame_index: 0,
-                    last_frame_time: None,
-                    started_loading: None,
-                })
-            });
-
+        window.with_optional_state_mut::<ImgState, _>(global_id, |mut state, window| {
             let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
 
             let layout_id = self.interactivity.request_layout(
@@ -331,13 +206,8 @@ impl Element for Img {
                 |mut style, window, cx| {
                     let mut replacement_id = None;
 
-                    match self.source.use_data(
-                        self.image_cache
-                            .clone()
-                            .or_else(|| window.image_cache_stack.last().cloned()),
-                        window,
-                        cx,
-                    ) {
+                    let cache = window.resolve_image_cache(self.image_cache.as_ref());
+                    match self.source.use_data(cache, window, cx) {
                         Some(Ok(data)) => {
                             let frame_count = data.frame_count();
                             let max_frame_index = frame_count.saturating_sub(1);
@@ -454,7 +324,7 @@ impl Element for Img {
 
             layout_state.frame_index = frame_index;
 
-            ((layout_id, layout_state), state)
+            (layout_id, layout_state)
         })
     }
 
@@ -504,13 +374,8 @@ impl Element for Img {
             window,
             cx,
             |style, window, cx| {
-                if let Some(Ok(data)) = source.use_data(
-                    self.image_cache
-                        .clone()
-                        .or_else(|| window.image_cache_stack.last().cloned()),
-                    window,
-                    cx,
-                ) {
+                let cache = window.resolve_image_cache(self.image_cache.as_ref());
+                if let Some(Ok(data)) = source.use_data(cache, window, cx) {
                     if data.frame_count() == 0 {
                         return;
                     }
@@ -551,275 +416,15 @@ impl InteractiveElement for Img {
 
 impl StatefulInteractiveElement for Img {}
 
-impl ImageSource {
-    pub(crate) fn use_data(
-        &self,
-        cache: Option<AnyImageCache>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        match self {
-            ImageSource::Resource(resource) => {
-                if let Some(cache) = cache {
-                    cache.load(resource, window, cx)
-                } else {
-                    window.use_asset::<ImgResourceLoader>(resource, cx)
-                }
-            }
-            ImageSource::Custom(loading_fn) => loading_fn(window, cx),
-            ImageSource::Render(data) => Some(Ok(data.to_owned())),
-            ImageSource::Image(data) => {
-                window.use_asset::<AssetLogger<MemoryImageLoader>>(data, cx)
-            }
-        }
-    }
-
-    pub(crate) fn get_data(
-        &self,
-        cache: Option<AnyImageCache>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        match self {
-            ImageSource::Resource(resource) => {
-                if let Some(cache) = cache {
-                    cache.load(resource, window, cx)
-                } else {
-                    window.get_asset::<ImgResourceLoader>(resource, cx)
-                }
-            }
-            ImageSource::Custom(loading_fn) => loading_fn(window, cx),
-            ImageSource::Render(data) => Some(Ok(data.to_owned())),
-            ImageSource::Image(data) => {
-                window.get_asset::<AssetLogger<MemoryImageLoader>>(data, cx)
-            }
-        }
-    }
-
-    /// Remove this image source from the asset system
-    pub fn remove_asset(&self, cx: &mut App) {
-        match self {
-            ImageSource::Resource(resource) => {
-                cx.remove_asset::<ImgResourceLoader>(resource);
-            }
-            ImageSource::Custom(_) | ImageSource::Render(_) => {}
-            ImageSource::Image(data) => cx.remove_asset::<AssetLogger<MemoryImageLoader>>(data),
-        }
-    }
-
-    /// Check whether this image source is present in the asset system (loading
-    /// or loaded), without fetching it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn is_asset_cached(&self, cx: &App) -> bool {
-        match self {
-            ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
-            ImageSource::Custom(_) | ImageSource::Render(_) => false,
-            ImageSource::Image(data) => cx.has_asset::<AssetLogger<MemoryImageLoader>>(data),
-        }
-    }
-}
-
-#[derive(Clone)]
-enum MemoryImageLoader {}
-
-impl Asset for MemoryImageLoader {
-    type Source = Arc<Image>;
-    type Output = Result<Arc<RenderImage>, ImageCacheError>;
-
-    fn load(
-        source: Self::Source,
-        cx: &mut App,
-    ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let renderer = cx.svg_renderer();
-        let decoder = cx.image_decoder().clone();
-        async move {
-            source
-                .to_image_data_with(renderer, &*decoder)
-                .map_err(Into::into)
-        }
-    }
-}
-
-/// An image loader for the GPUI asset system
-#[derive(Clone)]
-pub enum ImageAssetLoader {}
-
-impl Asset for ImageAssetLoader {
-    type Source = Resource;
-    type Output = Result<Arc<RenderImage>, ImageCacheError>;
-
-    fn load(
-        source: Self::Source,
-        cx: &mut App,
-    ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let client = cx.http_client();
-        let fs = cx.file_system().clone();
-        let svg_renderer = cx.svg_renderer();
-        let asset_source = cx.asset_source().clone();
-        let decoder = cx.image_decoder().clone();
-        async move {
-            let bytes = match source.clone() {
-                Resource::Path(path) => {
-                    fs.read(
-                        &path,
-                        crate::file_system::ReadLimit::Bytes(MAX_LOCAL_IMAGE_BYTES),
-                    )
-                    .await?
-                }
-                Resource::Uri(uri) => {
-                    fetch_remote_image(client, &uri, MAX_REMOTE_IMAGE_BYTES).await?
-                }
-                Resource::Embedded(path) => {
-                    let data = asset_source.load(&path).ok().flatten();
-                    if let Some(data) = data {
-                        data.to_vec()
-                    } else {
-                        return Err(ImageCacheError::Asset(
-                            format!("Embedded resource not found: {}", path).into(),
-                        ));
-                    }
-                }
-            };
-
-            if let Some(image) = decoder.decode(&bytes, None, ImageDecodeLimits::default())? {
-                Ok(Arc::new(image))
-            } else {
-                let svg = match source {
-                    Resource::Path(path) => svg_renderer.prepare_svg(&bytes, &path, &*fs).await?,
-                    Resource::Uri(_) | Resource::Embedded(_) => svg_renderer.parse_svg(&bytes)?,
-                };
-                svg_renderer.render_svg_image(svg, 1.0).map_err(Into::into)
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-fn read_local_image(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ImageCacheError> {
-    crate::file_system::read_file(path, crate::file_system::ReadLimit::Bytes(max_bytes))
-        .map_err(Into::into)
-}
-
-async fn fetch_remote_image(
-    client: Arc<dyn HttpClient>,
-    uri: &SharedUri,
-    max_bytes: u64,
-) -> Result<Vec<u8>, ImageCacheError> {
-    use anyhow::Context as _;
-
-    let too_large = || {
-        ImageCacheError::from(anyhow!(
-            "image at {uri} exceeds the limit of {max_bytes} bytes"
-        ))
-    };
-
-    let request = Request::get(uri.as_ref())
-        .follow_redirects(RedirectPolicy::FollowAll)
-        .timeout(REMOTE_IMAGE_TIMEOUT)
-        .body(AsyncBody::default())
-        .with_context(|| format!("building image request for {uri:?}"))?;
-    let mut response = client
-        .send(request)
-        .await
-        .with_context(|| format!("loading image asset from {uri:?}"))?;
-
-    if !response.status().is_success() {
-        let mut body = Vec::new();
-        response
-            .body_mut()
-            .take(MAX_ERROR_BODY_BYTES)
-            .read_to_end(&mut body)
-            .await?;
-        let mut body = String::from_utf8_lossy(&body).into_owned();
-        let first_line = body.lines().next().unwrap_or("").trim_end();
-        body.truncate(first_line.len());
-        return Err(ImageCacheError::BadStatus {
-            uri: uri.clone(),
-            status: response.status(),
-            body,
-        });
-    }
-
-    // The header can be missing or wrong, so the capped read below still enforces the limit.
-    let content_length = response
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
-    if content_length.is_some_and(|length| length > max_bytes) {
-        return Err(too_large());
-    }
-
-    let mut body = Vec::new();
-    response
-        .body_mut()
-        .take(max_bytes + 1)
-        .read_to_end(&mut body)
-        .await?;
-    if body.len() as u64 > max_bytes {
-        return Err(too_large());
-    }
-    Ok(body)
-}
-
-/// An error that can occur when interacting with the image cache.
-#[derive(Debug, Error, Clone)]
-pub enum ImageCacheError {
-    /// Some other kind of error occurred
-    #[error("error: {0}")]
-    Other(#[from] Arc<anyhow::Error>),
-    /// An error that occurred while reading the image from disk.
-    #[error("IO error: {0}")]
-    Io(Arc<std::io::Error>),
-    /// An error that occurred while processing an image.
-    #[error("unexpected http status for {uri}: {status}, body: {body}")]
-    BadStatus {
-        /// The URI of the image.
-        uri: SharedUri,
-        /// The HTTP status code.
-        status: http_client::StatusCode,
-        /// The HTTP response body.
-        body: String,
-    },
-    /// An error that occurred while processing an asset.
-    #[error("asset error: {0}")]
-    Asset(SharedString),
-    /// An error that occurred while processing an image.
-    #[error("image error: {0}")]
-    #[cfg(feature = "image")]
-    Image(Arc<image::ImageError>),
-    /// An error that occurred while processing an SVG.
-    #[error("svg error: {0}")]
-    Usvg(Arc<usvg::Error>),
-}
-
-impl From<anyhow::Error> for ImageCacheError {
-    fn from(value: anyhow::Error) -> Self {
-        Self::Other(Arc::new(value))
-    }
-}
-
-impl From<io::Error> for ImageCacheError {
-    fn from(value: io::Error) -> Self {
-        Self::Io(Arc::new(value))
-    }
-}
-
-impl From<usvg::Error> for ImageCacheError {
-    fn from(value: usvg::Error) -> Self {
-        Self::Usvg(Arc::new(value))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file_system::read_at_most;
+    use crate::RenderImage;
     use crate::{
         Corners, DevicePixels, IntoElement, ParentElement as _, TestAppContext, canvas, div, point,
         px, size,
     };
-    use std::{fs, io::Read as _};
+    use std::sync::Arc;
 
     const TEST_IMG_ID: &str = "test-img";
 
@@ -1096,300 +701,5 @@ mod tests {
                 .id(TEST_IMG_ID)
                 .into_any_element()
         });
-    }
-
-    const CRATE_MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-
-    fn io_error_kind(result: Result<Vec<u8>, ImageCacheError>) -> io::ErrorKind {
-        match result {
-            Err(ImageCacheError::Io(error)) => error.kind(),
-            other => panic!("expected an IO error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn local_image_within_limit_is_read() {
-        let path = Path::new(CRATE_MANIFEST_PATH);
-        let length = fs::metadata(path).expect("manifest should exist").len();
-        let bytes = read_local_image(path, length).expect("file at the limit should be read");
-        assert_eq!(bytes.len() as u64, length);
-    }
-
-    #[test]
-    fn local_image_over_limit_is_rejected() {
-        let path = Path::new(CRATE_MANIFEST_PATH);
-        let length = fs::metadata(path).expect("manifest should exist").len();
-        assert_eq!(
-            io_error_kind(read_local_image(path, length - 1)),
-            io::ErrorKind::FileTooLarge
-        );
-    }
-
-    struct UnreadableReader;
-
-    impl io::Read for UnreadableReader {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            panic!("reader should not be read")
-        }
-    }
-
-    #[test]
-    fn local_read_stops_one_byte_past_the_limit() {
-        let at_limit = io::Cursor::new(vec![0; 16]);
-        let bytes = read_at_most(at_limit, 16, 0).expect("read should succeed");
-        assert_eq!(bytes.map(|bytes| bytes.len()), Some(16));
-
-        let over_limit = io::Cursor::new(vec![0; 17]).chain(UnreadableReader);
-        let bytes = read_at_most(over_limit, 16, 0).expect("read should succeed");
-        assert!(bytes.is_none());
-    }
-
-    #[test]
-    fn local_image_must_be_a_regular_file() {
-        assert_eq!(
-            io_error_kind(read_local_image(
-                Path::new(env!("CARGO_MANIFEST_DIR")),
-                MAX_LOCAL_IMAGE_BYTES
-            )),
-            io::ErrorKind::InvalidInput
-        );
-
-        #[cfg(unix)]
-        assert_eq!(
-            io_error_kind(read_local_image(
-                Path::new("/dev/zero"),
-                MAX_LOCAL_IMAGE_BYTES
-            )),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    mod remote {
-        use super::*;
-        use futures::{AsyncRead, executor::block_on};
-        use http_client::{FakeHttpClient, RequestTimeout, Response};
-        use std::{pin::Pin, task::Poll};
-
-        fn test_uri() -> SharedUri {
-            SharedUri::from("https://example.com/image.png")
-        }
-
-        fn client_with_response(
-            status: u16,
-            content_length: Option<u64>,
-            body: impl Fn() -> AsyncBody + Send + Sync + 'static,
-        ) -> Arc<dyn HttpClient> {
-            let body = Arc::new(body);
-            FakeHttpClient::create(move |_| {
-                let body = body.clone();
-                async move {
-                    let mut response = Response::builder().status(status);
-                    if let Some(content_length) = content_length {
-                        response = response.header(CONTENT_LENGTH, content_length);
-                    }
-                    Ok(response.body(body())?)
-                }
-            })
-        }
-
-        fn assert_too_large(result: Result<Vec<u8>, ImageCacheError>) {
-            match result {
-                Err(ImageCacheError::Other(error)) => {
-                    assert!(error.to_string().contains("exceeds the limit"), "{error}")
-                }
-                other => panic!("expected a size limit error, got {other:?}"),
-            }
-        }
-
-        struct UnreadableBody;
-
-        impl AsyncRead for UnreadableBody {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-                _: &mut [u8],
-            ) -> Poll<io::Result<usize>> {
-                panic!("body should not be read")
-            }
-        }
-
-        /// A body that panics if read past `prefix`. A broken read cap then fails the test
-        /// instead of exhausting memory.
-        fn prefix_then_unreadable(prefix: Vec<u8>) -> AsyncBody {
-            AsyncBody::from_reader(futures::AsyncReadExt::chain(
-                futures::io::Cursor::new(prefix),
-                UnreadableBody,
-            ))
-        }
-
-        #[test]
-        fn reading_stops_one_byte_past_the_limit() {
-            let client = client_with_response(200, None, || prefix_then_unreadable(vec![0; 1025]));
-            assert_too_large(block_on(fetch_remote_image(client, &test_uri(), 1024)));
-        }
-
-        #[test]
-        fn body_at_limit_is_accepted() {
-            let limit = 16;
-            let client = client_with_response(200, None, move || {
-                AsyncBody::from_reader(futures::io::Cursor::new(vec![0; limit]))
-            });
-            let body = block_on(fetch_remote_image(client, &test_uri(), limit as u64))
-                .expect("body at the limit should be accepted");
-            assert_eq!(body.len(), limit);
-        }
-
-        #[test]
-        fn oversized_content_length_is_rejected_before_reading() {
-            let client =
-                client_with_response(200, Some(1025), || AsyncBody::from_reader(UnreadableBody));
-            assert_too_large(block_on(fetch_remote_image(client, &test_uri(), 1024)));
-        }
-
-        #[test]
-        fn failure_status_reports_first_line_of_body() {
-            let client = client_with_response(404, None, || {
-                AsyncBody::from(b"not found\nmore details".as_slice())
-            });
-            match block_on(fetch_remote_image(client, &test_uri(), 1024)) {
-                Err(ImageCacheError::BadStatus { uri, status, body }) => {
-                    assert_eq!(uri, test_uri());
-                    assert_eq!(status.as_u16(), 404);
-                    assert_eq!(body, "not found");
-                }
-                other => panic!("expected a bad status error, got {other:?}"),
-            }
-
-            let client = client_with_response(500, None, || {
-                prefix_then_unreadable(vec![b'a'; MAX_ERROR_BODY_BYTES as usize])
-            });
-            match block_on(fetch_remote_image(client, &test_uri(), 1024)) {
-                Err(ImageCacheError::BadStatus { status, body, .. }) => {
-                    assert_eq!(status.as_u16(), 500);
-                    assert_eq!(body.len() as u64, MAX_ERROR_BODY_BYTES);
-                }
-                other => panic!("expected a bad status error, got {other:?}"),
-            }
-        }
-
-        #[test]
-        fn remote_image_request_has_timeout() {
-            let timeout = Arc::new(std::sync::Mutex::new(None));
-            let client = FakeHttpClient::create({
-                let timeout = timeout.clone();
-                move |request| {
-                    *timeout.lock().unwrap() =
-                        request.extensions().get::<RequestTimeout>().cloned();
-                    async {
-                        Ok(Response::builder()
-                            .status(200)
-                            .body(AsyncBody::from(vec![0]))?)
-                    }
-                }
-            });
-            block_on(fetch_remote_image(client, &test_uri(), 1024)).unwrap();
-            assert_eq!(
-                *timeout.lock().unwrap(),
-                Some(RequestTimeout(REMOTE_IMAGE_TIMEOUT))
-            );
-        }
-
-        #[test]
-        fn headless_decoder_handles_resources_and_declared_formats() {
-            use crate::{ImageDecoder, ImageFormat, ImageFrame};
-
-            struct Decoder([ImageFormat; 1]);
-
-            impl ImageDecoder for Decoder {
-                fn formats(&self) -> &[ImageFormat] {
-                    &self.0
-                }
-
-                fn extensions(&self) -> &'static [&'static str] {
-                    &["custom"]
-                }
-
-                fn decode(
-                    &self,
-                    bytes: &[u8],
-                    format: Option<&ImageFormat>,
-                    limits: ImageDecodeLimits,
-                ) -> Result<Option<RenderImage>> {
-                    assert_eq!(limits.max_image_bytes, 512 * 1024 * 1024);
-                    assert_eq!(limits.max_frame_bytes, 128 * 1024 * 1024);
-                    assert_eq!(bytes, b"custom");
-                    let pixel = match format {
-                        None => vec![1, 2, 3, 255],
-                        Some(format) if self.formats().contains(format) => vec![4, 5, 6, 255],
-                        Some(other) => panic!("unexpected format: {other:?}"),
-                    };
-                    Ok(Some(RenderImage::from_frames([ImageFrame::from_bgra(
-                        1,
-                        1,
-                        pixel,
-                        Duration::ZERO,
-                    )?])))
-                }
-            }
-
-            let mut cx = crate::HeadlessAppContext::new(Arc::new(crate::NoopTextSystem::new()));
-            let resource = Resource::Uri(test_uri());
-            let format = ImageFormat::from_mime_type("image/x-custom").unwrap();
-            let image = Arc::new(Image::from_bytes(format.clone(), b"custom".to_vec()));
-            cx.update(|cx| {
-                cx.set_image_decoder(Arc::new(Decoder([format])));
-                assert!(Img::extensions_for(cx).eq(["custom", "svg"]));
-                cx.set_http_client(client_with_response(200, None, || {
-                    AsyncBody::from("custom")
-                }));
-                assert!(cx.fetch_asset::<ImageAssetLoader>(&resource).is_none());
-                assert!(cx.fetch_asset::<MemoryImageLoader>(&image).is_none());
-            });
-            cx.run_until_parked();
-            cx.update(|cx| {
-                let resource = cx
-                    .fetch_asset::<ImageAssetLoader>(&resource)
-                    .unwrap()
-                    .unwrap();
-                let image = cx
-                    .fetch_asset::<MemoryImageLoader>(&image)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(resource.as_bytes(0).unwrap(), [1, 2, 3, 255]);
-                assert_eq!(image.as_bytes(0).unwrap(), [4, 5, 6, 255]);
-            });
-        }
-
-        #[crate::test]
-        fn decoder_error_does_not_fall_back_to_svg(cx: &mut TestAppContext) {
-            struct Reject;
-            impl crate::ImageDecoder for Reject {
-                fn decode(
-                    &self,
-                    _: &[u8],
-                    _: Option<&crate::ImageFormat>,
-                    _: ImageDecodeLimits,
-                ) -> Result<Option<RenderImage>> {
-                    anyhow::bail!("rejected")
-                }
-            }
-
-            cx.update(|cx| cx.set_image_decoder(Arc::new(Reject)));
-            let source = Resource::Uri(test_uri());
-            cx.update(|cx| {
-                cx.set_http_client(client_with_response(200, None, || {
-                    AsyncBody::from(
-                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
-                    )
-                }));
-                assert!(cx.fetch_asset::<ImageAssetLoader>(&source).is_none());
-            });
-            cx.run_until_parked();
-            cx.update(|cx| {
-                let result = cx.fetch_asset::<ImageAssetLoader>(&source).unwrap();
-                assert!(matches!(result, Err(ImageCacheError::Other(err)) if err.to_string() == "rejected"));
-            });
-        }
     }
 }

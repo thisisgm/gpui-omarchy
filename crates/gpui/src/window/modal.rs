@@ -103,7 +103,7 @@ impl Window {
             if new.dispatch_tree.node(node).modal_inert {
                 return None;
             }
-            FocusHandle::for_id(id, &cx.focus_handles)
+            cx.focus_handle_for_id(id)
         };
 
         for host in new.modal_hosts.iter_mut().filter(|host| host.is_active()) {

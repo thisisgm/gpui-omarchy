@@ -30,15 +30,17 @@ mod app;
 mod arena;
 mod asset_cache;
 mod assets;
+mod atlas;
 mod backdrop_blur;
-mod bounds_tree;
 mod color;
 #[cfg(any(debug_assertions, feature = "test-support", feature = "devtools"))]
 mod dev_state;
+mod easing;
 mod element;
 mod elements;
 mod executor;
 mod file_system;
+mod focus;
 mod geometry;
 mod gestures;
 mod global;
@@ -50,8 +52,7 @@ mod key_dispatch;
 mod keymap;
 mod mime;
 pub use mime::*;
-mod path_builder;
-mod path_winding;
+mod path;
 mod platform;
 mod platform_scheduler;
 mod rest;
@@ -62,9 +63,9 @@ mod style;
 mod styled;
 mod subscription;
 mod svg_renderer;
-mod tab_stop;
 mod taffy;
 mod text_system;
+mod transformation;
 #[cfg(test)]
 #[path = "elements/uniform_list_fixed_size_tests.rs"]
 mod uniform_list_fixed_size_tests;
@@ -75,7 +76,7 @@ mod window;
 #[cfg(feature = "profiler")]
 mod debug_overlay;
 #[cfg(feature = "profiler")]
-pub use debug_overlay::*;
+pub use debug_overlay::DebugFrameOverlayMode;
 
 #[cfg(gpui_hot_reload)]
 mod hot_reload;
@@ -104,7 +105,9 @@ pub use seeds::calculate_seeds;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
 #[cfg(any(test, feature = "test-support"))]
-pub use test::*;
+pub use test::{
+    Observation, apply_seed_to_proptest_config, observe, run_test, run_test_once, seed_strategy,
+};
 
 /// Do not touch, here be dragons for use by gpui_macros and such.
 #[doc(hidden)]
@@ -129,16 +132,40 @@ pub mod private {
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 
 pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};
-pub use action::*;
+pub(crate) use action::ActionRegistry;
+pub use action::{
+    Action, ActionBuildError, NoAction, Unbind, generate_list_of_all_registered_actions,
+    is_no_action, is_unbind,
+};
+#[doc(hidden)]
+pub use action::{MacroActionBuilder, MacroActionData};
 pub use anyhow::Result;
 pub use app::*;
+pub(crate) use arena::*;
 pub use asset_cache::*;
-pub use assets::*;
+pub use assets::{
+    AnyImageCache, AssetSource, BgraImage, DefaultImageDecoder, Image, ImageAssetLoader,
+    ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider, ImageDecodeLimits,
+    ImageDecoder, ImageFrame, ImageId, ImageSource, ImgResourceLoader, RenderImage,
+    RenderImageParams, RetainAllImageCache, RetainAllImageCacheProvider, retain_all,
+};
+pub use atlas::{AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 pub use backdrop_blur::*;
-pub use color::*;
+pub(crate) use color::BackgroundTag;
+pub use color::{
+    Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
+    linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
+    solid_background, swap_rgba_pa_to_bgra, transparent_black, transparent_white, white, yellow,
+};
+pub use easing::{
+    bounce, ease_in_out, ease_out_quint, heartbeat, linear, pulsating_between, quadratic,
+};
 pub use element::*;
 pub use elements::*;
 pub use executor::*;
+pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
+#[expect(deprecated)]
+pub use geometry::legacy_angles::{Percentage, percentage};
 pub use geometry::*;
 pub use gestures::*;
 pub use global::*;
@@ -153,37 +180,51 @@ pub use image_format::*;
 pub use input::*;
 pub use inspector::*;
 pub use interactive::*;
+pub(crate) use key_dispatch::*;
 pub use keymap::*;
-pub use path_builder::*;
-pub(crate) use path_winding::*;
+pub use path::*;
 pub use platform::*;
+pub(crate) use platform_scheduler::PlatformScheduler;
 pub use profiler::*;
 pub use refineable::*;
 #[doc(hidden)]
 pub use rest::{HighWater, TrimBuffer, TrimLevel, trim_buffer};
-pub use scene::*;
+pub(crate) use scene::SpriteAnimation;
+pub use scene::{
+    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
+    PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
+    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
+    quad_depth_scale,
+};
 pub use shared_uri::*;
 pub use spring::*;
-pub use style::*;
+pub use style::{
+    AlignContent, AlignItems, AlignSelf, BoxShadow, Display, Fill, FlexDirection, FlexWrap,
+    GridTemplate, GridTemplateMinSize, GridTemplateRefinement, HighlightStyle, JustifyContent,
+    JustifyItems, JustifySelf, ObjectFit, Overflow, Position, Style, StyleRefinement, TextOverflow,
+    TextStyle, TextStyleRefinement, TextTrim, Visibility, WhiteSpace, combine_highlights,
+};
 pub use styled::*;
-pub use subscription::*;
-pub use svg_renderer::*;
+pub use subscription::Subscription;
+pub use svg_renderer::{
+    ParsedSvg, RenderSvgParams, SMOOTH_SVG_SCALE_FACTOR, SvgFontFamily, SvgRenderer, SvgSize,
+    UNTRUSTED_IMAGE_MAX_BYTES, UNTRUSTED_IMAGE_MAX_EDGE, UNTRUSTED_IMAGE_MAX_PIXELS,
+};
 pub use taffy::{AvailableSpace, LayoutId};
 pub use text_system::*;
+pub use transformation::{Easing, TimedTransformation, Transformation, TransformationMatrix};
 pub use util::{FutureExt, Timeout};
-pub use view::*;
+#[doc(hidden)]
+pub use view::ViewElement;
+pub use view::{AnyView, AnyWeakView, EmptyView, Memo, View, memo};
+#[cfg(debug_assertions)]
+pub use window::DebugBelow;
 pub use window::*;
 
 #[cfg(not(target_family = "wasm"))]
 pub use pollster::block_on;
 
-pub(crate) use arena::*;
-pub(crate) use platform_scheduler::PlatformScheduler;
-pub(crate) use tab_stop::*;
-
 use std::{any::Any, future::Future};
-
-use key_dispatch::*;
 
 mod seal {
     /// A mechanism for restricting implementations of a trait to only those in GPUI.
@@ -284,7 +325,7 @@ pub trait AppContext {
 
 /// Returned by [Context::reserve_entity] to later be passed to [Context::insert_entity].
 /// Allows you to obtain the [EntityId] for a entity before it is created.
-pub struct Reservation<T>(pub(crate) Slot<T>);
+pub struct Reservation<T>(pub(crate) app::Slot<T>);
 
 impl<T: 'static> Reservation<T> {
     /// Returns the [EntityId] that will be associated with the entity once it is inserted.

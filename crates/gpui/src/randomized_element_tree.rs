@@ -3356,6 +3356,152 @@ mod tests {
             .with_entity_density(rng.random_range(0.0..0.5))
             .with_handler_density(0.2)
             .with_cached_views(rng.random_bool(0.3));
+        compare_cached_frames(config, &mut rng, cx, false, false);
+    }
+
+    #[gpui::test(iterations = 2)]
+    fn cached_controls_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        use crate::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+            ScrollDelta, ScrollEvent,
+        };
+
+        let config = RandomizedElementTreeConfig::new(rng.random(), 128)
+            .with_topology(RandomizedElementTreeTopology::Wide)
+            .with_entity_density(0.6)
+            .with_handler_density(1.0)
+            .with_hover_styles(true)
+            .with_cached_views(true);
+        let mut reference = cx.new_app();
+        let mut apps = [cx, &mut reference];
+        let windows = apps.each_mut().map(|cx| {
+            let window = cx.open_window(WINDOW_SIZE, |_, cx| {
+                RandomizedElementTree::new_with_config(config, cx)
+            });
+            let root = window.root(*cx).unwrap();
+            (AnyWindowHandle::from(window), root)
+        });
+        let mut cache_hits = 0;
+        for step in 0..25 {
+            let position = point(px(48. + (step / 12) as f32 * 12.), px(16.));
+            let away = point(px(1150.), px(740.));
+            let [cached_frame, refreshed_frame] = [0, 1].map(|index| {
+                let cx = &mut *apps[index];
+                let (window, root) = &windows[index];
+                cx.update_window(*window, |_, window, cx| {
+                    let input = match step % 12 {
+                        0 | 9 => {
+                            root.update(cx, |tree, cx| {
+                                tree.apply_mutation(
+                                    if step % 12 == 0 {
+                                        RandomizedElementTreeMutationKind::ChildColor
+                                    } else {
+                                        RandomizedElementTreeMutationKind::ChildBounds
+                                    },
+                                    cx,
+                                );
+                            });
+                            None
+                        }
+                        1 | 3 | 4 | 11 => Some(PlatformInput::MouseMove(MouseMoveEvent {
+                            position: match step % 12 {
+                                3 => position + point(px(35.), px(0.)),
+                                11 => away,
+                                _ => position,
+                            },
+                            pressed_button: matches!(step % 12, 3 | 4).then_some(MouseButton::Left),
+                            modifiers: Modifiers::default(),
+                        })),
+                        2 => Some(PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        })),
+                        5 => Some(PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        })),
+                        6 | 7 => {
+                            window.focus_next(cx);
+                            None
+                        }
+                        8 | 10 => Some(PlatformInput::Scroll(ScrollEvent {
+                            position,
+                            delta: ScrollDelta::Pixels(point(
+                                px(0.),
+                                px(if step % 12 == 8 { -72. } else { 72. }),
+                            )),
+                            ..Default::default()
+                        })),
+                        _ => unreachable!(),
+                    };
+                    if let Some(input) = input {
+                        window.dispatch_event(input, cx);
+                    }
+                    if index == 1 {
+                        window.clear_layout_cache();
+                        window.refresh();
+                    }
+                })
+                .unwrap();
+                let frame = draw_window_with_hitboxes(*window, cx);
+                if index == 0 {
+                    cache_hits += cx
+                        .update_window(*window, |_, window, _| window.frame_cache_stats().hits)
+                        .unwrap();
+                }
+                frame
+            });
+            assert_eq!(
+                cached_frame, refreshed_frame,
+                "controls step {step} for {config:?}"
+            );
+        }
+        assert!(cache_hits > 0, "controls history should exercise replay");
+        for (cx, (window, _)) in apps.into_iter().zip(windows) {
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+    }
+
+    #[gpui::test(iterations = 4)]
+    fn cached_updates_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::new(rng.random(), ELEMENT_COUNT)
+            .with_entity_density(0.7)
+            .with_handler_density(0.3)
+            .with_cached_views(true);
+        compare_cached_frames(config, &mut rng, cx, true, true);
+    }
+
+    #[gpui::test(seeds(2, 7, 16))]
+    fn cached_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::new(rng.random(), ELEMENT_COUNT)
+            .with_entity_density(0.7)
+            .with_handler_density(0.3)
+            .with_hover_styles(true)
+            .with_cached_views(true);
+        compare_cached_frames(config, &mut rng, cx, true, true);
+    }
+
+    #[gpui::test(iterations = 2)]
+    fn cached_entities_match_rebuilding_layout(mut rng: StdRng, cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::new(rng.random(), ELEMENT_COUNT)
+            .with_entity_density(0.5)
+            .with_handler_density(0.2)
+            .with_cached_views(true);
+        compare_cached_frames(config, &mut rng, cx, false, true);
+    }
+
+    fn compare_cached_frames(
+        config: RandomizedElementTreeConfig,
+        rng: &mut StdRng,
+        cx: &mut TestAppContext,
+        force_reference: bool,
+        visibility_changes: bool,
+    ) {
         let [cached, uncached] = [(); 2].map(|()| {
             let window = cx.open_window(WINDOW_SIZE, move |_, cx| {
                 RandomizedElementTree::new_with_config(config, cx)
@@ -3366,12 +3512,11 @@ mod tests {
             (AnyWindowHandle::from(window), root)
         });
 
-        // Hiding an ancestor of `.cached()` views can panic on `main` today, with or
-        // without the layout cache, so cached-view trees leave it out.
         let mutations = RandomizedElementTreeMutationKind::ALL
             .into_iter()
             .filter(|kind| {
-                !config.cached_views
+                visibility_changes
+                    || !config.cached_views
                     || !matches!(
                         kind,
                         RandomizedElementTreeMutationKind::RootVisibility
@@ -3423,8 +3568,13 @@ mod tests {
                     _ => root.update(cx, |_, cx| cx.notify()),
                 }
             }
-            cx.update_window(uncached.0, |_, window, _| window.clear_layout_cache())
-                .expect("window should remain open");
+            cx.update_window(uncached.0, |_, window, _| {
+                window.clear_layout_cache();
+                if force_reference {
+                    window.refresh();
+                }
+            })
+            .expect("window should remain open");
             let [cached_frame, uncached_frame] =
                 [&cached, &uncached].map(|(window, _)| draw_window_with_hitboxes(*window, cx));
             if cached_frame != uncached_frame {

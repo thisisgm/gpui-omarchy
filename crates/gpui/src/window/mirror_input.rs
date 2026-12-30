@@ -462,13 +462,16 @@ impl Window {
                 .iter()
                 .map(|scope| remap(*scope)),
         );
-        for handler in self.rendered_frame.input_handlers
-            [range.start.input_handlers_index..range.end.input_handlers_index]
-            .iter_mut()
-            .flatten()
-        {
-            handler.mirror_scope = remap(handler.mirror_scope);
-        }
+        let handlers = &self.rendered_frame.input_handlers
+            [range.start.input_handlers_index..range.end.input_handlers_index];
+        self.next_frame
+            .input_handlers
+            .extend(handlers.iter().map(|registration| {
+                registration.map(|mut input| {
+                    input.mirror_scope = remap(input.mirror_scope);
+                    input
+                })
+            }));
         self.mouse_hit_test = self
             .pointer
             .position()

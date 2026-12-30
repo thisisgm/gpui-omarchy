@@ -2,7 +2,8 @@ use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem,
     ClipboardKind, CursorStyle, ForegroundExecutor, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformTextSystem, PromptButton, SharedString, SystemNotification,
-    SystemNotificationResponse, Task, TestDisplay, TestWindow, WindowAppearance, WindowParams,
+    SystemNotificationResponse, Task, WindowAppearance, WindowParams,
+    platform::test::{TestDisplay, TestWindow},
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::{DisplayId, NoopTextSystem, PathPromptOptions};

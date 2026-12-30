@@ -91,6 +91,22 @@ pub(super) struct UniformChildBounds {
 }
 
 impl UniformChildBounds {
+    pub(super) fn new(
+        first: Bounds<Pixels>,
+        count: usize,
+        padding_top: Pixels,
+        viewport_height: Pixels,
+        flipped: bool,
+    ) -> Self {
+        Self {
+            first,
+            count,
+            padding_top,
+            viewport_height,
+            flipped,
+        }
+    }
+
     pub(super) fn visible_rows(self, offset: PrecisePixels) -> Range<usize> {
         let height = PrecisePixels::from(self.first.size.height);
         if height <= PrecisePixels::ZERO {
@@ -403,16 +419,16 @@ impl Element for UniformList {
             .scroll_handle
             .as_ref()
             .is_some_and(UniformListScrollHandle::y_flipped);
-        let children = UniformChildBounds {
-            first: Bounds::new(
+        let children = UniformChildBounds::new(
+            Bounds::new(
                 padded_bounds.origin,
                 size(content_width, longest_item_size.height),
             ),
-            count: self.item_count,
-            padding_top: padding.top,
-            viewport_height: padded_bounds.size.height,
-            flipped: y_flipped,
-        };
+            self.item_count,
+            padding.top,
+            padded_bounds.size.height,
+            y_flipped,
+        );
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
             let mut handle = handle.0.borrow_mut();
             handle.base_handle.set_uniform_children(children);

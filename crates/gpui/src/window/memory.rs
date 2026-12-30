@@ -56,6 +56,7 @@ impl Window {
         }
         self.rendered_frame.trim_buffers(level);
         self.next_frame.trim_buffers(level);
+        self.frame_records.trim_to_high_water(level);
         self.platform_window.trim_memory(level);
         Some(level)
     }

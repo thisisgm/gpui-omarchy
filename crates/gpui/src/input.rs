@@ -608,7 +608,8 @@ mod tests {
                     .rendered_frame
                     .input_handlers
                     .iter()
-                    .all(Option::is_none)
+                    .all(|registration| registration
+                        .is_none_or(|slot| window.frame_records.input_is_checked_out(slot)))
             );
         })
         .unwrap();

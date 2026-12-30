@@ -421,7 +421,7 @@ impl Screen {
 }
 
 #[test]
-fn shifted_cache_damage_covers_both_positions_and_respects_the_clip() -> anyhow::Result<()> {
+fn damage_for_moved_content_covers_both_positions_and_respects_the_clip() -> anyhow::Result<()> {
     let mut screen = Screen::new()?;
     let size = device_size(SIZE.0, SIZE.1);
     let mut first = Scene::default();
@@ -438,12 +438,8 @@ fn shifted_cache_damage_covers_both_positions_and_respects_the_clip() -> anyhow:
     screen.draw(&first, size, true)?;
 
     let mut moved = Scene::default();
-    moved.replay_range_shifted(
-        0..first.len(),
-        &first,
-        point(ScaledPixels(60.), ScaledPixels(0.)),
-        clip,
-    );
+    quad.bounds.origin.x += ScaledPixels(60.);
+    moved.insert_primitive(quad);
     moved.finish();
     let result = screen.draw(&moved, size, false)?;
     assert!(!result.everything);

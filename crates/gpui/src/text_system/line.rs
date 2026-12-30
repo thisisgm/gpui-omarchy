@@ -681,6 +681,7 @@ fn paint_line(
                 {
                     continue;
                 }
+                let mut glyph_paint = None;
                 for glyph in glyphs {
                     let glyph_origin = point(
                         placed.origin.x + (glyph.position.x - start_x),
@@ -791,14 +792,17 @@ fn paint_line(
                                 content_mask,
                             )
                         } else {
-                            window.paint_glyph_in_mask(
-                                origin,
-                                font_id,
-                                glyph.id,
-                                layout.font_size,
-                                color,
-                                content_mask,
-                            )
+                            let (paint_color, paint) = glyph_paint.get_or_insert_with(|| {
+                                (
+                                    color,
+                                    window.glyph_paint_style(font_id, layout.font_size, color),
+                                )
+                            });
+                            if *paint_color != color {
+                                *paint_color = color;
+                                *paint = window.glyph_paint_style(font_id, layout.font_size, color);
+                            }
+                            window.paint_prepared_glyph(origin, glyph.id, content_mask, *paint)
                         };
                         if painted.is_err() {
                             window.exit_text_unit(unit);

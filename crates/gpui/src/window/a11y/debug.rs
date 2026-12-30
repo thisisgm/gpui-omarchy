@@ -125,11 +125,6 @@ impl A11yDebug {
         self.last_tree_update.as_ref()
     }
 
-    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
-    pub(crate) fn node_info(&self, id: NodeId) -> Option<&NodeDebugInfo> {
-        self.last_node_info.get(&id)
-    }
-
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub(crate) fn last_update(&self) -> Option<A11yUpdate<'_>> {
         Some(A11yUpdate {

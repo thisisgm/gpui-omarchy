@@ -1,3 +1,4 @@
+use crate::NativeViewId;
 use crate::{Action, KeyBinding, KeyDownEvent, PlatformInput};
 use crate::{
     AnyWindowHandle, App, Bounds, Element, ElementId, FocusHandle, FocusId, Focusable,
@@ -14,18 +15,6 @@ use std::{
     ptr::NonNull,
     rc::{Rc, Weak},
 };
-
-/// Identifies a [`NativeView`] within its window.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct NativeViewId(u64);
-
-#[cfg(any(test, feature = "test-support"))]
-impl NativeViewId {
-    /// Makes an ID for a test that needs one without a window to attach a view to.
-    pub fn for_test(id: u64) -> Self {
-        Self(id)
-    }
-}
 
 /// A view owned by the platform's UI toolkit, shown inside a GPUI window.
 ///
@@ -108,11 +97,11 @@ impl NativeView {
     /// views, so the caller must leave those alone and must not move the view to
     /// another superview.
     pub unsafe fn new(view: NonNull<c_void>, window: &mut Window, cx: &mut App) -> Result<Self> {
-        let id = NativeViewId(window.next_native_view_id);
+        let id = window.next_native_view_id;
         // SAFETY: The caller upholds the platform's requirements for `view`.
         let attachment = unsafe { window.platform_window.attach_native_view(id, view) }
             .context("this platform cannot show native views")?;
-        window.next_native_view_id += 1;
+        window.next_native_view_id = id.next();
         let state = Rc::new(NativeViewState {
             id,
             window: window.handle,
@@ -278,7 +267,7 @@ impl Element for NativeViewElement {
             }
             window.present_primitive(&mut primitive);
         }
-        window.next_frame.scene.insert_primitive(primitive);
+        window.insert_recorded_primitive(primitive);
     }
 }
 

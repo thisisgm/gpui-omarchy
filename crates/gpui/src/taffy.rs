@@ -8,7 +8,7 @@ use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
 use taffy::{
-    TaffyTree, TraversePartialTree as _,
+    ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
     prelude::{max_content, min_content},
     style::AvailableSpace as TaffyAvailableSpace,
@@ -32,7 +32,16 @@ trait Measure: Any {
         final_layout: bool,
         window: &mut Window,
         cx: &mut App,
-    ) -> Size<Pixels>;
+    ) -> LeafMeasurement;
+}
+
+/// What a measure function found for a leaf node's content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LeafMeasurement {
+    pub size: Size<Pixels>,
+    /// The distance from the top of the content to its first baseline, such as that of
+    /// the first line of text. Flex items aligned with `items_baseline` line up on it.
+    pub first_baseline: Option<Pixels>,
 }
 
 /// Replaces `previous` in place when it already holds a `KeyedMeasure<K, F>`, returning
@@ -57,7 +66,7 @@ where
             bool,
             &mut Window,
             &mut App,
-        ) -> Size<Pixels>
+        ) -> LeafMeasurement
         + 'static,
 {
     let previous: &mut Box<dyn Measure> = previous;
@@ -81,7 +90,7 @@ where
             bool,
             &mut Window,
             &mut App,
-        ) -> Size<Pixels>
+        ) -> LeafMeasurement
         + 'static,
 {
     let measure: Box<dyn Measure> = Box::new(KeyedMeasure { key, measure });
@@ -106,7 +115,7 @@ where
             bool,
             &mut Window,
             &mut App,
-        ) -> Size<Pixels>
+        ) -> LeafMeasurement
         + 'static,
 {
     fn measure(
@@ -116,7 +125,7 @@ where
         final_layout: bool,
         window: &mut Window,
         cx: &mut App,
-    ) -> Size<Pixels> {
+    ) -> LeafMeasurement {
         (self.measure)(
             &self.key,
             known_dimensions,
@@ -136,11 +145,18 @@ pub struct TaffyLayoutEngine {
     /// Keeps layout nodes alive from one frame to the next, so Taffy's layout cache can
     /// skip subtrees whose styles and children didn't change.
     cache: LayoutCache,
-    absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
-    /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
-    absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
+    absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+}
+
+/// Where a node ended up in window coordinates, computed from its ancestors' layouts.
+#[derive(Clone, Copy)]
+struct AbsoluteLayout {
+    /// Pixel-snapped bounds in logical pixels.
+    bounds: Bounds<Pixels>,
+    /// Unrounded border-box top-left in device pixels, which children are placed from.
+    outer_origin: Point<f32>,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -191,8 +207,7 @@ impl TaffyLayoutEngine {
             taffy,
             contexts: SecondaryMap::new(),
             cache: LayoutCache::default(),
-            absolute_layout_bounds: FxHashMap::default(),
-            absolute_outer_origins: FxHashMap::default(),
+            absolute_layouts: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
         }
@@ -204,8 +219,7 @@ impl TaffyLayoutEngine {
         self.taffy.clear();
         self.contexts.clear();
         self.cache = LayoutCache::default();
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
+        self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
 
@@ -232,8 +246,7 @@ impl TaffyLayoutEngine {
     pub fn clear(&mut self) {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
+        self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
 
@@ -272,7 +285,7 @@ impl TaffyLayoutEngine {
                 bool,
                 &mut Window,
                 &mut App,
-            ) -> Size<Pixels>
+            ) -> LeafMeasurement
             + 'static,
     {
         let id = self.acquire_node(scope, style, rem_size, scale_factor, &[]);
@@ -511,8 +524,7 @@ impl TaffyLayoutEngine {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
             while let Some(id) = stack.pop() {
-                self.absolute_layout_bounds.remove(&id);
-                self.absolute_outer_origins.remove(&id);
+                self.absolute_layouts.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -544,7 +556,8 @@ impl TaffyLayoutEngine {
                 available_space.into(),
                 |input, id, _, style| {
                     let node_context = contexts.get_mut(node_key(id));
-                    taffy::compute_leaf_layout(
+                    let mut first_baseline = None;
+                    let mut output = taffy::compute_leaf_layout(
                         input,
                         style,
                         |_, _| 0.0,
@@ -573,16 +586,28 @@ impl TaffyLayoutEngine {
                             );
 
                             let final_layout = input.run_mode == taffy::RunMode::PerformLayout;
-                            let measured_size = node_context.measure(
+                            let LeafMeasurement {
+                                size,
+                                first_baseline: measured_baseline,
+                            } = node_context.measure(
                                 known_dimensions,
                                 available_space,
                                 final_layout,
                                 window,
                                 cx,
                             );
-                            snap_measured_size_to_device_pixels(measured_size, scale_factor).into()
+                            first_baseline = measured_baseline
+                                .map(|baseline| round_to_device_pixel(baseline.0, scale_factor));
+                            snap_measured_size_to_device_pixels(size, scale_factor).into()
                         },
-                    )
+                    );
+                    // The measured content starts below the node's top padding and border.
+                    let inset = |edge: taffy::style::LengthPercentage| {
+                        edge.resolve_or_zero(input.parent_size.width, |_, _| 0.0)
+                    };
+                    let content_top = inset(style.padding.top) + inset(style.border.top);
+                    output.baselines.first = first_baseline.map(|baseline| content_top + baseline);
+                    output
                 },
             )
             .expect(EXPECT_MESSAGE);
@@ -660,53 +685,47 @@ impl TaffyLayoutEngine {
     // so their content bounds agree with the snapped positions of children.
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
-            return layout;
+        self.absolute_layout(id, scale_factor).bounds
+    }
+
+    fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
+        if let Some(layout) = self.absolute_layouts.get(&id) {
+            return *layout;
         }
 
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let layout_location = layout.location;
-        let layout_size = layout.size;
-        let parent = self.taffy.parent(id.0);
-
-        let absolute_outer_origin = match parent {
+        let layout_location = Point::from(layout.location);
+        let layout_size = Size::from(layout.size);
+        let outer_origin = match self.taffy.parent(id.0) {
             Some(parent_id) => {
-                let parent_id = LayoutId::from(parent_id);
-                self.layout_bounds(parent_id, scale_factor);
-                let parent_origin = *self
-                    .absolute_outer_origins
-                    .get(&parent_id)
-                    .expect("parent absolute outer origin should be cached");
-                parent_origin + Point::from(layout_location)
+                self.absolute_layout(parent_id.into(), scale_factor)
+                    .outer_origin
+                    + layout_location
             }
-            None => Point::from(layout_location),
+            None => layout_location,
         };
-        self.absolute_outer_origins
-            .insert(id, absolute_outer_origin);
 
-        let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
+        let outer_far = outer_origin + Point::from(layout_size);
         let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(round_half_toward_zero),
-            absolute_far.map(round_half_toward_zero),
+            outer_origin.map(round_half_toward_zero),
+            outer_far.map(round_half_toward_zero),
         );
-
-        let bounds = (snapped_bounds / scale_factor).map(Pixels);
-        self.absolute_layout_bounds.insert(id, bounds);
-        bounds
+        let layout = AbsoluteLayout {
+            bounds: (snapped_bounds / scale_factor).map(Pixels),
+            outer_origin,
+        };
+        self.absolute_layouts.insert(id, layout);
+        layout
     }
 
     /// The unsnapped origin in device pixels after `layout_bounds`.
     pub(crate) fn raw_layout_origin(&self, id: LayoutId) -> Point<ScaledPixels> {
-        self.absolute_outer_origins[&id].map(ScaledPixels)
+        self.absolute_layouts[&id].outer_origin.map(ScaledPixels)
     }
 
     /// The padding of `id` as distances between snapped edges, resolved by layout.
     pub(crate) fn snapped_padding(&mut self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
-        self.layout_bounds(id, scale_factor);
-        let origin = *self
-            .absolute_outer_origins
-            .get(&id)
-            .expect("absolute outer origin should be cached");
+        let origin = self.absolute_layout(id, scale_factor).outer_origin;
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
         let far = origin + Point::from(Size::from(layout.size));
         let padding = layout.padding;
@@ -1695,6 +1714,93 @@ mod tests {
             node_counts.windows(2).all(|pair| pair[0] == pair[1]),
             "{node_counts:?}"
         );
+    }
+
+    #[crate::test]
+    fn baseline_aligned_items_align_the_first_line_of_their_text(cx: &mut TestAppContext) {
+        struct Item {
+            font_size: f32,
+            line_height: f32,
+            padding_top: f32,
+        }
+        let items = Rc::new([
+            Item {
+                font_size: 10.,
+                line_height: 10.,
+                padding_top: 0.,
+            },
+            Item {
+                font_size: 32.,
+                line_height: 32.,
+                padding_top: 0.,
+            },
+            Item {
+                font_size: 16.,
+                line_height: 24.,
+                padding_top: 7.,
+            },
+        ]);
+        let selector = |index: usize| format!("item-{index}");
+        let row = {
+            let items = items.clone();
+            frame(move |_| {
+                div()
+                    .flex()
+                    .items_baseline()
+                    .children(items.iter().enumerate().map(|(index, item)| {
+                        let Item {
+                            font_size,
+                            line_height,
+                            padding_top,
+                        } = *item;
+                        div()
+                            .pt(px(padding_top))
+                            .text_size(px(font_size))
+                            .line_height(px(line_height))
+                            .debug_selector(|| selector(index))
+                            .child("Baseline")
+                    }))
+                    .into_any_element()
+            })
+        };
+        let baselines = assert_frames_match_uncached_with(
+            cx,
+            vec![row],
+            |_| {},
+            |window| {
+                let font_id = window
+                    .text_system()
+                    .resolve_font(&window.text_style().font());
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        let Item {
+                            font_size,
+                            line_height,
+                            padding_top,
+                        } = *item;
+                        let bounds = window.rendered_frame.debug_bounds[&selector(index)];
+                        let offset = window.text_system().baseline_offset(
+                            font_id,
+                            px(font_size),
+                            px(line_height),
+                        );
+                        bounds.top() + px(padding_top) + offset
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        // Each item's baseline is snapped to a device pixel, so painted baselines may
+        // differ by less than one.
+        for baselines in &baselines {
+            for baseline in baselines {
+                assert!(
+                    (*baseline - baselines[0]).abs() < px(1.),
+                    "baselines: {baselines:?}"
+                );
+            }
+        }
     }
 
     #[test]

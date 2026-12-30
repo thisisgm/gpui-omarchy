@@ -121,16 +121,16 @@ fn open(host: &mut Host) -> Result<(AnyWindowHandle, Entity<List>)> {
         list = Some(entity.clone());
         entity
     })?;
-    // Accessibility trees turn off the caching of views.
+    // Keep this allocation test focused on the paint lanes.
     host.set_inspected(false)?;
     Ok((window, list.expect("the window was built")))
 }
 
 /// Encodes the scene of a window again, as GPUI does for a cached view, with `extra` work.
-fn replay(scene: &mut Scene, drawn: &Scene, tape: &mut FrameTape, extra: impl FnOnce()) {
+fn replay(scene: &mut Scene, window: &Window, tape: &mut FrameTape, extra: impl FnOnce()) {
     let ((), allocated) = count_allocs(|| {
         scene.clear();
-        scene.replay(0..drawn.len(), drawn);
+        window.replay_rendered_paint(scene);
         scene.finish();
         extra();
     });
@@ -151,16 +151,15 @@ fn a_steady_frame_allocates_nothing_and_an_injected_allocation_is_found() -> Res
     let label = Fixture::new(|| div().size_full().bg(rgb(0x3355aa)).child("Steady"));
     let window = crate::common::open(&mut host, label, 1.)?;
     let (steady, faulty) = host.update_window(window, |window, _| {
-        let drawn = window.rendered_scene();
         let mut scene = Scene::default();
         let mut steady = FrameTape::with_capacity(20);
         while !steady.is_full() {
-            replay(&mut scene, drawn, &mut steady, || ());
+            replay(&mut scene, window, &mut steady, || ());
         }
         let mut faulty = FrameTape::with_capacity(20);
         while !faulty.is_full() {
             let is_faulty = faulty.steps().len() == 12;
-            replay(&mut scene, drawn, &mut faulty, || {
+            replay(&mut scene, window, &mut faulty, || {
                 if is_faulty {
                     drop(black_box(Box::new([0_u8; 48])));
                 }

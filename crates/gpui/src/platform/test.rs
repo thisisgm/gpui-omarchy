@@ -1,9 +1,8 @@
-mod dispatcher;
+pub(super) mod dispatcher;
 mod display;
 mod platform;
 mod window;
 
-pub use dispatcher::*;
-pub(crate) use display::*;
-pub(crate) use platform::*;
-pub(crate) use window::*;
+pub(crate) use display::TestDisplay;
+pub(crate) use platform::TestPlatform;
+pub(crate) use window::TestWindow;
