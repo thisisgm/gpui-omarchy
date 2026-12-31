@@ -861,6 +861,15 @@ impl WgpuContext {
         }
     }
 
+    /// Instance flags for native wgpu instances.
+    /// Includes `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` so pre-conformance Vulkan drivers
+    /// (such as Apple Silicon Mesa drivers reporting conformanceVersion 0.0.0.0) are not
+    /// filtered out before surface compatibility testing.
+    #[cfg(not(target_family = "wasm"))]
+    fn native_instance_flags() -> wgpu::InstanceFlags {
+        wgpu::InstanceFlags::default() | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER
+    }
+
     /// An instance limited to `backends`; each backend in the set is brought up when the instance is created.
     #[cfg(not(target_family = "wasm"))]
     pub fn instance_with_backends(
@@ -869,7 +878,7 @@ impl WgpuContext {
     ) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
-            flags: wgpu::InstanceFlags::default(),
+            flags: Self::native_instance_flags(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,
@@ -1650,6 +1659,15 @@ mod tests {
         assert_eq!(
             BackendFailures::default().into_error().to_string(),
             "no GPU backend was tried"
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn native_instance_flags_allows_noncompliant_adapters() {
+        assert!(
+            WgpuContext::native_instance_flags()
+                .contains(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER)
         );
     }
 

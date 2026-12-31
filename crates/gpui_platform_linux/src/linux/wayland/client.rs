@@ -52,7 +52,7 @@ use wayland_client::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output, wl_region,
 };
 use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+    Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
         wl_shm_pool, wl_surface, wl_touch,
@@ -151,6 +151,23 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 const MIN_KEYCODE: u32 = 8;
 
 const XDG_ACTIVATION_TOKEN_ENV_VAR: &str = "XDG_ACTIVATION_TOKEN";
+
+/// Dispatches pending Wayland events and surfaces any stored backend error
+/// (including `WaylandError::Protocol`) once the queue drains so `WaylandSource`
+/// exits the event loop instead of spinning on a dead compositor socket.
+fn dispatch_wayland_queue<D>(
+    conn: &Connection,
+    queue: &mut EventQueue<D>,
+    state: &mut D,
+) -> Result<usize, DispatchError> {
+    let dispatched = queue.dispatch_pending(state)?;
+    if dispatched == 0
+        && let Some(err) = conn.backend().last_error()
+    {
+        return Err(DispatchError::Backend(err));
+    }
+    Ok(dispatched)
+}
 
 impl TextInputRequests for zwp_text_input_v3::ZwpTextInputV3 {
     fn request_enable(&self) {
@@ -1630,10 +1647,11 @@ impl WaylandConnection {
             .context("failed to receive initial Wayland state")
             .log_err();
 
+        let conn_for_dispatch = conn.clone();
         client.register_source(
             handle.insert_source(WaylandSource::new(conn, event_queue), {
                 let mut client = pointer;
-                move |_, queue, _| queue.dispatch_pending(&mut client)
+                move |_, queue, _| dispatch_wayland_queue(&conn_for_dispatch, queue, &mut client)
             }),
             "failed to register Wayland connection source",
         )?;
@@ -4724,6 +4742,372 @@ mod drag_origin_tests {
                 &key_last
             ),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod wayland_dispatch_tests {
+    use super::{
+        Connection, Dispatch, DispatchError, Proxy, QueueHandle, Rc, RefCell, UnixStream,
+        WaylandSource, WlCallback, dispatch_wayland_queue, wl_callback,
+    };
+    use std::io::{Read as _, Write as _};
+    use std::time::Duration;
+    use wayland_backend::client::WaylandError;
+    use wayland_backend::protocol::ProtocolError;
+
+    struct WaylandDispatchTestState {
+        callback_data: Vec<u32>,
+        on_done: Option<Box<dyn FnMut(u32, &Connection)>>,
+    }
+
+    impl WaylandDispatchTestState {
+        fn new() -> Self {
+            Self {
+                callback_data: Vec::new(),
+                on_done: None,
+            }
+        }
+    }
+
+    impl Dispatch<WlCallback, ()> for WaylandDispatchTestState {
+        fn event(
+            state: &mut Self,
+            _: &WlCallback,
+            event: wl_callback::Event,
+            _: &(),
+            conn: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { callback_data } = event {
+                state.callback_data.push(callback_data);
+                if let Some(mut on_done) = state.on_done.take() {
+                    on_done(callback_data, conn);
+                }
+            }
+        }
+    }
+
+    fn encode_wl_display_error(object_id: u32, code: u32, message: &str) -> Vec<u8> {
+        let mut message_bytes = message.as_bytes().to_vec();
+        message_bytes.push(0);
+        let str_len = message_bytes.len() as u32;
+        while !message_bytes.len().is_multiple_of(4) {
+            message_bytes.push(0);
+        }
+        let total_size = (8 + 4 + 4 + 4 + message_bytes.len()) as u32;
+        let mut buf = Vec::with_capacity(total_size as usize);
+        buf.extend_from_slice(&1u32.to_ne_bytes());
+        buf.extend_from_slice(&(total_size << 16).to_ne_bytes());
+        buf.extend_from_slice(&object_id.to_ne_bytes());
+        buf.extend_from_slice(&code.to_ne_bytes());
+        buf.extend_from_slice(&str_len.to_ne_bytes());
+        buf.extend_from_slice(&message_bytes);
+        buf
+    }
+
+    fn encode_wl_callback_done(callback_id: u32, callback_data: u32) -> [u8; 12] {
+        let mut buf = [0u8; 12];
+        buf[0..4].copy_from_slice(&callback_id.to_ne_bytes());
+        buf[4..8].copy_from_slice(&(12u32 << 16).to_ne_bytes());
+        buf[8..12].copy_from_slice(&callback_data.to_ne_bytes());
+        buf
+    }
+
+    fn encode_wl_display_delete_id(object_id: u32) -> [u8; 12] {
+        let mut buf = [0u8; 12];
+        buf[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        buf[4..8].copy_from_slice(&((12u32 << 16) | 1u32).to_ne_bytes());
+        buf[8..12].copy_from_slice(&object_id.to_ne_bytes());
+        buf
+    }
+
+    fn unwrap_source_error(err: calloop::Error) -> calloop::Error {
+        match err {
+            calloop::Error::OtherError(inner) => match inner.downcast::<calloop::Error>() {
+                Ok(inner_calloop) => *inner_calloop,
+                Err(other) => calloop::Error::OtherError(other),
+            },
+            other => other,
+        }
+    }
+
+    fn assert_eproto_error(err: calloop::Error) {
+        match unwrap_source_error(err) {
+            calloop::Error::IoError(io_err) => {
+                assert_eq!(
+                    io_err.raw_os_error(),
+                    Some(libc::EPROTO),
+                    "expected EPROTO from WaylandSource, got {io_err:?}"
+                );
+            }
+            other => panic!("expected calloop::Error::IoError(EPROTO), got {other:?}"),
+        }
+    }
+
+    fn assert_protocol_exit_error(err: calloop::Error) {
+        match unwrap_source_error(err) {
+            calloop::Error::IoError(io_err) => {
+                assert_eq!(
+                    io_err.raw_os_error(),
+                    Some(libc::EPROTO),
+                    "expected EPROTO from WaylandSource, got {io_err:?}"
+                );
+            }
+            calloop::Error::OtherError(inner) => {
+                assert!(
+                    inner.is::<ProtocolError>(),
+                    "expected ProtocolError from WaylandSource, got {inner:?}"
+                );
+            }
+            other => panic!("expected protocol error from WaylandSource, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatch_wayland_queue_propagates_stored_protocol_error() {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client_stream).unwrap();
+        let mut event_queue = conn.new_event_queue::<WaylandDispatchTestState>();
+        let qh = event_queue.handle();
+        let sync_cb = conn.display().sync(&qh, ());
+        let object_id = sync_cb.id().protocol_id();
+        conn.flush().unwrap();
+
+        let mut req = [0u8; 12];
+        server_stream.read_exact(&mut req).unwrap();
+        server_stream
+            .write_all(&encode_wl_display_error(
+                object_id,
+                0,
+                "Surface already has a fifo",
+            ))
+            .unwrap();
+        drop(server_stream);
+
+        let read_res = conn.prepare_read().unwrap().read();
+        assert!(
+            matches!(read_res, Err(WaylandError::Protocol(_))),
+            "expected WaylandError::Protocol from read, got {read_res:?}"
+        );
+
+        let mut state = WaylandDispatchTestState::new();
+        let dispatch_res = dispatch_wayland_queue(&conn, &mut event_queue, &mut state);
+        assert!(
+            matches!(
+                dispatch_res,
+                Err(DispatchError::Backend(WaylandError::Protocol(_)))
+            ),
+            "expected DispatchError::Backend(WaylandError::Protocol), got {dispatch_res:?}"
+        );
+    }
+
+    #[test]
+    fn wayland_source_exits_on_protocol_error() {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client_stream).unwrap();
+        let event_queue = conn.new_event_queue::<WaylandDispatchTestState>();
+        let qh = event_queue.handle();
+        let sync_cb = conn.display().sync(&qh, ());
+        let object_id = sync_cb.id().protocol_id();
+        conn.flush().unwrap();
+
+        let mut req = [0u8; 12];
+        server_stream.read_exact(&mut req).unwrap();
+
+        let mut event_loop: calloop::EventLoop<'_, ()> = calloop::EventLoop::try_new().unwrap();
+        let conn_check = conn.clone();
+        let conn_for_dispatch = conn.clone();
+        let mut state = WaylandDispatchTestState::new();
+        event_loop
+            .handle()
+            .insert_source(WaylandSource::new(conn, event_queue), move |_, queue, _| {
+                dispatch_wayland_queue(&conn_for_dispatch, queue, &mut state)
+            })
+            .unwrap();
+
+        let wire_error = encode_wl_display_error(object_id, 0, "Surface already has a fifo");
+        server_stream.write_all(&wire_error).unwrap();
+        drop(server_stream);
+
+        let mut iterations = 0usize;
+        let mut exit_err = None;
+        for _ in 0..20 {
+            iterations += 1;
+            if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(50)), &mut ()) {
+                exit_err = Some(err);
+                break;
+            }
+        }
+
+        let err = exit_err.expect(
+            "WaylandSource spun through 20 dispatches without returning Err on wl_display.error",
+        );
+        assert_eq!(
+            iterations, 1,
+            "expected protocol error exit on first dispatch, took {iterations} iterations"
+        );
+        assert_protocol_exit_error(err);
+        assert!(
+            matches!(
+                conn_check.backend().last_error(),
+                Some(WaylandError::Protocol(_))
+            ),
+            "expected WaylandError::Protocol in backend last_error"
+        );
+    }
+
+    #[test]
+    fn wayland_source_delivers_healthy_events_without_false_disconnect() {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client_stream).unwrap();
+        let event_queue = conn.new_event_queue::<WaylandDispatchTestState>();
+        let qh = event_queue.handle();
+        let _sync_cb = conn.display().sync(&qh, ());
+
+        let mut event_loop: calloop::EventLoop<'_, ()> = calloop::EventLoop::try_new().unwrap();
+        let conn_check = conn.clone();
+        let conn_for_dispatch = conn.clone();
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        let delivered_in_cb = delivered.clone();
+        let mut state = WaylandDispatchTestState::new();
+        event_loop
+            .handle()
+            .insert_source(WaylandSource::new(conn, event_queue), move |_, queue, _| {
+                let result = dispatch_wayland_queue(&conn_for_dispatch, queue, &mut state);
+                *delivered_in_cb.borrow_mut() = state.callback_data.clone();
+                result
+            })
+            .unwrap();
+
+        // Idle dispatch flushes the sync request and must not disconnect.
+        event_loop
+            .dispatch(Some(Duration::from_millis(10)), &mut ())
+            .unwrap();
+        assert!(conn_check.backend().last_error().is_none());
+        assert!(delivered.borrow().is_empty());
+
+        let mut req = [0u8; 12];
+        server_stream.read_exact(&mut req).unwrap();
+        let callback_id = u32::from_ne_bytes(req[8..12].try_into().unwrap());
+
+        server_stream
+            .write_all(&encode_wl_callback_done(callback_id, 42))
+            .unwrap();
+        server_stream
+            .write_all(&encode_wl_display_delete_id(callback_id))
+            .unwrap();
+
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut ())
+            .unwrap();
+        assert!(conn_check.backend().last_error().is_none());
+        assert_eq!(*delivered.borrow(), vec![42]);
+
+        // Subsequent idle dispatch after healthy event delivery must remain healthy.
+        event_loop
+            .dispatch(Some(Duration::from_millis(10)), &mut ())
+            .unwrap();
+        assert!(conn_check.backend().last_error().is_none());
+    }
+
+    #[test]
+    fn wayland_source_exits_on_peer_abrupt_eof() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client_stream).unwrap();
+        let event_queue = conn.new_event_queue::<WaylandDispatchTestState>();
+
+        let mut event_loop: calloop::EventLoop<'_, ()> = calloop::EventLoop::try_new().unwrap();
+        let conn_for_dispatch = conn.clone();
+        let mut state = WaylandDispatchTestState::new();
+        event_loop
+            .handle()
+            .insert_source(WaylandSource::new(conn, event_queue), move |_, queue, _| {
+                dispatch_wayland_queue(&conn_for_dispatch, queue, &mut state)
+            })
+            .unwrap();
+
+        drop(server_stream);
+
+        let mut exit_err = None;
+        for _ in 0..20 {
+            if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(50)), &mut ()) {
+                exit_err = Some(err);
+                break;
+            }
+        }
+        assert!(
+            exit_err.is_some(),
+            "WaylandSource did not exit on abrupt peer EOF"
+        );
+    }
+
+    #[test]
+    fn wayland_source_exits_when_protocol_error_arrives_during_dispatch() {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client_stream).unwrap();
+        let event_queue = conn.new_event_queue::<WaylandDispatchTestState>();
+        let qh = event_queue.handle();
+        let sync_cb = conn.display().sync(&qh, ());
+        let callback_id = sync_cb.id().protocol_id();
+        conn.flush().unwrap();
+
+        let mut req = [0u8; 12];
+        server_stream.read_exact(&mut req).unwrap();
+
+        server_stream
+            .write_all(&encode_wl_callback_done(callback_id, 7))
+            .unwrap();
+
+        let server_slot = Rc::new(RefCell::new(Some(server_stream)));
+
+        let mut event_loop: calloop::EventLoop<'_, ()> = calloop::EventLoop::try_new().unwrap();
+        let conn_check = conn.clone();
+        let conn_for_dispatch = conn.clone();
+        let mut state = WaylandDispatchTestState::new();
+        state.on_done = Some(Box::new(move |_, conn| {
+            // Simulate a protocol error arriving on the Wayland socket while a
+            // callback is being dispatched (for example via Vulkan WSI present).
+            if let Some(mut server) = server_slot.borrow_mut().take() {
+                server
+                    .write_all(&encode_wl_display_error(
+                        callback_id,
+                        0,
+                        "Surface already has a fifo",
+                    ))
+                    .unwrap();
+                drop(server);
+            }
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+        }));
+        event_loop
+            .handle()
+            .insert_source(WaylandSource::new(conn, event_queue), move |_, queue, _| {
+                dispatch_wayland_queue(&conn_for_dispatch, queue, &mut state)
+            })
+            .unwrap();
+
+        let mut iterations = 0usize;
+        let mut exit_err = None;
+        for _ in 0..20 {
+            iterations += 1;
+            if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(50)), &mut ()) {
+                exit_err = Some(err);
+                break;
+            }
+        }
+        let err = exit_err.expect("WaylandSource spun after an event followed by wl_display.error");
+        assert_eq!(iterations, 1);
+        assert_eproto_error(err);
+        assert!(
+            matches!(
+                conn_check.backend().last_error(),
+                Some(WaylandError::Protocol(_))
+            ),
+            "expected WaylandError::Protocol in backend last_error"
         );
     }
 }
